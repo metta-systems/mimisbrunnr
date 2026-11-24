@@ -49,11 +49,10 @@ pub struct Engine {
     pub backpointer_table: BackpointerTable,
     /// Bucket allocation table — ALLOCATION-DESIGN§1.2. Pool-scoped; the
     /// per-disk split is ALLOCATION4. The engine doesn't drive bucket
-    /// allocation today (ALLOCATION1), but having the field lets the
+    /// allocation today, but having the field lets the
     /// empty table round-trip through commit / load against its
     /// dedicated B+ tree region.
-    /// TODO(ALLOCATION1): populate via the foreground
-    /// allocator + copygc producer.
+    /// TODO(ENGINE3): populate as regions are placed in buckets; copy GC in RECONCILE3.
     pub bucket_alloc: BucketAllocTable,
     /// Freespace LRU — ALLOCATION-DESIGN§1.4. Pool-scoped; the per-disk
     /// split is ALLOCATION5. The engine doesn't drive LRU mutations today
