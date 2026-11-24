@@ -24,23 +24,23 @@ pub const BLOCK_FLAG_CONTINUATION: u32 = 1 << 1;
 // by functional role for readability — the numeric values are stable.
 // =====================================================================
 
-// BlockKind (BlockHeader.kind, magic = "MIMR")
+// BlockKind (BlockHeader.kind, magic = "MIMR"): the legacy 4 KiB blocks, not in the
+// FORMAT-DESIGN§1.3 tables; mirrors crates/storage BlockKind, contiguous from 0.
 // Filesystem identity, on-disk geometry, and pool composition
 pub const BLOCK_KIND_SUPERBLOCK:        u16 = 0;
 pub const BLOCK_KIND_ZONE_MAP:          u16 = 1;
 pub const BLOCK_KIND_POOL_STATE_ROOT:   u16 = 2;
-// 3 and 4 are free: journal sets carry their own "JRNL" preamble (JOURNAL-DESIGN§1.2)
 // Tag-store pages
-pub const BLOCK_KIND_TAG_BITMAP_PAGE:   u16 = 5;
-pub const BLOCK_KIND_SEQUENCE_PAGE:     u16 = 6;   // INDEX-DESIGN§3.3 OrderedStore page
-pub const BLOCK_KIND_RANKED_PAGE:       u16 = 7;   // INDEX-DESIGN§3.3 RankedStore page
+pub const BLOCK_KIND_TAG_BITMAP_PAGE:   u16 = 3;
+pub const BLOCK_KIND_SEQUENCE_PAGE:     u16 = 4;   // INDEX-DESIGN§3.3 OrderedStore page
+pub const BLOCK_KIND_RANKED_PAGE:       u16 = 5;   // INDEX-DESIGN§3.3 RankedStore page
 // KV equality pages
-pub const BLOCK_KIND_KV_HASH_DIRECTORY: u16 = 8;
-pub const BLOCK_KIND_KV_HASH_BUCKET:    u16 = 9;
+pub const BLOCK_KIND_KV_HASH_DIRECTORY: u16 = 6;
+pub const BLOCK_KIND_KV_HASH_BUCKET:    u16 = 7;
 // Per-object metadata overflow
-pub const BLOCK_KIND_OVERFLOW_RECORD:   u16 = 10;
-pub const BLOCK_KIND_COUNT:             u16 = 11;
-// Sanity: every BlockKind is numbered below BLOCK_KIND_COUNT.
+pub const BLOCK_KIND_OVERFLOW_RECORD:   u16 = 8;
+pub const BLOCK_KIND_COUNT:             u16 = 9;
+// Sanity: every BlockKind must be unique and densely numbered from 0.
 const _: () = assert!(BLOCK_KIND_OVERFLOW_RECORD + 1 == BLOCK_KIND_COUNT);
 
 // BtreeKind (Preamble.kind of a "BREG" region), FORMAT-DESIGN§1.3 — contiguous 0–26

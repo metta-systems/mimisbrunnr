@@ -758,6 +758,8 @@ fn fresh_pool_open_before_first_commit_sees_empty_r1b2_indices() {
 fn recovery_after_10_000_journal_commits_across_buckets_reproduces_the_state() {
     // Every mutation commits one jset; the 4-bucket journal holds 1 024 single-entry sets,
     // so 10 000 of them wrap it several times, reusing buckets freed by checkpoints.
+    // 100 objects: the interim object table holds about 1 920 records (METADATA1).
+    // TODO(TOOLING13): run on the in-memory device; each commit's fsync costs ~46 s in all.
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
     let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();

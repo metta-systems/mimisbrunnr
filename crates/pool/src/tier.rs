@@ -146,6 +146,7 @@ impl PoolManager {
         }
 
         let mut disks: BTreeMap<DiskId, DiskRuntime> = BTreeMap::new();
+        // TODO(POOL12): the journal stays where its superblock lists it, not on the lowest id.
         let primary_id = config.primary().map(|primary| primary.id);
         for entry in &config.disks {
             let journal_buckets: &[u32] =

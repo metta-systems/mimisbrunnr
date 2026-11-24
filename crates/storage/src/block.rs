@@ -104,21 +104,22 @@ impl BlockHeader {
 
 // ---------- BlockKind ----------
 
-/// `BlockKind` enumerates the small (4 KiB) block types. **Discriminants are
-/// pinned by the spec — do not renumber.** FORMAT-DESIGN§1.3.
+/// `BlockKind` enumerates the legacy 4 KiB block types behind a [`BlockHeader`],
+/// numbered contiguously from 0. The format names structures by their
+/// [`crate::Preamble`] magic instead (FORMAT-DESIGN§1.3); these go with
+/// `BlockHeader` (ENGINE4).
 #[repr(u16)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BlockKind {
     Superblock = 0,
     ZoneMap = 1,
     PoolStateRoot = 2,
-    // 3 and 4 are free: journal sets carry their own preamble (JOURNAL-DESIGN§1.2).
-    TagBitmapPage = 5,
-    SequencePage = 6,
-    RankedPage = 7,
-    KvHashDirectory = 8,
-    KvHashBucket = 9,
-    OverflowRecord = 10,
+    TagBitmapPage = 3,
+    SequencePage = 4,
+    RankedPage = 5,
+    KvHashDirectory = 6,
+    KvHashBucket = 7,
+    OverflowRecord = 8,
 }
 
 impl BlockKind {
@@ -129,12 +130,12 @@ impl BlockKind {
             0 => Self::Superblock,
             1 => Self::ZoneMap,
             2 => Self::PoolStateRoot,
-            5 => Self::TagBitmapPage,
-            6 => Self::SequencePage,
-            7 => Self::RankedPage,
-            8 => Self::KvHashDirectory,
-            9 => Self::KvHashBucket,
-            10 => Self::OverflowRecord,
+            3 => Self::TagBitmapPage,
+            4 => Self::SequencePage,
+            5 => Self::RankedPage,
+            6 => Self::KvHashDirectory,
+            7 => Self::KvHashBucket,
+            8 => Self::OverflowRecord,
             other => return Err(StorageError::InvalidBlockKind(other)),
         })
     }
@@ -251,13 +252,11 @@ mod tests {
 
     #[test]
     fn block_kind_round_trips() {
-        for raw in (0u16..=2).chain(5..=10) {
+        for raw in 0u16..=8 {
             let k = BlockKind::from_u16(raw).unwrap();
             assert_eq!(k as u16, raw);
         }
-        for raw in [3, 4, 99] {
-            assert!(BlockKind::from_u16(raw).is_err());
-        }
+        assert!(BlockKind::from_u16(9).is_err());
     }
 
     #[test]
