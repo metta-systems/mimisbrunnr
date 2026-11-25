@@ -318,7 +318,7 @@ impl BackpointerTable {
         let region = Region::open(device, offset, BtreeKind::Backpointer)?;
         let mut entries = BTreeMap::new();
         for (key, value) in region.entries::<D, BackpointerKey>(device)? {
-            let value = bytemuck::try_pod_read_unaligned::<BackpointerValue>(&value).map_err(|_| {
+            let value = *bytemuck::try_from_bytes::<BackpointerValue>(&value).map_err(|_| {
                 MetaError::BufferTooSmall {
                     needed: BACKPOINTER_VALUE_SIZE,
                     got: value.len(),
@@ -486,9 +486,9 @@ mod tests {
             ..BackpointerValue::default()
         };
 
-        let bytes = bytemuck::bytes_of(&v).to_vec();
+        let bytes = bytemuck::bytes_of(&v);
         assert_eq!(bytes.len(), 24);
-        let v2: &BackpointerValue = &bytemuck::pod_read_unaligned(&bytes);
+        let v2: &BackpointerValue = bytemuck::from_bytes(bytes);
         assert_eq!(v2.length_sectors, 4);
         assert_eq!(v2.bucket_gen, 0xdead_beef);
         assert_eq!(v2.owner_key, [9u8; 16]);
@@ -497,9 +497,9 @@ mod tests {
     #[test]
     fn key_round_trip_via_bytemuck() {
         let k = BackpointerKey::new(0xabcd, 0x1234_5678, 0xaabb);
-        let bytes = bytemuck::bytes_of(&k).to_vec();
+        let bytes = bytemuck::bytes_of(&k);
         assert_eq!(bytes.len(), 8);
-        let k2: &BackpointerKey = &bytemuck::pod_read_unaligned(&bytes);
+        let k2: &BackpointerKey = bytemuck::from_bytes(bytes);
         assert_eq!(*k2, k);
     }
 

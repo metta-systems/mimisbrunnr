@@ -175,9 +175,10 @@ impl<'de> Deserialize<'de> for DiskDescriptorOnDisk {
                 bytes.len()
             )));
         }
-        let mut buf = [0u8; DISK_DESCRIPTOR_ON_DISK_SIZE];
-        buf.copy_from_slice(&bytes);
-        Ok(bytemuck::pod_read_unaligned::<Self>(&buf))
+        // TODO(POOL1): the CBOR byte proxy goes; the descriptor is copied out of its bytes.
+        let mut descriptor = <Self as bytemuck::Zeroable>::zeroed();
+        bytemuck::bytes_of_mut(&mut descriptor).copy_from_slice(&bytes);
+        Ok(descriptor)
     }
 }
 
@@ -283,10 +284,10 @@ mod tests {
         )
         .unwrap();
 
-        let bytes = bytemuck::bytes_of(&d).to_vec();
+        let bytes = bytemuck::bytes_of(&d);
         assert_eq!(bytes.len(), DISK_DESCRIPTOR_ON_DISK_SIZE);
 
-        let back: &DiskDescriptorOnDisk = &bytemuck::pod_read_unaligned(&bytes);
+        let back: &DiskDescriptorOnDisk = bytemuck::from_bytes(bytes);
         let back_id = back.disk_id;
         assert_eq!(back_id, 7);
         assert_eq!(back.path_str().unwrap(), "/var/mimir/disk7.img");

@@ -6,7 +6,7 @@ use {
     static_assertions::const_assert_eq,
 };
 
-use crate::{block::BtreeKind, error::StorageError};
+use crate::{block::BtreeKind, error::StorageError, pod::view};
 
 /// First field of every persistent header.
 #[repr(C)]
@@ -84,11 +84,7 @@ impl Preamble {
     /// region kind or layout version, or a non-zero kind outside a region,
     /// is [`StorageError::UnknownStructure`]: a reader never guesses.
     pub fn identify(bytes: &[u8]) -> Result<Structure, StorageError> {
-        let head = bytes.get(..core::mem::size_of::<Self>()).ok_or(StorageError::BufferTooSmall {
-            need: core::mem::size_of::<Self>(),
-            have: bytes.len(),
-        })?;
-        let preamble: Self = bytemuck::pod_read_unaligned(head);
+        let preamble: Self = *view(bytes)?;
         let unknown = StorageError::UnknownStructure {
             magic: preamble.magic,
             version: preamble.version,
@@ -136,9 +132,10 @@ mod tests {
             Structure::JournalSet,
         ];
         for structure in structures {
-            let mut header = [0u8; 64];
-            header[..8].copy_from_slice(bytemuck::bytes_of(&Preamble::new(structure)));
-            assert_eq!(Preamble::identify(&header).unwrap(), structure);
+            let mut header = [0u64; 8];
+            let bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut header);
+            bytes[..8].copy_from_slice(bytemuck::bytes_of(&Preamble::new(structure)));
+            assert_eq!(Preamble::identify(bytes).unwrap(), structure);
         }
     }
 

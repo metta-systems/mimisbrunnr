@@ -170,7 +170,7 @@ impl ObjectTable {
                 // sidecar `ObjectHistory` btree.
                 continue;
             }
-            let record = bytemuck::try_pod_read_unaligned::<ObjectRecord>(&value).map_err(|_| {
+            let record = *bytemuck::try_from_bytes::<ObjectRecord>(&value).map_err(|_| {
                 MetaError::BufferTooSmall {
                     needed: OBJECT_RECORD_SIZE,
                     got: value.len(),

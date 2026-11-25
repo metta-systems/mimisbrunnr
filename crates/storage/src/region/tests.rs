@@ -6,6 +6,11 @@ use {
     },
 };
 
+/// `entries` with owned value bytes, for comparing against expected values.
+fn owned<K>(entries: Vec<(K, Value)>) -> Vec<(K, Vec<u8>)> {
+    entries.into_iter().map(|(key, value)| (key, value.to_vec())).collect()
+}
+
 /// An in-memory device that counts reads.
 struct CountingDevice {
     bytes: Mutex<Vec<u8>>,
@@ -196,7 +201,7 @@ fn a_run_torn_in_its_last_data_block_is_dropped() {
     let mut reopened = Region::open(&device, 0, BtreeKind::Ontology).unwrap();
     assert_eq!(reopened.run_count(), 1);
     assert_eq!(reopened.next_block(), torn_run_index_block);
-    let read_back = reopened.entries::<_, u32>(&device).unwrap();
+    let read_back = owned(reopened.entries::<_, u32>(&device).unwrap());
     assert_eq!(read_back, first);
     // The next run is written where the torn one was.
     reopened.append_run(&device, 3, &values(&[(500u32, vec![5; 8])])).unwrap();
@@ -215,7 +220,7 @@ fn whiteouts_in_newer_runs_hide_older_values() {
     let region = Region::open(&device, 0, BtreeKind::Forward).unwrap();
     assert!(region.lookup(&device, &5u32).unwrap().is_none());
     assert_eq!(
-        region.entries::<_, u32>(&device).unwrap(),
+        owned(region.entries::<_, u32>(&device).unwrap()),
         vec![(6, vec![2; 4]), (7, vec![3; 4])]
     );
 }
@@ -271,7 +276,7 @@ fn many_entries_split_into_runs_and_a_full_region_is_reported() {
     let refs: Vec<(u64, RunEntry<'_>)> = entries.iter().map(|(key, value)| (*key, RunEntry::Value(value))).collect();
     region.append_entries(&device, 1, &refs).unwrap();
     let region = Region::open(&device, 0, BtreeKind::Backpointer).unwrap();
-    assert_eq!(region.entries::<_, u64>(&device).unwrap(), entries);
+    assert_eq!(owned(region.entries::<_, u64>(&device).unwrap()), entries);
     let mut full = region;
     let too_many: Vec<(u64, Vec<u8>)> = (0..100_000u64).map(|key| (key, vec![0; 8])).collect();
     let too_many_refs: Vec<(u64, RunEntry<'_>)> =
@@ -293,7 +298,7 @@ fn rewriting_in_place_never_reads_the_previous_runs() {
     rewritten.append_run(&device, 3, &values(&[(9u32, vec![9; 8])])).unwrap();
     let reopened = Region::open(&device, 0, BtreeKind::BucketAlloc).unwrap();
     assert_eq!(reopened.run_count(), 1);
-    assert_eq!(reopened.entries::<_, u32>(&device).unwrap(), vec![(9, vec![9; 8])]);
+    assert_eq!(owned(reopened.entries::<_, u32>(&device).unwrap()), vec![(9, vec![9; 8])]);
 }
 
 #[test]
@@ -316,7 +321,7 @@ fn a_run_left_by_an_earlier_region_is_not_read_as_this_regions() {
 
     let reopened = Region::open(&device, 0, BtreeKind::Forward).unwrap();
     assert_eq!(reopened.run_count(), 1, "the earlier region's run 2 has another tag");
-    assert_eq!(reopened.entries::<_, u32>(&device).unwrap(), vec![(9, vec![9; 8])]);
+    assert_eq!(owned(reopened.entries::<_, u32>(&device).unwrap()), vec![(9, vec![9; 8])]);
 }
 
 #[test]

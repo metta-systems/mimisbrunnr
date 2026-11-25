@@ -69,6 +69,9 @@ pub enum StorageError {
     #[error("device too small: need {need} bytes, have {have}")]
     DeviceTooSmall { need: u64, have: u64 },
 
+    #[error("buffer not aligned to {align} bytes for an in-place read")]
+    UnalignedBuffer { align: usize },
+
     #[error("journal bucket list of {0} buckets exceeds the superblock's 256 slots")]
     JournalBucketListTooLong(usize),
 

@@ -2,7 +2,7 @@
 
 use {
     bytemuck::{Pod, Zeroable},
-    mimisbrunnr_storage::{BLOCK_SIZE, Preamble, Structure, checksum64},
+    mimisbrunnr_storage::{BLOCK_SIZE, Preamble, Structure, checksum64, view},
     mimisbrunnr_types::HybridTimestamp,
     static_assertions::const_assert_eq,
     std::collections::BTreeMap,
@@ -72,14 +72,15 @@ pub struct WalEntry {
     pub payload: Vec<u8>,
 }
 
-/// The bytes of a jset `seq` holding one entry, timestamped `timestamp` itself (`hlc_delta` 0).
+/// The bytes of a jset `seq` holding one entry, timestamped `timestamp` itself (`hlc_delta` 0),
+/// in an 8-aligned buffer.
 pub(crate) fn encode_single(
     seq: u64,
     last_seq: u64,
     op_kind: WalOpKind,
     payload: &[u8],
     timestamp: HybridTimestamp,
-) -> Result<Vec<u8>, WalError> {
+) -> Result<Vec<u64>, WalError> {
     debug_assert!(payload.len().is_multiple_of(8), "payload records are word-aligned");
     let entries_len = size_of::<EntryHead>() + payload.len();
     let size = (size_of::<JsetHeader>() + entries_len).next_multiple_of(BLOCK_SIZE);
@@ -107,31 +108,35 @@ pub(crate) fn encode_single(
         len: (payload.len() / 8) as u16, // fits: the jset cap is below 2¹⁶ words
         hlc_delta: 0,
     };
-    let mut bytes = vec![0u8; size];
+    let mut words = vec![0u64; size / 8];
+    let bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut words);
     let entries_start = size_of::<JsetHeader>();
     bytes[..entries_start].copy_from_slice(bytemuck::bytes_of(&header));
     bytes[entries_start..entries_start + 8].copy_from_slice(bytemuck::bytes_of(&head));
     bytes[entries_start + 8..entries_start + entries_len].copy_from_slice(payload);
-    let checksum = checksum64(&bytes);
+    let checksum = checksum64(bytes);
     bytes[CHECKSUM_OFFSET..CHECKSUM_OFFSET + 8].copy_from_slice(&checksum.to_le_bytes());
-    Ok(bytes)
+    Ok(words)
 }
 
-/// The header a jset starting with `first_block` declares and the jset's stored size, or
-/// `None` when the block does not begin a plausible jset.
+/// The header a jset starting with `first_block` (8-aligned) declares and the jset's stored
+/// size, or `None` when the block does not begin a plausible jset.
 pub(crate) fn header_and_size(first_block: &[u8]) -> Option<(JsetHeader, usize)> {
     if Preamble::identify(first_block).ok()? != Structure::JournalSet {
         return None;
     }
-    let header: JsetHeader = bytemuck::pod_read_unaligned(&first_block[..size_of::<JsetHeader>()]);
+    let header: JsetHeader = *view(first_block).ok()?;
     let tag = if header.flags & JSET_FLAG_ENCRYPTED != 0 { AEAD_TAG_LEN } else { 0 };
     let size = (size_of::<JsetHeader>() + header.payload_len as usize + tag).next_multiple_of(BLOCK_SIZE);
     (size <= JSET_MAX_SIZE).then_some((header, size))
 }
 
-/// Whether `bytes`, a whole jset, carries its own checksum.
+/// Whether `bytes`, a whole jset in an 8-aligned buffer, carries its own checksum.
 pub(crate) fn checksum_holds(bytes: &[u8]) -> bool {
-    let stored: u64 = bytemuck::pod_read_unaligned(&bytes[CHECKSUM_OFFSET..CHECKSUM_OFFSET + 8]);
+    let Ok(header) = view::<JsetHeader>(bytes) else {
+        return false;
+    };
+    let stored = header.checksum;
     let mut zeroed = bytes.to_vec();
     zeroed[CHECKSUM_OFFSET..CHECKSUM_OFFSET + 8].fill(0);
     checksum64(&zeroed) == stored
@@ -159,16 +164,18 @@ pub(crate) fn decode_entries(header: &JsetHeader, bytes: &[u8]) -> Result<Vec<Wa
     let mut offset = 0;
     let mut out = Vec::with_capacity(header.entry_count as usize);
     for index in 0..header.entry_count {
-        let head_bytes = entries.get(offset..offset + 8).ok_or(malformed("entry head"))?;
-        let head: EntryHead = bytemuck::pod_read_unaligned(head_bytes);
+        let head: EntryHead = *view(entries.get(offset..).ok_or(malformed("entry head"))?)
+            .map_err(|_| malformed("entry head"))?;
         offset += 8;
         if head.flags & !ENTRY_FLAG_HLC_EXPLICIT != 0 {
             return Err(malformed("entry flags"));
         }
         let timestamp = if head.flags & ENTRY_FLAG_HLC_EXPLICIT != 0 {
-            let wire = entries.get(offset..offset + 16).ok_or(malformed("explicit timestamp"))?;
+            let wire: WalHybridTimestampWire =
+                *view(entries.get(offset..).ok_or(malformed("explicit timestamp"))?)
+                    .map_err(|_| malformed("explicit timestamp"))?;
             offset += 16;
-            bytemuck::pod_read_unaligned::<WalHybridTimestampWire>(wire).to_logical()
+            wire.to_logical()
         } else {
             let physical_ns = base.physical_ns + head.hlc_delta as i64;
             let earlier = earlier_at_physical.entry(physical_ns).or_default();
@@ -216,14 +223,15 @@ mod tests {
     #[test]
     fn single_entry_jset_round_trips() {
         let payload = [0xabu8; 16];
-        let bytes = encode_single(9, 4, WalOpKind::AddTag, &payload, timestamp()).unwrap();
+        let words = encode_single(9, 4, WalOpKind::AddTag, &payload, timestamp()).unwrap();
+        let bytes: &[u8] = bytemuck::cast_slice(&words);
         assert_eq!(bytes.len(), BLOCK_SIZE);
         assert_eq!(&bytes[..4], b"JRNL");
-        let (header, size) = header_and_size(&bytes).unwrap();
+        let (header, size) = header_and_size(bytes).unwrap();
         assert_eq!(size, BLOCK_SIZE);
         assert_eq!((header.seq, header.last_seq, header.entry_count), (9, 4, 1));
-        assert!(checksum_holds(&bytes));
-        let entries = decode_entries(&header, &bytes).unwrap();
+        assert!(checksum_holds(bytes));
+        let entries = decode_entries(&header, bytes).unwrap();
         assert_eq!(
             entries,
             vec![WalEntry {
@@ -237,9 +245,9 @@ mod tests {
 
     #[test]
     fn a_flipped_bit_fails_the_checksum() {
-        let mut bytes = encode_single(1, 0, WalOpKind::AddTag, &[1u8; 16], timestamp()).unwrap();
-        bytes[BLOCK_SIZE - 1] ^= 1; // padding is covered too
-        assert!(!checksum_holds(&bytes));
+        let mut words = encode_single(1, 0, WalOpKind::AddTag, &[1u8; 16], timestamp()).unwrap();
+        bytemuck::cast_slice_mut::<u64, u8>(&mut words)[BLOCK_SIZE - 1] ^= 1; // padding is covered too
+        assert!(!checksum_holds(bytemuck::cast_slice(&words)));
     }
 
     #[test]
@@ -270,9 +278,11 @@ mod tests {
             _pad: 0,
             checksum: 0,
         };
-        let mut bytes = bytemuck::bytes_of(&header).to_vec();
-        bytes.extend_from_slice(&entries);
-        let decoded = decode_entries(&header, &bytes).unwrap();
+        let mut words = vec![0u64; (size_of::<JsetHeader>() + entries.len()) / 8];
+        let bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut words);
+        bytes[..64].copy_from_slice(bytemuck::bytes_of(&header));
+        bytes[64..].copy_from_slice(&entries);
+        let decoded = decode_entries(&header, bytes).unwrap();
         let base = timestamp();
         assert_eq!(decoded[0].timestamp, HybridTimestamp::new(base.physical_ns + 10, 3, 7));
         assert_eq!(decoded[1].timestamp, HybridTimestamp::new(base.physical_ns + 10, 4, 7));
@@ -282,12 +292,13 @@ mod tests {
 
     #[test]
     fn an_entry_running_past_the_set_is_malformed() {
-        let bytes = encode_single(3, 0, WalOpKind::AddTag, &[0u8; 16], timestamp()).unwrap();
-        let (mut header, _) = header_and_size(&bytes).unwrap();
+        let words = encode_single(3, 0, WalOpKind::AddTag, &[0u8; 16], timestamp()).unwrap();
+        let bytes: &[u8] = bytemuck::cast_slice(&words);
+        let (mut header, _) = header_and_size(bytes).unwrap();
         header.payload_len = 16; // shorter than head + payload
         header.plain_len = 16;
         assert!(matches!(
-            decode_entries(&header, &bytes),
+            decode_entries(&header, bytes),
             Err(WalError::JsetMalformed { seq: 3, .. })
         ));
     }

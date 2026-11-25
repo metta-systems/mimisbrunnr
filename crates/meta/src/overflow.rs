@@ -98,10 +98,10 @@ mod tests {
         hdr.relation_count = 5;
         hdr.next_overflow = 0x1234_5678;
 
-        let bytes = bytemuck::bytes_of(&hdr).to_vec();
+        let bytes = bytemuck::bytes_of(&hdr);
         assert_eq!(bytes.len(), OVERFLOW_HEADER_SIZE);
 
-        let hdr2: &OverflowHeader = &bytemuck::pod_read_unaligned(&bytes);
+        let hdr2: &OverflowHeader = bytemuck::from_bytes(bytes);
         assert_eq!(hdr2.object_id, 0xdead_beef_cafe_babe);
         assert_eq!(hdr2.tag_count, 17);
         assert_eq!(hdr2.attr_count, 3);

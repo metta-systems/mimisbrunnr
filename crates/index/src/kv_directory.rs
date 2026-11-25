@@ -227,14 +227,13 @@ impl KvDirectoryBlock {
     /// Read a `KvDirectoryBlock` from `device` at byte `offset`.
     /// Validates magic + kind + version + CRC.
     pub fn read<D: BlockDevice>(device: &D, offset: u64) -> Result<Self, KvDirectoryError> {
-        let mut buf = vec![0u8; KV_DIRECTORY_BLOCK_SIZE];
-        device
-            .read_at(offset, &mut buf)
-            .map_err(|_| KvDirectoryError::CrcMismatch {
-                expected: 0,
-                actual: 0,
-            })?;
-        let block: Self = bytemuck::pod_read_unaligned(&buf);
+        let read_failed = |_| KvDirectoryError::CrcMismatch {
+            expected: 0,
+            actual: 0,
+        };
+        let buf = mimisbrunnr_storage::read_aligned(device, offset, KV_DIRECTORY_BLOCK_SIZE)
+            .map_err(read_failed)?;
+        let block: Self = *mimisbrunnr_storage::view(bytemuck::cast_slice(&buf)).map_err(read_failed)?;
         block.validate()?;
         block.verify_crc()?;
         Ok(block)

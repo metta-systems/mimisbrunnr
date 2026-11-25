@@ -7,7 +7,7 @@
 
 use {
     log::trace,
-    mimisbrunnr_storage::{BLOCK_SIZE, BlockDevice},
+    mimisbrunnr_storage::{BLOCK_SIZE, BlockDevice, read_aligned},
     mimisbrunnr_types::HybridTimestamp,
 };
 
@@ -186,40 +186,40 @@ impl Wal {
                     found
                 }
             };
-            let Some((header, bytes)) = found else {
+            let Some((header, words)) = found else {
                 return Ok((index, sector, expected));
             };
-            visit(index, sector, &header, &bytes)?;
+            let bytes: &[u8] = bytemuck::cast_slice(&words);
+            visit(index, sector, &header, bytes)?;
             sector += (bytes.len() / BLOCK_SIZE) as u32;
             expected = header.seq + 1;
         }
     }
 
-    /// The valid jset at `sector` of bucket `index` with its bytes, or `None`.
+    /// The valid jset at `sector` of bucket `index` with its bytes in an 8-aligned buffer, or
+    /// `None`.
     fn read_jset(
         &self,
         device: &dyn BlockDevice,
         index: usize,
         sector: u32,
-    ) -> Result<Option<(JsetHeader, Vec<u8>)>, WalError> {
+    ) -> Result<Option<(JsetHeader, Vec<u64>)>, WalError> {
         let room = self.sectors_per_bucket().saturating_sub(sector) as usize * BLOCK_SIZE;
         if room == 0 {
             return Ok(None);
         }
         let offset = self.offset(index, sector);
-        let mut bytes = vec![0u8; BLOCK_SIZE];
-        device.read_at(offset, &mut bytes)?;
-        let Some((header, size)) = jset::header_and_size(&bytes) else {
+        let mut words = read_aligned(device, offset, BLOCK_SIZE)?;
+        let Some((header, size)) = jset::header_and_size(bytemuck::cast_slice(&words)) else {
             return Ok(None);
         };
         if size > room {
             return Ok(None);
         }
-        bytes.resize(size, 0);
         if size > BLOCK_SIZE {
-            device.read_at(offset + BLOCK_SIZE as u64, &mut bytes[BLOCK_SIZE..])?;
+            words = read_aligned(device, offset, size)?;
         }
-        Ok(jset::checksum_holds(&bytes).then_some((header, bytes)))
+        Ok(jset::checksum_holds(bytemuck::cast_slice(&words)).then_some((header, words)))
     }
 
     /// Whether bucket `index` may take new jsets: it is not being written and holds nothing
@@ -285,7 +285,8 @@ impl Wal {
         if seq > MAX_SEQ {
             return Err(WalError::LsnOverflow);
         }
-        let bytes = jset::encode_single(seq, self.trim_seq, op_kind, payload, timestamp)?;
+        let words = jset::encode_single(seq, self.trim_seq, op_kind, payload, timestamp)?;
+        let bytes: &[u8] = bytemuck::cast_slice(&words);
         let sectors = (bytes.len() / BLOCK_SIZE) as u32;
         if sectors > self.sectors_per_bucket() {
             return Err(WalError::InvalidGeometry("jset larger than a bucket"));
@@ -299,7 +300,7 @@ impl Wal {
             self.next_sector = 0;
             self.buckets[next].seqs = None;
         }
-        device.write_at(self.offset(self.current, self.next_sector), &bytes)?;
+        device.write_at(self.offset(self.current, self.next_sector), bytes)?;
         device.sync()?;
 
         let bucket = &mut self.buckets[self.current];
@@ -443,9 +444,8 @@ mod tests {
         let (_file, device) = device();
         let mut wal = format(&device);
         wal.append(&device, &WalOp::AddTag(AddTag { oid: 1, tag: 2 }), timestamp()).unwrap();
-        let mut block = vec![0u8; BLOCK_SIZE];
-        device.read_at(wal.offset(0, 0), &mut block).unwrap();
-        let (header, _) = jset::header_and_size(&block).unwrap();
+        let block = read_aligned(&device, wal.offset(0, 0), BLOCK_SIZE).unwrap();
+        let (header, _) = jset::header_and_size(bytemuck::cast_slice(&block)).unwrap();
         assert_eq!((header.payload_len, header.entry_count), (24, 1));
     }
 

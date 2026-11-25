@@ -157,9 +157,8 @@ impl PoolStateRoot {
     /// block header magic, kind, and trailing CRC.
     pub fn read(device: &dyn BlockDevice, offset: u64) -> Result<Self, PoolError> {
         trace!("PoolStateRoot::read offset={offset}");
-        let mut buf = vec![0u8; POOL_STATE_ROOT_SIZE];
-        device.read_at(offset, &mut buf)?;
-        let psr: Self = bytemuck::try_pod_read_unaligned(&buf)
+        let buf = mimisbrunnr_storage::read_aligned(device, offset, POOL_STATE_ROOT_SIZE)?;
+        let psr: Self = *bytemuck::try_from_bytes(bytemuck::cast_slice(&buf))
             .map_err(|e| PoolError::InvalidPayload(format!("pod cast failed: {e}")))?;
         psr.validate_header()?;
         psr.verify_crc()?;
@@ -219,7 +218,7 @@ pub fn load_disks_overflow_from_region<D: BlockDevice>(
         .entries::<D, u32>(device)?
         .into_iter()
         .map(|(disk_id, descriptor_bytes)| {
-            let descriptor = bytemuck::try_pod_read_unaligned::<DiskDescriptorOnDisk>(&descriptor_bytes)
+            let descriptor = *bytemuck::try_from_bytes::<DiskDescriptorOnDisk>(&descriptor_bytes)
                 .map_err(|_| StorageError::RegionCorrupt("disk descriptor is not 256 bytes"))?;
             if u32::from(descriptor.disk_id) != disk_id {
                 return Err(StorageError::RegionCorrupt("disk descriptor key does not match its disk_id").into());
@@ -272,8 +271,8 @@ mod tests {
         psr.set_inline_disks(&[make_disk(1, "/disk1"), make_disk(2, "/disk2")])
             .unwrap();
         psr.recompute_crc();
-        let bytes = bytemuck::bytes_of(&psr).to_vec();
-        let back: &PoolStateRoot = &bytemuck::pod_read_unaligned(&bytes);
+        let bytes = bytemuck::bytes_of(&psr);
+        let back: &PoolStateRoot = bytemuck::from_bytes(bytes);
         assert_eq!(back.disk_count, 2);
         back.verify_crc().unwrap();
     }

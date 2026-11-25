@@ -12,6 +12,7 @@ use {
 use crate::{
     block::{BLOCK_PREAMBLE_MAGIC_BTREE, BlockPreamble, BtreeKind},
     error::StorageError,
+    pod::view,
 };
 
 /// Flag: head of a chain.
@@ -56,16 +57,9 @@ impl BtreeNodeHeader {
         }
     }
 
-    /// Parse a `BtreeNodeHeader` from a byte slice. Validates the magic.
+    /// Parse a `BtreeNodeHeader` from the start of an aligned byte slice. Validates the magic.
     pub fn parse(bytes: &[u8]) -> Result<Self, StorageError> {
-        if bytes.len() < core::mem::size_of::<Self>() {
-            return Err(StorageError::BufferTooSmall {
-                need: core::mem::size_of::<Self>(),
-                have: bytes.len(),
-            });
-        }
-        let header_bytes = &bytes[..core::mem::size_of::<Self>()];
-        let header: Self = bytemuck::pod_read_unaligned(header_bytes);
+        let header: Self = *view(bytes)?;
         let magic = header.pre.magic;
         if magic != BLOCK_PREAMBLE_MAGIC_BTREE {
             return Err(StorageError::InvalidMagic {
@@ -94,14 +88,14 @@ mod tests {
     #[test]
     fn parse_btree_node_header_validates_magic() {
         let h = BtreeNodeHeader::new(BtreeKind::Forward, 1, 0, 18);
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(h.as_bytes());
-        let parsed = BtreeNodeHeader::parse(&bytes).unwrap();
+        let mut words = [h];
+        let bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut words);
+        let parsed = BtreeNodeHeader::parse(bytes).unwrap();
         assert_eq!(parsed.region_size_log2, 18);
 
         // Corrupt the magic.
         bytes[0] = b'X';
-        let err = BtreeNodeHeader::parse(&bytes).unwrap_err();
+        let err = BtreeNodeHeader::parse(bytes).unwrap_err();
         assert!(matches!(err, StorageError::InvalidMagic { .. }));
     }
 }

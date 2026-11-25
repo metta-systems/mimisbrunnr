@@ -164,7 +164,7 @@ impl LocationTable {
                 // sidecar `LocationHistory` btree.
                 continue;
             }
-            let location = bytemuck::try_pod_read_unaligned::<ObjectLocation>(&value).map_err(|_| {
+            let location = *bytemuck::try_from_bytes::<ObjectLocation>(&value).map_err(|_| {
                 MetaError::BufferTooSmall {
                     needed: OBJECT_LOCATION_SIZE,
                     got: value.len(),

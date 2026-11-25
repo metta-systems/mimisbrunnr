@@ -169,7 +169,7 @@ impl RangeIndex {
         let mut map: BTreeMap<(TagId, NormalisedKey), RoaringBitmapSerde> = BTreeMap::new();
         for (key, value) in region.entries::<D, RangeIndexKey>(device)? {
             // Snapshot != 0 won't appear until SNAPSHOT2 lands snapshot-aware reads.
-            let bitmap = RoaringBitmap::deserialize_from(value.as_slice())
+            let bitmap = RoaringBitmap::deserialize_from(value.as_bytes())
                 .map_err(|error| IndexError::Roaring(error.to_string()))?;
             map.insert((TagId::new(key.tag_id), key.norm_key), RoaringBitmapSerde(bitmap));
         }
@@ -415,7 +415,7 @@ mod tests {
         assert_eq!(entries[0].0.snapshot, 0);
         assert_eq!(entries[0].0.tag_id, 7);
         assert_eq!(entries[0].0.norm_key, NormalisedKey::from_value(&Value::Int(42)));
-        let bitmap = RoaringBitmap::deserialize_from(entries[0].1.as_slice()).unwrap();
+        let bitmap = RoaringBitmap::deserialize_from(entries[0].1.as_bytes()).unwrap();
         assert!(bitmap.contains(1));
     }
 

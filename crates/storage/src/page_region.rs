@@ -19,6 +19,7 @@ use crate::{
     block_device::BlockDevice,
     checksum::checksum64,
     error::StorageError,
+    pod::{view, view_slice},
     preamble::{LAYOUT_VERSION, MAGIC_PAGE_RUN_INDEX, Preamble, Structure},
     region::{
         BTREE_NODE_FLAG_HEAD_OF_CHAIN, BtreeNodeHeader, LAYOUT_PAGES, RegionParams,
@@ -195,7 +196,7 @@ impl PageRegion {
     ) -> Result<Option<(PageRunHeader, Vec<PageRunEntry>)>, StorageError> {
         let block = read_blocks(device, self.offset, block_no, 1)?;
         let bytes: &[u8] = bytemuck::cast_slice(&block);
-        let header: PageRunHeader = bytemuck::pod_read_unaligned(&bytes[..40]);
+        let header: PageRunHeader = *view(bytes)?;
         if header.pre.magic != MAGIC_PAGE_RUN_INDEX
             || header.pre.version != LAYOUT_VERSION
             || header.pre.kind != 0
@@ -209,9 +210,7 @@ impl PageRegion {
         if count == 0 || count > MAX_PAGES_PER_RUN {
             return Err(StorageError::RegionCorrupt("page run count out of range"));
         }
-        let entries: Vec<PageRunEntry> = (0..count)
-            .map(|index| bytemuck::pod_read_unaligned(&bytes[40 + index * 16..56 + index * 16]))
-            .collect();
+        let entries: Vec<PageRunEntry> = view_slice(&bytes[40..], count)?.to_vec();
         if entries.iter().any(|entry| entry.page_no as usize >= self.newest.len()) {
             return Err(StorageError::RegionCorrupt("page number outside the record array"));
         }

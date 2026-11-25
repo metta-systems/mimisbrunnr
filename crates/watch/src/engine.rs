@@ -488,7 +488,7 @@ impl SubscriptionEngine {
         let region = Region::open(device, offset, BtreeKind::Subscriptions)?;
         let mut records: Vec<PersistedSub> = Vec::new();
         for (_key, record_bytes) in region.entries::<D, SubscriptionsKey>(device)? {
-            let record: PersistedSub = ciborium::de::from_reader(record_bytes.as_slice())
+            let record: PersistedSub = ciborium::de::from_reader(record_bytes.as_bytes())
                 .map_err(|e| WatchError::CborDecode(e.to_string()))?;
             records.push(record);
         }

@@ -17,6 +17,7 @@ use crate::{
     checksum::checksum64,
     block_device::BlockDevice,
     error::StorageError,
+    pod::{read_aligned, view},
     root_pointer::{BlockRef, RootPointer},
     zone_map::ZoneExtent,
 };
@@ -341,13 +342,11 @@ impl Superblock {
         }
         let mut best: Option<(u64, u64, Superblock)> = None;
         for off in Self::copy_offsets(capacity) {
-            let mut buf = vec![0u8; BLOCK_SIZE];
-            if device.read_at(off, &mut buf).is_err() {
+            let Ok(block) = read_aligned(device, off, BLOCK_SIZE) else {
                 continue;
-            }
-            let sb: Superblock = match bytemuck::try_pod_read_unaligned::<Superblock>(&buf) {
-                Ok(superblock) => superblock,
-                Err(_) => continue,
+            };
+            let Ok(&sb) = view::<Superblock>(bytemuck::cast_slice(&block)) else {
+                continue;
             };
             if sb.magic_full != SUPERBLOCK_MAGIC_FULL {
                 trace!("superblock copy@{off} bad magic");
@@ -668,8 +667,8 @@ mod tests {
         let dev = FileBlockDevice::open(tmp.path(), 1 << 20).unwrap();
         let _ = fmt_default(&dev);
 
-        let mut buf = vec![0u8; BLOCK_SIZE];
-        dev.read_at(0, &mut buf).unwrap();
+        let mut block = read_aligned(&dev, 0, BLOCK_SIZE).unwrap();
+        let buf: &mut [u8] = bytemuck::cast_slice_mut(&mut block);
         // media_type lives at offset 68; tier at 69.
         buf[68] = 99;
         buf[69] = 200;
@@ -679,7 +678,7 @@ mod tests {
         buf[SUPERBLOCK_CRC_OFFSET..SUPERBLOCK_CRC_OFFSET + 4]
             .copy_from_slice(&new_crc.to_le_bytes());
 
-        let sb: Superblock = bytemuck::pod_read_unaligned::<Superblock>(&buf);
+        let sb: Superblock = *view::<Superblock>(buf).unwrap();
         sb.verify_crc().unwrap();
         match sb.media_type() {
             Err(StorageError::InvalidMediaType(99)) => {}

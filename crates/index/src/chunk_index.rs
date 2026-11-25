@@ -186,7 +186,8 @@ impl ChunkIndexValue {
     /// Decode a value read from the region; anything but exactly
     /// [`CHUNK_INDEX_VALUE_SIZE`] bytes is a corrupt region.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, StorageError> {
-        bytemuck::try_pod_read_unaligned(bytes)
+        bytemuck::try_from_bytes(bytes)
+            .copied()
             .map_err(|_| StorageError::RegionCorrupt("chunk index value is not 24 bytes"))
     }
 }

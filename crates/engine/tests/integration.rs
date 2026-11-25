@@ -1419,7 +1419,7 @@ fn object_table_on_disk_is_a_region_of_records() {
         .lookup(&dev, &ObjectTableKey::current(oid.to_u64()))
         .unwrap()
         .expect("the record is stored under its oid");
-    let record: ObjectRecord = bytemuck::pod_read_unaligned(value.as_bytes());
+    let record: ObjectRecord = *bytemuck::from_bytes(value.as_bytes());
     assert_eq!(record.id, oid.to_u64());
 }
 
@@ -1432,7 +1432,7 @@ fn kv_index_on_disk_uses_native_extendible_hash_layout() {
     // KvIndex now writes a 4 KiB KvDirectory at the kv_index_root
     // offset; the directory's BlockHeader carries kind=KvHashDirectory
     // and magic="MIMR". One bucket and one bitmap page should follow.
-    use mimisbrunnr_storage::{BLOCK_PREAMBLE_MAGIC_BLOCK, BlockDevice, BlockKind};
+    use mimisbrunnr_storage::{BLOCK_PREAMBLE_MAGIC_BLOCK, BlockKind};
     use mimisbrunnr_types::Value;
 
     let tmp = TempDir::new().unwrap();
@@ -1451,26 +1451,21 @@ fn kv_index_on_disk_uses_native_extendible_hash_layout() {
     )
     .unwrap();
 
+    let preamble_at = |offset| -> mimisbrunnr_storage::BlockPreamble {
+        let words = mimisbrunnr_storage::read_aligned(&dev, offset, 8).unwrap();
+        *mimisbrunnr_storage::view(bytemuck::cast_slice(&words)).unwrap()
+    };
+
     // Directory header.
-    let mut header = [0u8; 8];
-    dev.read_at(kv_dir_offset, &mut header).unwrap();
-    let preamble: mimisbrunnr_storage::BlockPreamble = bytemuck::pod_read_unaligned(&header);
+    let preamble = preamble_at(kv_dir_offset);
     assert_eq!(preamble.magic, BLOCK_PREAMBLE_MAGIC_BLOCK);
     assert_eq!(preamble.kind, BlockKind::KvHashDirectory as u16);
 
     // Bucket 0 sits at kv_dir_offset + 4 KiB.
-    let bucket_offset = kv_dir_offset + 4096;
-    let mut bheader = [0u8; 8];
-    dev.read_at(bucket_offset, &mut bheader).unwrap();
-    let bpreamble: mimisbrunnr_storage::BlockPreamble = bytemuck::pod_read_unaligned(&bheader);
-    assert_eq!(bpreamble.kind, BlockKind::KvHashBucket as u16);
+    assert_eq!(preamble_at(kv_dir_offset + 4096).kind, BlockKind::KvHashBucket as u16);
 
     // Bitmap page sits at kv_dir_offset + 2 × 4 KiB.
-    let bitmap_offset = kv_dir_offset + 8192;
-    let mut bmh = [0u8; 8];
-    dev.read_at(bitmap_offset, &mut bmh).unwrap();
-    let bm_preamble: mimisbrunnr_storage::BlockPreamble = bytemuck::pod_read_unaligned(&bmh);
-    assert_eq!(bm_preamble.kind, BlockKind::TagBitmapPage as u16);
+    assert_eq!(preamble_at(kv_dir_offset + 8192).kind, BlockKind::TagBitmapPage as u16);
 }
 
 #[test]

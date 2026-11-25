@@ -275,9 +275,9 @@ impl BucketAllocTable {
         let region = Region::open(device, offset, BtreeKind::BucketAlloc)?;
         let mut entries = BTreeMap::new();
         for (bucket_no, value) in region.entries::<D, u32>(device)? {
-            let entry = bytemuck::try_pod_read_unaligned::<BucketAllocEntry>(&value)
+            let entry = bytemuck::try_from_bytes::<BucketAllocEntry>(&value)
                 .map_err(|_| StorageError::RegionCorrupt("bucket alloc entry is not 8 bytes"))?;
-            entries.insert(bucket_no, entry);
+            entries.insert(bucket_no, *entry);
         }
         Ok(Self { entries })
     }

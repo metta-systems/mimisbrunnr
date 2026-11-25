@@ -19,6 +19,7 @@
 
 use {
     bytemuck::{Pod, Zeroable},
+    mimisbrunnr_storage::{view, view_slice},
     serde::{Deserialize, Serialize},
     static_assertions::const_assert_eq,
 };
@@ -158,7 +159,7 @@ impl ObjectLocation {
                 got: bytes.len(),
             });
         }
-        let header: LocationHeader = bytemuck::pod_read_unaligned(&bytes[..LOCATION_HEADER_SIZE]);
+        let header: LocationHeader = *view(bytes)?;
         let replica_count = header.replica_count;
         if replica_count as usize > MAX_INLINE_REPLICAS {
             return Err(MetaError::InvalidReplicaCount(replica_count));
@@ -173,8 +174,7 @@ impl ObjectLocation {
 
         let mut replicas = [ReplicaRef::default(); MAX_INLINE_REPLICAS];
         if replica_count > 0 {
-            let tail = &bytes[LOCATION_HEADER_SIZE..needed];
-            let parsed: &[ReplicaRef] = bytemuck::cast_slice(tail);
+            let parsed: &[ReplicaRef] = view_slice(&bytes[LOCATION_HEADER_SIZE..], replica_count as usize)?;
             replicas[..replica_count as usize].copy_from_slice(parsed);
         }
 
@@ -229,15 +229,23 @@ impl<'de> Deserialize<'de> for ObjectLocation {
                 bytes.len()
             )));
         }
-        let mut buf = [0u8; OBJECT_LOCATION_SIZE];
-        buf.copy_from_slice(&bytes);
-        Ok(bytemuck::pod_read_unaligned::<Self>(&buf))
+        // TODO(METADATA4): the CBOR byte proxy goes; the location is copied out of its bytes.
+        let mut location = <Self as Zeroable>::zeroed();
+        bytemuck::bytes_of_mut(&mut location).copy_from_slice(&bytes);
+        Ok(location)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `parse` over a copy of `bytes` in an 8-aligned buffer, as a region hands values out.
+    fn parse_aligned(bytes: &[u8]) -> Result<(ObjectLocation, usize), MetaError> {
+        let mut words = vec![0u64; bytes.len().div_ceil(8)];
+        bytemuck::cast_slice_mut::<u64, u8>(&mut words)[..bytes.len()].copy_from_slice(bytes);
+        ObjectLocation::parse(&bytemuck::cast_slice(&words)[..bytes.len()])
+    }
 
     #[test]
     fn struct_sizes_match_spec() {
@@ -257,7 +265,7 @@ mod tests {
         assert_eq!(written, LOCATION_HEADER_SIZE);
         assert_eq!(buf.len(), LOCATION_HEADER_SIZE);
 
-        let (parsed, consumed) = ObjectLocation::parse(&buf).unwrap();
+        let (parsed, consumed) = parse_aligned(&buf).unwrap();
         assert_eq!(consumed, LOCATION_HEADER_SIZE);
         assert_eq!(parsed.header.replica_count, 0);
         assert_eq!(parsed.header.extent_length, 0);
@@ -276,7 +284,7 @@ mod tests {
         let written = loc.serialize_into(&mut buf);
         assert_eq!(written, LOCATION_HEADER_SIZE + 8);
 
-        let (parsed, consumed) = ObjectLocation::parse(&buf).unwrap();
+        let (parsed, consumed) = parse_aligned(&buf).unwrap();
         assert_eq!(consumed, written);
         assert_eq!(parsed.header.replica_count, 1);
         assert_eq!(parsed.header.extent_length, 0x1_0000);
@@ -312,7 +320,7 @@ mod tests {
         let written = loc.serialize_into(&mut buf);
         assert_eq!(written, LOCATION_HEADER_SIZE + 3 * 8);
 
-        let (parsed, consumed) = ObjectLocation::parse(&buf).unwrap();
+        let (parsed, consumed) = parse_aligned(&buf).unwrap();
         assert_eq!(consumed, written);
         assert_eq!(parsed.header.flags, LOCATION_FLAG_CHUNKED);
         assert_eq!(parsed.header.replica_count, 3);
@@ -324,7 +332,7 @@ mod tests {
     fn parse_buffer_too_small_for_header() {
         let buf = [0u8; 4];
         assert!(matches!(
-            ObjectLocation::parse(&buf),
+            parse_aligned(&buf),
             Err(MetaError::BufferTooSmall { .. })
         ));
     }
@@ -335,7 +343,7 @@ mod tests {
         let mut buf = [0u8; LOCATION_HEADER_SIZE + 8];
         buf[1] = 2; // replica_count
         assert!(matches!(
-            ObjectLocation::parse(&buf),
+            parse_aligned(&buf),
             Err(MetaError::BufferTooSmall { .. })
         ));
     }
@@ -345,7 +353,7 @@ mod tests {
         let mut buf = [0u8; LOCATION_HEADER_SIZE];
         buf[1] = 5; // > MAX_INLINE_REPLICAS
         assert!(matches!(
-            ObjectLocation::parse(&buf),
+            parse_aligned(&buf),
             Err(MetaError::InvalidReplicaCount(5))
         ));
     }

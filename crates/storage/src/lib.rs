@@ -27,6 +27,7 @@ mod freespace;
 mod journal_pin;
 mod node_ptr;
 pub mod page_region;
+mod pod;
 mod preamble;
 pub mod region;
 mod root_pointer;
@@ -58,6 +59,7 @@ pub use {
     freespace::{
         FREESPACE_LRU_REGION_SIZE, FreespaceLru, FreespaceLruKey,
     },
+    pod::{read_aligned, view, view_slice},
     preamble::{
         LAYOUT_VERSION, MAGIC_JOURNAL_SET, MAGIC_PAGE_RUN_INDEX, MAGIC_REGION, MAGIC_RUN_INDEX,
         MAGIC_SUPERBLOCK, Preamble, Structure,

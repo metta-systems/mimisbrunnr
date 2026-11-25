@@ -205,11 +205,10 @@ impl TagBitmapPage {
         device: &D,
         offset: u64,
     ) -> Result<Self, TagBitmapPageError> {
-        let mut buf = vec![0u8; TAG_BITMAP_PAGE_SIZE];
-        device
-            .read_at(offset, &mut buf)
+        let buf = mimisbrunnr_storage::read_aligned(device, offset, TAG_BITMAP_PAGE_SIZE)
             .map_err(|_| TagBitmapPageError::Io)?;
-        let block: Self = bytemuck::pod_read_unaligned(&buf);
+        let block: Self = *mimisbrunnr_storage::view(bytemuck::cast_slice(&buf))
+            .map_err(|_| TagBitmapPageError::Io)?;
         block.validate()?;
         block.verify_crc()?;
         Ok(block)

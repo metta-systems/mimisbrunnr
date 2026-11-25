@@ -21,6 +21,7 @@ use crate::{
     block_device::BlockDevice,
     checksum::checksum64,
     error::StorageError,
+    pod::{view, view_slice},
     preamble::{LAYOUT_VERSION, MAGIC_RUN_INDEX, Preamble, Structure},
 };
 
@@ -478,18 +479,28 @@ struct RunIndex {
     first_data_block: u32,
 }
 
-/// A value read from a region, held in an 8-aligned buffer.
+/// A value read from a region, held in its own 8-aligned buffer, so an on-disk struct in it
+/// can be borrowed in place.
 #[derive(Clone, Debug)]
 pub struct Value {
     buffer: Vec<u64>,
-    start: usize,
     len: usize,
 }
 
 impl Value {
+    /// An 8-aligned copy of `bytes`.
+    fn copy_of(bytes: &[u8]) -> Self {
+        let mut buffer = vec![0u64; bytes.len().div_ceil(8)];
+        bytemuck::cast_slice_mut::<u64, u8>(&mut buffer)[..bytes.len()].copy_from_slice(bytes);
+        Self {
+            buffer,
+            len: bytes.len(),
+        }
+    }
+
     /// The value's bytes; their start is 8-byte aligned.
     pub fn as_bytes(&self) -> &[u8] {
-        &bytemuck::cast_slice::<u64, u8>(&self.buffer)[self.start..self.start + self.len]
+        &bytemuck::cast_slice::<u64, u8>(&self.buffer)[..self.len]
     }
 
     /// The value's bytes, owned.
@@ -497,6 +508,22 @@ impl Value {
         self.as_bytes().to_vec()
     }
 }
+
+impl core::ops::Deref for Value {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.as_bytes()
+    }
+}
+
+impl PartialEq for Value {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_bytes() == other.as_bytes()
+    }
+}
+
+impl Eq for Value {}
 
 /// A region opened for reading and appending: block 0 and every run's index
 /// block, kept in memory; data blocks are read on demand.
@@ -576,7 +603,7 @@ pub(crate) fn read_block_zero<D: BlockDevice>(
 ) -> Result<(BtreeNodeHeader, Vec<u8>), StorageError> {
     let block_zero = read_blocks(device, offset, 0, 1)?;
     let bytes: &[u8] = bytemuck::cast_slice(&block_zero);
-    let header: BtreeNodeHeader = bytemuck::pod_read_unaligned(&bytes[..64]);
+    let header: BtreeNodeHeader = *view(bytes)?;
     match Preamble::identify(bytes)? {
         Structure::Region(found) if found == kind => {}
         Structure::Region(found) => {
@@ -697,7 +724,7 @@ impl Region {
     fn read_run_index<D: BlockDevice>(&self, device: &D, block_no: u32) -> Result<Option<RunIndex>, StorageError> {
         let block = read_blocks(device, self.offset, block_no, 1)?;
         let bytes: &[u8] = bytemuck::cast_slice(&block);
-        let header: RunHeader = bytemuck::pod_read_unaligned(&bytes[..40]);
+        let header: RunHeader = *view(bytes)?;
         let expected_seq = self.runs.len() as u32 + 1;
         if header.pre.magic != MAGIC_RUN_INDEX
             || header.pre.version != LAYOUT_VERSION
@@ -711,15 +738,13 @@ impl Region {
         if header.flags & RUN_FLAG_ENCRYPTED != 0 {
             return Err(StorageError::RunEncrypted);
         }
-        let format_head: KeyFormatHead = bytemuck::pod_read_unaligned(&bytes[40..48]);
+        let format_head: KeyFormatHead = *view(&bytes[40..])?;
         let field_count = format_head.nr_fields as usize;
         if !(1..=8).contains(&field_count) {
             return Err(StorageError::RegionCorrupt("key field count out of range"));
         }
         let fields_end = 48 + field_count * 16;
-        let fields = (0..field_count)
-            .map(|index| bytemuck::pod_read_unaligned(&bytes[48 + index * 16..64 + index * 16]))
-            .collect();
+        let fields = view_slice(&bytes[48..], field_count)?.to_vec();
         let key_format = KeyFormat {
             head: format_head,
             fields,
@@ -730,9 +755,7 @@ impl Region {
         if fences_end > BLOCK_SIZE {
             return Err(StorageError::RegionCorrupt("run index overruns its block"));
         }
-        let blocks = (0..block_count)
-            .map(|index| bytemuck::pod_read_unaligned(&bytes[fields_end + index * 24..fields_end + (index + 1) * 24]))
-            .collect();
+        let blocks = view_slice(&bytes[fields_end..], block_count)?.to_vec();
         Ok(Some(RunIndex {
             header,
             key_format,
@@ -1054,8 +1077,8 @@ impl Region {
     }
 
     /// Every live entry, newest run winning, whiteouts dropped, in key order.
-    pub fn entries<D: BlockDevice, K: RegionKey>(&self, device: &D) -> Result<Vec<(K, Vec<u8>)>, StorageError> {
-        let mut merged: BTreeMap<K, Option<Vec<u8>>> = BTreeMap::new();
+    pub fn entries<D: BlockDevice, K: RegionKey>(&self, device: &D) -> Result<Vec<(K, Value)>, StorageError> {
+        let mut merged: BTreeMap<K, Option<Value>> = BTreeMap::new();
         for run in &self.runs {
             run.key_format.validate::<K>()?;
             for (block_index, block) in run.blocks.iter().enumerate() {
@@ -1064,7 +1087,7 @@ impl Region {
                 }
                 let buffer = self.read_data_block(device, run, block_index)?;
                 for (key, value) in self.block_entries::<D, K>(device, run, &buffer)? {
-                    merged.insert(key, value.map(|value| value.to_vec()));
+                    merged.insert(key, value);
                 }
             }
         }
@@ -1088,7 +1111,7 @@ impl Region {
         buffer: &[u64],
     ) -> Result<Vec<(K, Option<Value>)>, StorageError> {
         let bytes: &[u8] = bytemuck::cast_slice(buffer);
-        let head: DataBlockHead = bytemuck::pod_read_unaligned(&bytes[..8]);
+        let head: DataBlockHead = *view(bytes)?;
         let count = head.entry_count as usize;
         let key_width = run.key_format.key_width();
         let variable = run.key_format.head.value_kind == VALUE_KIND_VARIABLE;
@@ -1117,14 +1140,10 @@ impl Region {
             let value = if flags & RUN_ENTRY_FLAG_WHITEOUT != 0 {
                 None
             } else if flags & RUN_ENTRY_FLAG_LARGE != 0 {
-                let value_ref: LargeValueRef = bytemuck::pod_read_unaligned(&bytes[value_start..value_start + 8]);
+                let value_ref: LargeValueRef = *view(&bytes[value_start..])?;
                 Some(self.read_large_value(device, run, value_ref)?)
             } else {
-                Some(Value {
-                    buffer: buffer.to_vec(),
-                    start: value_start,
-                    len: value_end - value_start,
-                })
+                Some(Value::copy_of(&bytes[value_start..value_end]))
             };
             out.push((key, value));
             value_start = if variable {
@@ -1170,7 +1189,6 @@ impl Region {
         }
         Ok(Value {
             buffer,
-            start: 0,
             len: value_ref.length as usize,
         })
     }

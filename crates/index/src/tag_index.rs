@@ -158,7 +158,8 @@ impl TagIndexValue {
     /// Decode a value read from the region; anything but exactly
     /// [`TAG_INDEX_VALUE_SIZE`] bytes is a corrupt region.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, StorageError> {
-        bytemuck::try_pod_read_unaligned(bytes)
+        bytemuck::try_from_bytes(bytes)
+            .copied()
             .map_err(|_| StorageError::RegionCorrupt("tag directory value is not 40 bytes"))
     }
 }

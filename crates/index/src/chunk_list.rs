@@ -117,7 +117,7 @@ impl ChunkParamsRecord {
                 have: bytes.len(),
             });
         }
-        Ok(bytemuck::pod_read_unaligned(&bytes[..CHUNK_PARAMS_RECORD_SIZE]))
+        Ok(*mimisbrunnr_storage::view(bytes)?)
     }
 }
 

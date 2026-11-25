@@ -336,6 +336,7 @@ impl LeafEntry {
                     have: bytes.len(),
                 });
             }
+            // TODO(INDEX14): the legacy leaf entry puts its structs at offset 14; copied out.
             let spill_ref: BlobRef = bytemuck::pod_read_unaligned(&bytes[14..14 + blob_size]);
             Ok((
                 Self {
@@ -356,6 +357,7 @@ impl LeafEntry {
             let mut asserts = Vec::with_capacity(total as usize);
             for i in 0..(total as usize) {
                 let off = 14 + i * PACKED_ASSERTION_SIZE;
+                // TODO(INDEX14): misaligned legacy leaf entry; copied out.
                 let pa: PackedAssertion =
                     bytemuck::pod_read_unaligned(&bytes[off..off + PACKED_ASSERTION_SIZE]);
                 asserts.push(pa);
@@ -620,6 +622,7 @@ impl ForwardIndex {
                 if body.len() < need {
                     return Err(IndexError::BufferTooSmall { need, have: body.len() });
                 }
+                // TODO(INDEX14): the legacy value puts its structs after a u16 header; copied out.
                 let head_ref: BlockRef = bytemuck::pod_read_unaligned(&body[..need]);
                 read_overflow_chain(device, addressing, head_ref, total)?
             } else {
@@ -630,6 +633,7 @@ impl ForwardIndex {
                 (0..total)
                     .map(|i| {
                         let off = i * PACKED_ASSERTION_SIZE;
+                        // TODO(INDEX14): misaligned legacy value body; copied out.
                         bytemuck::pod_read_unaligned::<PackedAssertion>(
                             &body[off..off + PACKED_ASSERTION_SIZE],
                         )
@@ -760,10 +764,10 @@ fn read_overflow_chain<D: BlockDevice>(
             return Err(IndexError::CorruptOverflowChain("chain exceeds expected length"));
         }
         let offset = addressing.block_offset(&cur)?;
-        let mut buf = vec![0u8; FORWARD_OVERFLOW_REGION_SIZE];
-        device.read_at(offset, &mut buf)?;
+        let words = mimisbrunnr_storage::read_aligned(device, offset, FORWARD_OVERFLOW_REGION_SIZE)?;
+        let buf: &[u8] = bytemuck::cast_slice(&words);
 
-        let header = BtreeNodeHeader::parse(&buf)?;
+        let header = BtreeNodeHeader::parse(buf)?;
         let header_kind = header.pre.kind;
         if header_kind != BtreeKind::ForwardOverflow as u16 {
             return Err(IndexError::CorruptOverflowChain(
@@ -782,15 +786,13 @@ fn read_overflow_chain<D: BlockDevice>(
                 "payload_used exceeds region capacity",
             ));
         }
-        for i in 0..live_count {
-            let off = FORWARD_OVERFLOW_ENTRIES_OFFSET + i * PACKED_ASSERTION_SIZE;
-            let pa: PackedAssertion =
-                bytemuck::pod_read_unaligned(&buf[off..off + PACKED_ASSERTION_SIZE]);
-            out.push(pa);
-        }
+        out.extend_from_slice(mimisbrunnr_storage::view_slice::<PackedAssertion>(
+            &buf[FORWARD_OVERFLOW_ENTRIES_OFFSET..],
+            live_count,
+        )?);
 
         // Read trailing next_page link.
-        cur = bytemuck::pod_read_unaligned(&buf[FORWARD_OVERFLOW_NEXT_PAGE_OFFSET..]);
+        cur = *mimisbrunnr_storage::view(&buf[FORWARD_OVERFLOW_NEXT_PAGE_OFFSET..])?;
     }
     if out.len() != expected_total {
         return Err(IndexError::CorruptOverflowChain(
