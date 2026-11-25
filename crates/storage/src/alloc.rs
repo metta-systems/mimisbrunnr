@@ -135,7 +135,7 @@ pub enum BucketKind {
     Node = 2,
     /// Object extents and chunks (BLOB-DESIGN).
     Data = 3,
-    /// Small-object blocks (BLOB-D4).
+    /// Small-object blocks (BLOB-DESIGN "Small-object blocks").
     Packed = 4,
     /// Erasure-coding stripes (future).
     Stripe = 5,

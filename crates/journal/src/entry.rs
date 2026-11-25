@@ -129,7 +129,7 @@ record! {
     /// One object packed into a small-object block (16 bytes).
     PackedSlot {
         oid: u64,
-        /// Slot address (layout per BLOB-D4).
+        /// Slot address within a slotted small-object block (BLOB-DESIGN "Small-object blocks").
         slot: [u8; 8],
     }
 }

@@ -103,7 +103,7 @@ enum BucketKind {
     Journal   = 1,                           // journal buckets (JOURNAL-DESIGN§1.1)
     Node      = 2,                           // B+ tree nodes and positional regions (BTREE-DESIGN§1)
     Data      = 3,                           // object extents and chunks (BLOB-DESIGN)
-    Packed    = 4,                           // small-object blocks (BLOB-D4)
+    Packed    = 4,                           // small-object blocks (BLOB-DESIGN)
     Stripe    = 5,                           // erasure-coding stripes (future)
     Reserved  = 6,                           // copygc forward-progress reserve
     Bad       = 7,                           // a write, read or checksum failed in it; never allocated

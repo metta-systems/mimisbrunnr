@@ -28,24 +28,17 @@ The order in which plan items across all scopes should land, by dependency. Task
 
 ## Sequence
 
-Steps 1–7 replace the prototype's shortcuts with the specified binary formats and a pool that assembles from its devices, before the device target. Each step's items keep their stated prerequisites.
+Steps 1–6 replace the prototype's shortcuts with the specified binary formats and a pool that assembles from its devices, before the device target. Each step's items keep their stated prerequisites.
 
-### 1. Format decisions
-
-Each fixes a layout that later steps write; decide them first.
-
-- [BLOB-D4](blob-decisions.md) — small-object bucket layout.
-
-### 2. Binary formats that need no new allocation
+### 1. Binary formats that need no new allocation
 
 Independent of each other unless an order is given.
 
-- **Encodings** (FORMAT-DESIGN§1.6): [QUERY11](query-implementation-plan.md) and [ONTOLOGY10](ontology-implementation-plan.md); after QUERY11, [SUBSCRIPTION7](subscriptions-implementation-plan.md) and [POOL5](pool-implementation-plan.md) (native placement-rules tree).
+- **Encodings** (FORMAT-DESIGN§1.6): [ONTOLOGY10](ontology-implementation-plan.md) — per-record ontology tree; then [ONTOLOGY1](ontology-implementation-plan.md) — single tag-id allocator with ad-hoc tags in `local` — [ONTOLOGY15](ontology-implementation-plan.md) — tag uids and name resolution — and [ONTOLOGY11](ontology-implementation-plan.md) — ontology journal ops; after ONTOLOGY15, [QUERY11](query-implementation-plan.md); after QUERY11, [SUBSCRIPTION7](subscriptions-implementation-plan.md) and [POOL5](pool-implementation-plan.md) (native placement-rules tree).
 - [POOL1](pool-implementation-plan.md) — one disk-descriptor tree.
 - [METADATA3](metadata-implementation-plan.md) — packed-key backpointer table.
-- [ONTOLOGY10](ontology-implementation-plan.md) (per-record ontology tree, in the encodings group above), then [ONTOLOGY1](ontology-implementation-plan.md) — single tag-id allocator with ad-hoc tags in `local` — and [ONTOLOGY15](ontology-implementation-plan.md) — tag uids and name resolution; [ONTOLOGY11](ontology-implementation-plan.md) — ontology journal ops.
 
-### 3. Term index
+### 2. Term index
 
 The term dictionary, postings and forward index replace every index structure, so they land before the tree machinery that writes them (INDEX-DESIGN).
 
@@ -55,7 +48,7 @@ The term dictionary, postings and forward index replace every index structure, s
 4. [ONTOLOGY16](ontology-implementation-plan.md) — attribute flavours and key options (after INDEX15); then [INDEX18](index-implementation-plan.md) — hierarchy tries with roll-ups — and [INDEX19](index-implementation-plan.md) — n-gram postings over distinct values.
 5. [METADATA7](metadata-implementation-plan.md) — `ObjectRecord` with content locator, one object table (after INDEX14).
 
-### 4. Live tree machinery
+### 3. Live tree machinery
 
 1. [BTREE4](btree-implementation-plan.md) — separator keys for descent.
 2. [JOURNAL2](journal-implementation-plan.md) — trim respects pins; [JOURNAL10](journal-implementation-plan.md) — group commit and durability levels.
@@ -64,7 +57,7 @@ The term dictionary, postings and forward index replace every index structure, s
 5. [JOURNAL4](journal-implementation-plan.md) — checkpoint cadence driver; then [ENGINE13](engine-implementation-plan.md) — step-driven engine.
 6. [SUBSCRIPTION2](subscriptions-implementation-plan.md) — per-subscription COW check.
 
-### 5. Copy-on-write allocation
+### 4. Copy-on-write allocation
 
 1. [ENGINE3](engine-implementation-plan.md) — COW commit; then [ALLOCATION10](allocation-implementation-plan.md) — derived live sectors (also after METADATA3); then [JOURNAL12](journal-implementation-plan.md) — root in the journal; then [ENGINE12](engine-implementation-plan.md) — superblock and root list; then [POOL3](pool-implementation-plan.md) — pool state record, [ENGINE11](engine-implementation-plan.md) — typed chunking defaults in pool state, and [POOL7](pool-implementation-plan.md) — pool assembled from its devices, no `pool.toml` (after POOL1); then [POOL12](pool-implementation-plan.md) — disk ids from the counter, journal found by superblock, and [TOOLING13](tooling-implementation-plan.md) — engine tests on an in-memory device; then [POOL8](pool-implementation-plan.md) — administrative changes commit by checkpoint.
 2. [ALLOCATION3](allocation-implementation-plan.md) — resident generations and the dereference check.
@@ -76,26 +69,26 @@ The term dictionary, postings and forward index replace every index structure, s
 8. [METADATA4](metadata-implementation-plan.md) — metadata wire-form cleanup.
 9. [INDEX6](index-implementation-plan.md) — footprint benchmark.
 
-### 6. Content paths and legacy blob retirement
+### 5. Content paths and legacy blob retirement
 
 1. [BLOB1](blob-implementation-plan.md), [BLOB2](blob-implementation-plan.md), [BLOB5](blob-implementation-plan.md); then [JOURNAL11](journal-implementation-plan.md) — one barrier per commit with extent verification.
 2. [ENGINE5](engine-implementation-plan.md) — backpointers in the engine; [METADATA8](metadata-implementation-plan.md) — content map; then [METADATA6](metadata-implementation-plan.md) — blob reclaim and tombstone expiry (after METADATA-D3).
-3. [BLOB3](blob-implementation-plan.md), [BLOB4](blob-implementation-plan.md) — chunk writes with deduplication, chunk boundaries; then [BLOB8](blob-implementation-plan.md) — tiny objects (after BLOB-D4), [JOURNAL14](journal-implementation-plan.md) — object lifecycle ops, and [BLOB9](blob-implementation-plan.md) — streaming objects.
+3. [BLOB3](blob-implementation-plan.md), [BLOB4](blob-implementation-plan.md) — chunk writes with deduplication, chunk boundaries; then [BLOB8](blob-implementation-plan.md) — tiny objects, [JOURNAL14](journal-implementation-plan.md) — object lifecycle ops, and [BLOB9](blob-implementation-plan.md) — streaming objects.
 4. [JOURNAL13](journal-implementation-plan.md) — optional retained history; then [BLOB6](blob-implementation-plan.md), [UNIX1](unix-implementation-plan.md), [ENGINE6](engine-implementation-plan.md), [ENGINE7](engine-implementation-plan.md), then [ENGINE8](engine-implementation-plan.md) — no legacy blob.
 
-### 7. Device target
+### 6. Device target
 
 [ENGINE10](engine-implementation-plan.md) — the `no_std` engine over a sector-level `BlockDevice` (operations-design "Deployment targets"), once steps 2–6 have fixed the formats it reads.
 
-### 8. Snapshots
+### 7. Snapshots
 
 [SNAPSHOT1](snapshots-implementation-plan.md) through [SNAPSHOT6](snapshots-implementation-plan.md).
 
-### 9. Reconcile and allocation completeness
+### 8. Reconcile and allocation completeness
 
 [RECONCILE1](reconcile-implementation-plan.md), [RECONCILE2](reconcile-implementation-plan.md), [RECONCILE9](reconcile-implementation-plan.md) (scans), then [RECONCILE3](reconcile-implementation-plan.md) through [RECONCILE8](reconcile-implementation-plan.md), [RECONCILE10](reconcile-implementation-plan.md) (background deduplication), [INDEX17](index-implementation-plan.md) (term reclamation), with [ALLOCATION7](allocation-implementation-plan.md), [ALLOCATION8](allocation-implementation-plan.md) and [POOL6](pool-implementation-plan.md) (disk evacuation); then [POOL2](pool-implementation-plan.md).
 
-### 10. Cluster sync
+### 9. Cluster sync
 
 [CLUSTER1](cluster-implementation-plan.md) and [CLUSTER9](cluster-implementation-plan.md) (peer records and change export; both after CLUSTER-D7), then [CLUSTER2](cluster-implementation-plan.md) (after CLUSTER-D2 and CLUSTER-D6), [CLUSTER7](cluster-implementation-plan.md), [CLUSTER8](cluster-implementation-plan.md); [CLUSTER10](cluster-implementation-plan.md) (chunk transfer, after METADATA8, BLOB3 and CLUSTER-D10), then [CLUSTER11](cluster-implementation-plan.md) (transfer records) and [CLUSTER5](cluster-implementation-plan.md) (after CLUSTER-D3); then [CLUSTER6](cluster-implementation-plan.md).
 

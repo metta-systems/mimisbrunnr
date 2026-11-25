@@ -378,7 +378,7 @@ WriteInline      : { oid: u64, content_hash: [u8;32], data: bytes }
                    //   a larger one is packed into a small-object block by PackObjects.
 PackObjects      : { block: ReplicaSet, slots: [(oid: u64, slot: [u8; 8]); N] }
                    // Small-object block written with these objects' bytes: sets each
-                   //   object's Packed locator to its slot (slot address layout per BLOB-D4)
+                   //   object's Packed locator to its slot (BLOB-DESIGN "Small-object blocks")
                    //   and inserts the block's PackedBlock backpointer per replica; the
                    //   WriteInline entries it packs no longer pin the journal.
 

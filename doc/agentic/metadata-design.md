@@ -221,7 +221,7 @@ enum ContentKind {
     None    = 0,      // no content yet (new object, or a stream before its first chunk)
     Extent  = 1,      // one chunk, located in the record
     Chunks  = 2,      // ordered chunks, keyed by offset in the content map (METADATA-DESIGN§1.3)
-    Packed  = 3,      // a slot in a small-object bucket (BLOB-D4: layout of small-object blocks)
+    Packed  = 3,      // a slot in a small-object block (BLOB-DESIGN "Small-object blocks")
     Inline  = 4,      // the content itself, at most 40 bytes, in the locator
     Remote  = 5,      // content held by other nodes only (CLUSTER-D3: reads of partially present content)
 }
@@ -256,9 +256,9 @@ const RECORD_FLAG_HASH_TWEAK: u8 = 1 << 0;   // Extent: the chunk is encrypted w
 - **Chunks** — every other object with local content: its chunks are keys of the content map
   under the object's id (METADATA-DESIGN§1.3); the locator holds the boundary parameters it was
   cut with.
-- **Packed** — the object's bytes are one slot of a small-object block; the locator's layout is
-  set by BLOB-D4 (the layout of small-object blocks: slotted blocks, size classes or log buckets)
-  and names up to 40 bytes of slot address across its replicas.
+- **Packed** — the object's bytes are one slot of a slotted small-object block (BLOB-DESIGN
+  "Small-object blocks"); the locator names the block in each replica and the slot within it,
+  in at most 40 bytes.
 - **Inline** — objects of at most 40 bytes: the locator holds the bytes themselves,
   `length = stored_length ≤ 40`, `compression = None`, `replica_count = 0`. Such an object
   uses no blob space, packed slot or backpointer, is read with its record and replicates with
@@ -463,8 +463,8 @@ enum OwnerKind {
                                              //   in that object, 0 for an Extent locator
     BtreeNode        = 1,                    // owner_key = (BtreeKind, level, min_key prefix);
                                              //   covers every tree node and radix node
-    PackedBlock      = 2,                    // owner_key = small-object block id (BLOB-D4: the layout
-                                             //   of small-object blocks); the block names the
+    PackedBlock      = 2,                    // owner_key = small-object block id (BLOB-DESIGN
+                                             //   "Small-object blocks"); the block names the
                                              //   ObjectId of each of its slots
     Staging          = 3,                    // owner_key = (oid, end_offset) of a chunk being
                                              //   fetched in verified groups (CLUSTER-DESIGN§3.1);

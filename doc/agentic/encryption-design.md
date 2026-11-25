@@ -51,8 +51,8 @@ The on-disk layout is encryption-aware but encryption-agnostic:
     the data area holds fewer distinct ciphertexts than the logical content. Anyone holding the
     metadata key can see which objects share chunks. The deduplication domain is one key: a
     chunk under one key never matches a chunk under another (ACCESS-D7, keys per realm);
-  - a packed small-object block: `(block_id || block_no)`, with the block identifier BLOB-D4
-    defines, stable across moves.
+  - a packed small-object block: `(block_id || block_no)`, with the block identifier of
+    BLOB-DESIGN "Small-object blocks", stable across moves.
 - **Journal**: each journal set's entries are **AES-256-GCM** authenticated as one unit when
   `JSET_FLAG_ENCRYPTED` is set (JOURNAL-DESIGN§1.2).
   - **Key**: the pool's journal key from the key hierarchy — one key for the whole journal, so
