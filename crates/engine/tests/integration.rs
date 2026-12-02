@@ -471,6 +471,36 @@ fn tag_ids_never_reused_after_reopen() {
 }
 
 #[test]
+fn removing_the_newest_tags_and_reopening_never_lowers_the_tag_counter() {
+    let tmp = TempDir::new().unwrap();
+    let (cfg, cfg_path) = small_pool(&tmp);
+
+    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let adhoc = de.engine.register_tag("adhoc");
+    let (car, vehicle) = install_car_vehicle(&mut de.engine);
+    let newest = car.max(vehicle);
+    // Scrubbing the module removes the tags holding the largest ids.
+    let module_id = de
+        .engine
+        .ontology
+        .installed_modules
+        .keys()
+        .find(|id| id.as_str() != mimisbrunnr_ontology::LOCAL_MODULE_ID)
+        .unwrap()
+        .clone();
+    de.engine.ontology.scrub(&module_id).unwrap();
+    de.commit().unwrap();
+    drop(de);
+
+    let mut de = DiskEngine::open(&cfg_path).unwrap();
+    assert_eq!(de.engine.resolve_tag_name("car"), None);
+    let later = de.engine.register_tag("later");
+    assert!(later > newest, "{later:?} must be above the removed {newest:?}");
+    let local = &de.engine.ontology.installed_modules[mimisbrunnr_ontology::LOCAL_MODULE_ID];
+    assert_eq!(local.installed_tags, vec![adhoc, later]);
+}
+
+#[test]
 fn disk_engine_read_blob_round_trips_in_memory() {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);

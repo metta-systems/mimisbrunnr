@@ -529,7 +529,7 @@ fn low32_of(oid: ObjectId) -> u32 {
 #[cfg(test)]
 mod tests {
     use mimisbrunnr_index::{ForwardIndex, KvIndex, TagIndex};
-    use mimisbrunnr_ontology::{IdAllocator, OntologyModule, OntologyState};
+    use mimisbrunnr_ontology::{OntologyModule, OntologyState};
     use mimisbrunnr_types::{ObjectId, TagDefinition, TagId, TagSemantics};
 
     use super::*;
@@ -563,7 +563,6 @@ mod tests {
         PathProjection,
     ) {
         let mut state = OntologyState::new();
-        let mut alloc = IdAllocator::new();
         let module = OntologyModule {
             id: "test".into(),
             version: "0.1.0".into(),
@@ -578,7 +577,7 @@ mod tests {
             implications: vec![],
             relations: vec![],
         };
-        state.install(module, &mut alloc).unwrap();
+        state.install(module).unwrap();
 
         let electronic = state.names["electronic"];
         let portable = state.names["portable"];

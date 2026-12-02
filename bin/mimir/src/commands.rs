@@ -447,14 +447,21 @@ pub fn run_ontology_remove<W: Write>(
     Ok(())
 }
 
-/// `mimir ontology orphans` — tags not registered by any installed module.
+/// `mimir ontology orphans` — tags not registered by any installed module
+/// other than `local` (ad-hoc tags).
 pub fn run_ontology_orphans<W: Write>(
     engine: &mut DiskEngine,
     out: &mut W,
 ) -> CommandResult {
     use std::collections::BTreeSet;
     let mut owned: BTreeSet<TagId> = BTreeSet::new();
-    for m in engine.engine.ontology.installed_modules.values() {
+    for m in engine
+        .engine
+        .ontology
+        .installed_modules
+        .values()
+        .filter(|m| m.id != mimisbrunnr::ontology::LOCAL_MODULE_ID)
+    {
         owned.extend(m.installed_tags.iter().copied());
     }
     let mut orphans: Vec<TagId> = engine

@@ -17,8 +17,8 @@ use crate::error::OntologyError;
 /// In-memory representation of a parsed ontology module.
 ///
 /// Tag IDs in `tags` are placeholders set to `TagId::new(0)` until install
-/// time, when [`crate::OntologyState::install`] allocates real IDs through an
-/// [`IdAllocator`].
+/// time, when [`crate::OntologyState::install`] allocates real IDs from the
+/// ontology's tag counter.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OntologyModule {
     pub id: ModuleId,
@@ -46,40 +46,6 @@ pub struct InstallResult {
     pub module_name: String,
 }
 
-/// Allocates fresh [`TagId`]s during module install. Reused across installs
-/// so IDs never collide.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct IdAllocator {
-    next: u32,
-}
-
-impl IdAllocator {
-    /// New allocator starting at `1` (id `0` is reserved as the "unallocated"
-    /// sentinel).
-    pub fn new() -> Self {
-        Self { next: 1 }
-    }
-
-    /// Allocator that begins issuing IDs at `start`.
-    pub fn starting_at(start: u32) -> Self {
-        Self {
-            next: start.max(1),
-        }
-    }
-
-    pub fn next_id(&mut self) -> TagId {
-        let id = TagId::new(self.next);
-        self.next += 1;
-        id
-    }
-
-    /// Bump the allocator past `id` so future allocations don't collide.
-    pub fn observe(&mut self, id: TagId) {
-        if id.raw() >= self.next {
-            self.next = id.raw() + 1;
-        }
-    }
-}
 
 // -------------------------------------------------------------------------
 // TOML schema (serde-shaped wire types).
@@ -488,20 +454,6 @@ fn encode_storage(p: Option<&StoragePolicy>) -> Option<TomlStoragePolicy> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn id_allocator_starts_at_one() {
-        let mut a = IdAllocator::new();
-        assert_eq!(a.next_id().raw(), 1);
-        assert_eq!(a.next_id().raw(), 2);
-    }
-
-    #[test]
-    fn id_allocator_observe_advances() {
-        let mut a = IdAllocator::new();
-        a.observe(TagId::new(42));
-        assert_eq!(a.next_id().raw(), 43);
-    }
 
     #[test]
     fn parse_design_42_example() {

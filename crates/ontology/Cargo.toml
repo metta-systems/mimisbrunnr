@@ -9,6 +9,7 @@ license.workspace = true
 mimisbrunnr-storage = { workspace = true }
 mimisbrunnr-types = { workspace = true }
 blake3 = { workspace = true }
+rand = { workspace = true }
 log = { workspace = true }
 petgraph = { workspace = true }
 serde = { workspace = true }

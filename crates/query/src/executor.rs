@@ -403,7 +403,7 @@ mod tests {
     use {
         super::*,
         mimisbrunnr_index::{ForwardIndex, KvIndex, RangeIndex, TagIndex},
-        mimisbrunnr_ontology::{IdAllocator, OntologyModule, OntologyState},
+        mimisbrunnr_ontology::{OntologyModule, OntologyState},
         mimisbrunnr_types::{ObjectId, TagId, TagOrigin, Value},
     };
 
@@ -449,7 +449,6 @@ mod tests {
     }
 
     fn install_chain(state: &mut OntologyState, names: &[&str], implications: &[(&str, &str)]) {
-        let mut alloc = IdAllocator::new();
         let module = OntologyModule {
             id: "test".into(),
             version: "0.1.0".into(),
@@ -461,7 +460,7 @@ mod tests {
                 .collect(),
             relations: vec![],
         };
-        state.install(module, &mut alloc).unwrap();
+        state.install(module).unwrap();
     }
 
     fn bm_to_vec(bm: &RoaringBitmap) -> Vec<u32> {

@@ -16,7 +16,7 @@ use mimisbrunnr_storage::{
     region::{Region, RegionParams, RunEntry},
 };
 use mimisbrunnr_types::{
-    ChunkParams, ChunkingAlgo, CompressionAlgo, ModuleId, NodeId, StoragePolicy, TagDefinition,
+    ChunkParams, ChunkingAlgo, CompressionAlgo, ModuleId, StoragePolicy, TagDefinition,
     TagId, TagRelation, TagSemantics, ValueType,
 };
 
@@ -24,7 +24,7 @@ use crate::{
     error::{OntologyError, StorageAxis},
     implication_dag::ImplicationDag,
     materializer::Materializer,
-    module::{IdAllocator, InstallResult, OntologyModule},
+    module::{InstallResult, OntologyModule},
     records::{
         self, CompressionRecord, OntologyKey, RECORD_KIND_MODULE, RECORD_KIND_RULE, RECORD_KIND_TAG,
         RuleParams, RuleRecord, StoragePolicyRecord, TagRecord, Target, Uid,
@@ -90,6 +90,9 @@ pub struct OntologyState {
     pub uids: HashMap<TagId, Uid>,
     /// Alias name → the tag it names; stored in that tag's record.
     pub aliases: BTreeMap<String, TagId>,
+    /// The next `TagId` to allocate; ids are never reused. TODO(ENGINE7):
+    /// the `Tag` counter of the root list head (ENGINE-DESIGN§1.2).
+    pub next_tag_id: u32,
     /// Rule id of every rule record.
     rule_ids: BTreeMap<RuleIdentity, u64>,
     /// Region offset and record images as last flushed or loaded.
@@ -107,11 +110,8 @@ pub fn module_tag_uid(module_id: &str, name: &str) -> Uid {
     uid_of(&[b"mimir-tag", module_id.as_bytes(), &[0], name.as_bytes()])
 }
 
-/// An ad-hoc tag's uid, unique per node. TODO(ONTOLOGY1): random, with the
-/// `local` module in its provenance.
-fn ad_hoc_tag_uid(node_id: NodeId, tag: TagId) -> Uid {
-    uid_of(&[b"mimir-local-tag", &node_id.to_le_bytes(), &tag.raw().to_le_bytes()])
-}
+/// Id of the pool's module that declares ad-hoc tags.
+pub const LOCAL_MODULE_ID: &str = "local";
 
 fn uid_of(parts: &[&[u8]]) -> Uid {
     let mut hasher = blake3::Hasher::new();
@@ -130,19 +130,15 @@ impl OntologyState {
 
     /// Install a module. Performs SPECIFICATION-DESIGN§3.5's static invariant check before
     /// committing — refuses install on conflict, leaving state untouched.
-    pub fn install(
-        &mut self,
-        module: OntologyModule,
-        allocator: &mut IdAllocator,
-    ) -> Result<InstallResult, OntologyError> {
-        if self.installed_modules.contains_key(&module.id) {
+    pub fn install(&mut self, module: OntologyModule) -> Result<InstallResult, OntologyError> {
+        if self.installed_modules.contains_key(&module.id) || module.id == LOCAL_MODULE_ID {
             return Err(OntologyError::ModuleAlreadyInstalled(module.id));
         }
 
         // Snapshot the current state so we can roll back on failure.
         let backup = self.clone();
 
-        match self.install_inner(module, allocator) {
+        match self.install_inner(module) {
             Ok(res) => Ok(res),
             Err(e) => {
                 *self = backup;
@@ -151,11 +147,7 @@ impl OntologyState {
         }
     }
 
-    fn install_inner(
-        &mut self,
-        module: OntologyModule,
-        allocator: &mut IdAllocator,
-    ) -> Result<InstallResult, OntologyError> {
+    fn install_inner(&mut self, module: OntologyModule) -> Result<InstallResult, OntologyError> {
         let module_id = module.id.clone();
         let module_name = module.name.clone();
         let module_version = module.version.clone();
@@ -181,12 +173,11 @@ impl OntologyState {
 
         // Step 1: register tags. Skip if name already exists.
         for def in module.tags {
-            if let Some(&existing) = self.names.get(&def.name) {
+            if self.names.contains_key(&def.name) {
                 tags_skipped += 1;
-                allocator.observe(existing);
                 continue;
             }
-            let id = allocator.next_id();
+            let id = self.allocate_tag_id();
             let mut new_def = def;
             new_def.id = id;
             // A member constraint is a `Requires` rule on the collection.
@@ -354,9 +345,7 @@ impl OntologyState {
         // Remove the record so install() doesn't trip the duplicate check.
         let prev_record = self.installed_modules.remove(&new.id).unwrap();
 
-        // Allocator that picks up where we are.
-        let mut allocator = self.fresh_allocator();
-        match self.install_inner(new, &mut allocator) {
+        match self.install_inner(new) {
             Ok(mut res) => {
                 // Carry over previously installed_tags so scrub still
                 // covers them, plus any newly added.
@@ -588,22 +577,23 @@ impl OntologyState {
         Ok(())
     }
 
-    fn fresh_allocator(&self) -> IdAllocator {
-        let max = self
-            .tags
-            .keys()
-            .map(|t| t.raw())
-            .max()
-            .map(|m| m + 1)
-            .unwrap_or(1);
-        IdAllocator::starting_at(max)
+    /// The next `TagId`, from 1 upward, never reused.
+    fn allocate_tag_id(&mut self) -> TagId {
+        let id = self.next_tag_id.max(1);
+        self.next_tag_id = id + 1;
+        TagId::new(id)
     }
 
-    /// Register an ad-hoc label (no module) under `id`.
-    pub fn register_ad_hoc(&mut self, id: TagId, name: &str, node_id: NodeId) {
+    /// The tag named `name`, or a new ad-hoc label declared by the `local`
+    /// module with a random uid (ONTOLOGY-DESIGN "Identity").
+    pub fn register_ad_hoc(&mut self, name: &str) -> TagId {
+        if let Some(&existing) = self.names.get(name) {
+            return existing;
+        }
+        let id = self.allocate_tag_id();
         self.dag.add_tag(id);
         self.names.insert(name.to_owned(), id);
-        self.uids.insert(id, ad_hoc_tag_uid(node_id, id));
+        self.uids.insert(id, rand::random());
         self.tags.insert(id, TagDefinition {
             id,
             name: name.into(),
@@ -611,6 +601,20 @@ impl OntologyState {
             implies: vec![],
             storage: None,
         });
+        self.installed_modules
+            .entry(LOCAL_MODULE_ID.to_owned())
+            .or_insert_with(|| ModuleRecord {
+                id: LOCAL_MODULE_ID.to_owned(),
+                version: String::new(),
+                name: LOCAL_MODULE_ID.to_owned(),
+                digest: [0; 32],
+                installed_tags: Vec::new(),
+                installed_implications: Vec::new(),
+                installed_relations: Vec::new(),
+            })
+            .installed_tags
+            .push(id);
+        id
     }
 
     // ---------------------------------------------------------------------
@@ -856,6 +860,9 @@ impl OntologyState {
             }
             state.rule_ids.insert(identity, rule_id);
         }
+        // A floor only: the persisted counter (TODO(ENGINE7)) can be higher
+        // when the newest tags were removed.
+        state.next_tag_id = state.tags.keys().map(|tag| tag.raw()).max().map_or(1, |highest| highest + 1);
         Ok(state)
     }
 }
@@ -1018,13 +1025,12 @@ mod tests {
     #[test]
     fn install_basic() {
         let mut state = OntologyState::new();
-        let mut alloc = IdAllocator::new();
         let m = module(
             "core",
             vec![label("file"), label("binary"), label("vehicle")],
             &[("binary", "file")],
         );
-        let res = state.install(m, &mut alloc).unwrap();
+        let res = state.install(m).unwrap();
         assert_eq!(res.tags_registered, 3);
         assert_eq!(res.tags_skipped, 0);
         assert_eq!(res.implications_added, 1);
@@ -1035,13 +1041,12 @@ mod tests {
     #[test]
     fn install_idempotent_re_install_skips() {
         let mut state = OntologyState::new();
-        let mut alloc = IdAllocator::new();
         let m = module("core", vec![label("file"), label("binary")], &[]);
-        state.install(m, &mut alloc).unwrap();
+        state.install(m).unwrap();
 
         // Second module redeclares one of the same tag names.
         let m2 = module("ext", vec![label("file"), label("media")], &[]);
-        let res = state.install(m2, &mut alloc).unwrap();
+        let res = state.install(m2).unwrap();
         assert_eq!(res.tags_registered, 1);
         assert_eq!(res.tags_skipped, 1);
         // Total tags = file, binary, media
@@ -1051,12 +1056,11 @@ mod tests {
     #[test]
     fn install_duplicate_module_id_errors() {
         let mut state = OntologyState::new();
-        let mut alloc = IdAllocator::new();
         state
-            .install(module("core", vec![label("a")], &[]), &mut alloc)
+            .install(module("core", vec![label("a")], &[]))
             .unwrap();
         let err = state
-            .install(module("core", vec![label("b")], &[]), &mut alloc)
+            .install(module("core", vec![label("b")], &[]))
             .unwrap_err();
         assert!(matches!(err, OntologyError::ModuleAlreadyInstalled(_)));
     }
@@ -1065,7 +1069,6 @@ mod tests {
     fn axis_conflict_blocks_install() {
         // archive and log both declare chunking, neither implies the other.
         let mut state = OntologyState::new();
-        let mut alloc = IdAllocator::new();
         let m = module(
             "core",
             vec![
@@ -1074,7 +1077,7 @@ mod tests {
             ],
             &[],
         );
-        let err = state.install(m, &mut alloc).unwrap_err();
+        let err = state.install(m).unwrap_err();
         match err {
             OntologyError::AxisConflict {
                 axis,
@@ -1097,7 +1100,6 @@ mod tests {
     fn axis_chain_install_succeeds() {
         // file → binary → vm-disk all declare chunking; vm-disk wins.
         let mut state = OntologyState::new();
-        let mut alloc = IdAllocator::new();
         let m = module(
             "chain",
             vec![
@@ -1107,14 +1109,13 @@ mod tests {
             ],
             &[("binary", "file"), ("vm-disk", "binary")],
         );
-        let res = state.install(m, &mut alloc);
+        let res = state.install(m);
         assert!(res.is_ok(), "got {res:?}");
     }
 
     #[test]
     fn resolve_policy_inherits_from_ancestor() {
         let mut state = OntologyState::new();
-        let mut alloc = IdAllocator::new();
         let m = module(
             "x",
             vec![
@@ -1123,7 +1124,7 @@ mod tests {
             ],
             &[("binary", "file")],
         );
-        state.install(m, &mut alloc).unwrap();
+        state.install(m).unwrap();
         let binary = state.names["binary"];
         let resolved = state.resolve_policy(&[binary], &StoragePolicy::default());
         assert_eq!(resolved.compression, Some(CompressionAlgo::Zstd(9)));
@@ -1132,7 +1133,6 @@ mod tests {
     #[test]
     fn resolve_policy_descendant_overrides() {
         let mut state = OntologyState::new();
-        let mut alloc = IdAllocator::new();
         let m = module(
             "x",
             vec![
@@ -1144,7 +1144,7 @@ mod tests {
             ],
             &[("binary", "file")],
         );
-        state.install(m, &mut alloc).unwrap();
+        state.install(m).unwrap();
         let binary = state.names["binary"];
         let resolved = state.resolve_policy(&[binary], &StoragePolicy::default());
         assert_eq!(resolved.compression, Some(CompressionAlgo::Lz4));
@@ -1153,9 +1153,8 @@ mod tests {
     #[test]
     fn resolve_policy_falls_back_to_default() {
         let mut state = OntologyState::new();
-        let mut alloc = IdAllocator::new();
         state
-            .install(module("x", vec![label("plain")], &[]), &mut alloc)
+            .install(module("x", vec![label("plain")], &[]))
             .unwrap();
         let plain = state.names["plain"];
         let default = StoragePolicy {
@@ -1169,19 +1168,16 @@ mod tests {
     #[test]
     fn scrub_removes_exclusive_keeps_shared() {
         let mut state = OntologyState::new();
-        let mut alloc = IdAllocator::new();
         // module A registers `media` and `audio`
         state
             .install(
                 module("A", vec![label("media"), label("audio")], &[]),
-                &mut alloc,
             )
             .unwrap();
         // module B re-declares `media` (will be skipped) and adds `video`
         state
             .install(
                 module("B", vec![label("media"), label("video")], &[]),
-                &mut alloc,
             )
             .unwrap();
 
@@ -1214,9 +1210,8 @@ mod tests {
     #[test]
     fn upgrade_adds_new_tags() {
         let mut state = OntologyState::new();
-        let mut alloc = IdAllocator::new();
         state
-            .install(module("m", vec![label("a")], &[]), &mut alloc)
+            .install(module("m", vec![label("a")], &[]))
             .unwrap();
         let upgrade = OntologyModule {
             id: "m".into(),
@@ -1267,7 +1262,6 @@ mod tests {
     fn ontology_region_round_trip_preserves_state() {
         let (_dir, dev) = fresh_device();
         let mut state = OntologyState::new();
-        let mut alloc = IdAllocator::new();
         state
             .install(
                 module(
@@ -1279,13 +1273,11 @@ mod tests {
                     ],
                     &[("binary", "file")],
                 ),
-                &mut alloc,
             )
             .unwrap();
         state
             .install(
                 module("ext", vec![label("media"), label("audio")], &[]),
-                &mut alloc,
             )
             .unwrap();
 
@@ -1311,38 +1303,59 @@ mod tests {
     fn creating_one_tag_writes_one_record_and_removals_survive_reopen() {
         let (_dir, dev) = fresh_device();
         let mut state = OntologyState::new();
-        let mut alloc = IdAllocator::new();
         state
-            .install(module("core", vec![label("file"), label("binary")], &[("binary", "file")]), &mut alloc)
+            .install(module("core", vec![label("file"), label("binary")], &[("binary", "file")]))
             .unwrap();
         // Two tags, one rule, one module.
         assert_eq!(state.flush_to_region(&dev, 0).unwrap(), 4);
         assert_eq!(state.flush_to_region(&dev, 0).unwrap(), 0);
 
-        state.register_ad_hoc(TagId::new(10), "holiday", 7);
-        assert_eq!(state.flush_to_region(&dev, 0).unwrap(), 1);
+        // The first ad-hoc tag also writes the `local` module's record.
+        let holiday = state.register_ad_hoc("holiday");
+        assert_eq!(holiday, TagId::new(3));
+        assert_eq!(state.register_ad_hoc("holiday"), holiday);
+        assert_eq!(state.flush_to_region(&dev, 0).unwrap(), 2);
 
         let mut back = OntologyState::load_from_region(&dev, 0).unwrap();
-        assert_eq!(back.names["holiday"], TagId::new(10));
-        assert_eq!(back.uids[&TagId::new(10)], state.uids[&TagId::new(10)]);
-        back.register_ad_hoc(TagId::new(11), "travel", 7);
+        assert_eq!(back.names["holiday"], holiday);
+        assert_eq!(back.uids[&holiday], state.uids[&holiday]);
+        let travel = back.register_ad_hoc("travel");
+        assert_eq!(travel, TagId::new(4));
+        assert_ne!(back.uids[&travel], back.uids[&holiday]);
         assert_eq!(back.flush_to_region(&dev, 0).unwrap(), 1);
 
         // Scrubbing the module whites out its tags, its rule and its record.
         back.scrub(&"core".to_string()).unwrap();
         assert_eq!(back.flush_to_region(&dev, 0).unwrap(), 4);
         let reopened = OntologyState::load_from_region(&dev, 0).unwrap();
-        assert!(reopened.installed_modules.is_empty());
+        assert_eq!(reopened.installed_modules.len(), 1);
+        assert_eq!(reopened.installed_modules[LOCAL_MODULE_ID].installed_tags, vec![holiday, travel]);
         assert!(!reopened.names.contains_key("file"));
         assert_eq!(reopened.dag.edge_count(), 0);
-        assert!(reopened.names.contains_key("holiday") && reopened.names.contains_key("travel"));
+    }
+
+    #[test]
+    fn module_and_ad_hoc_tags_share_one_counter_that_never_goes_back() {
+        let mut state = OntologyState::new();
+        let adhoc = state.register_ad_hoc("adhoc");
+        state.install(module("m", vec![label("a"), label("b")], &[])).unwrap();
+        let ids: Vec<u32> = ["adhoc", "a", "b"].iter().map(|name| state.names[*name].raw()).collect();
+        assert_eq!(ids, [1, 2, 3]);
+        assert_eq!(adhoc, TagId::new(1));
+        // Removing the newest tags does not lower the counter.
+        state.scrub(&"m".to_string()).unwrap();
+        assert_eq!(state.register_ad_hoc("later"), TagId::new(4));
+        assert!(matches!(
+            state.install(module(LOCAL_MODULE_ID, vec![], &[])),
+            Err(OntologyError::ModuleAlreadyInstalled(_))
+        ));
     }
 
     #[test]
     fn a_newer_record_version_fails_with_a_defined_error() {
         let (_dir, dev) = fresh_device();
         let mut state = OntologyState::new();
-        state.register_ad_hoc(TagId::new(1), "x", 1);
+        state.register_ad_hoc("x");
         state.flush_to_region(&dev, 0).unwrap();
         let key = OntologyKey { record_kind: RECORD_KIND_TAG, a: 1, b: 0, snapshot: 0 };
         let mut bytes = state.persisted.as_ref().unwrap().1[&key].clone();
@@ -1358,10 +1371,9 @@ mod tests {
     #[test]
     fn hierarchical_tags_and_mutual_exclusion_fail_install_and_change_nothing() {
         let mut state = OntologyState::new();
-        let mut alloc = IdAllocator::new();
         let mut location = label("location");
         location.semantics = TagSemantics::Hierarchical;
-        let err = state.install(module("geo", vec![label("place"), location], &[]), &mut alloc).unwrap_err();
+        let err = state.install(module("geo", vec![label("place"), location], &[])).unwrap_err();
         assert!(matches!(err, OntologyError::HierarchicalTag(name) if name == "location"));
         let err = state
             .install(
@@ -1371,7 +1383,6 @@ mod tests {
                     &[],
                     &[("active", TagRelation::MutuallyExclusive, "discontinued")],
                 ),
-                &mut alloc,
             )
             .unwrap_err();
         assert!(matches!(err, OntologyError::MutuallyExclusive { .. }));
@@ -1397,7 +1408,7 @@ element_constraint = "audio"
 "#;
         let (_dir, dev) = fresh_device();
         let mut state = OntologyState::new();
-        state.install(OntologyModule::from_toml(source).unwrap(), &mut IdAllocator::new()).unwrap();
+        state.install(OntologyModule::from_toml(source).unwrap()).unwrap();
         state.flush_to_region(&dev, 0).unwrap();
         let back = OntologyState::load_from_region(&dev, 0).unwrap();
         let (playlist, audio) = (back.names["playlist"], back.names["audio"]);
@@ -1417,7 +1428,7 @@ element_constraint = "audio"
             encryption: Some(mimisbrunnr_types::EncryptionMode::Xts),
             ..Default::default()
         };
-        state.install(module("x", vec![label_with_storage("secret", policy)], &[]), &mut IdAllocator::new()).unwrap();
+        state.install(module("x", vec![label_with_storage("secret", policy)], &[])).unwrap();
         assert!(matches!(state.flush_to_region(&dev, 0), Err(OntologyError::EncryptionPolicy(_))));
     }
 
@@ -1425,16 +1436,14 @@ element_constraint = "audio"
     fn ontology_region_overwrite_replaces_state() {
         let (_dir, dev) = fresh_device();
         let mut first = OntologyState::new();
-        let mut alloc = IdAllocator::new();
         first
-            .install(module("a", vec![label("x"), label("y")], &[]), &mut alloc)
+            .install(module("a", vec![label("x"), label("y")], &[]))
             .unwrap();
         first.flush_to_region(&dev, 0).unwrap();
 
         let mut second = OntologyState::new();
-        let mut alloc2 = IdAllocator::new();
         second
-            .install(module("b", vec![label("z")], &[]), &mut alloc2)
+            .install(module("b", vec![label("z")], &[]))
             .unwrap();
         second.flush_to_region(&dev, 0).unwrap();
 
@@ -1505,12 +1514,11 @@ element_constraint = "audio"
         // An image larger than one region cannot be written.
         let (_dir, dev) = fresh_device();
         let mut state = OntologyState::new();
-        let mut alloc = IdAllocator::new();
         let names: Vec<String> = (0..20_000u32)
             .map(|index| format!("tag-with-a-long-name-to-fill-the-region-{index:05}"))
             .collect();
         let labels = names.iter().map(|name| label(name)).collect();
-        state.install(module("huge", labels, &[]), &mut alloc).unwrap();
+        state.install(module("huge", labels, &[])).unwrap();
         let err = state.flush_to_region(&dev, 0).unwrap_err();
         assert!(
             matches!(err, OntologyError::Storage(mimisbrunnr_storage::StorageError::RegionFull { .. })),
@@ -1523,7 +1531,6 @@ element_constraint = "audio"
     #[test]
     fn install_records_relations() {
         let mut state = OntologyState::new();
-        let mut alloc = IdAllocator::new();
         let m = module_with_relations(
             "core",
             vec![label("usb-c"), label("electronics"), label("laptop"), label("notebook")],
@@ -1533,7 +1540,7 @@ element_constraint = "audio"
                 ("laptop", TagRelation::Alias, "notebook"),
             ],
         );
-        state.install(m, &mut alloc).unwrap();
+        state.install(m).unwrap();
         let usb_c = state.names["usb-c"];
         let electronics = state.names["electronics"];
         let notebook = state.names["notebook"];
@@ -1550,14 +1557,13 @@ element_constraint = "audio"
     #[test]
     fn install_rejects_implied_by_in_relations() {
         let mut state = OntologyState::new();
-        let mut alloc = IdAllocator::new();
         let m = module_with_relations(
             "x",
             vec![label("car"), label("vehicle")],
             &[],
             &[("car", TagRelation::ImpliedBy, "vehicle")],
         );
-        let err = state.install(m, &mut alloc).unwrap_err();
+        let err = state.install(m).unwrap_err();
         assert!(matches!(err, OntologyError::ModuleParse(_)));
         // Rolled back — no tags installed either.
         assert!(state.tags.is_empty());
@@ -1566,14 +1572,13 @@ element_constraint = "audio"
     #[test]
     fn install_relation_unknown_tag_errors() {
         let mut state = OntologyState::new();
-        let mut alloc = IdAllocator::new();
         let m = module_with_relations(
             "x",
             vec![label("a")],
             &[],
             &[("a", TagRelation::Requires, "ghost")],
         );
-        let err = state.install(m, &mut alloc).unwrap_err();
+        let err = state.install(m).unwrap_err();
         assert!(matches!(err, OntologyError::UnknownTag(_)));
         assert!(state.tags.is_empty());
     }
@@ -1582,7 +1587,6 @@ element_constraint = "audio"
     fn ontology_region_round_trip_preserves_relations() {
         let (_dir, dev) = fresh_device();
         let mut state = OntologyState::new();
-        let mut alloc = IdAllocator::new();
         state
             .install(
                 module_with_relations(
@@ -1594,7 +1598,6 @@ element_constraint = "audio"
                         ("laptop", TagRelation::Alias, "notebook"),
                     ],
                 ),
-                &mut alloc,
             )
             .unwrap();
 
@@ -1612,7 +1615,6 @@ element_constraint = "audio"
     #[test]
     fn scrub_removes_exclusive_relations_keeps_shared() {
         let mut state = OntologyState::new();
-        let mut alloc = IdAllocator::new();
         state
             .install(
                 module_with_relations(
@@ -1624,7 +1626,6 @@ element_constraint = "audio"
                         ("a", TagRelation::Requires, "c"),
                     ],
                 ),
-                &mut alloc,
             )
             .unwrap();
         // Pretend module B was installed with the (a, Requires, b) relation too.

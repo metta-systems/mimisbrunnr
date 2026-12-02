@@ -1078,24 +1078,10 @@ fn build_index_blob(
         unix_paths_bytes: engine.unix_paths.serialise()?,
         oplog_bytes: engine.oplog.serialise()?,
         next_oid_local: engine.next_oid_local(),
-        next_tag_id: index_blob_next_tag_id(engine),
+        next_tag_id: engine.ontology.next_tag_id,
         last_applied_lsn: engine.last_applied_lsn,
         blobs: blobs.clone(),
     })
-}
-
-/// Pull `next_tag_id` out of the engine without exposing the field publicly
-/// (it's deliberately private). We can recover it from the highest registered
-/// tag plus 1.
-fn index_blob_next_tag_id(engine: &Engine) -> u32 {
-    engine
-        .ontology
-        .tags
-        .keys()
-        .map(|t| t.raw())
-        .max()
-        .map(|m| m + 1)
-        .unwrap_or(1)
 }
 
 fn read_index_blob(
@@ -1162,9 +1148,9 @@ fn apply_index_blob(engine: &mut Engine, blob: IndexBlob) {
         }
     }
     engine.last_applied_lsn = engine.last_applied_lsn.max(blob.last_applied_lsn);
-    // next_tag_id: rolled forward via `register_tag` callers; persisted
-    // via the ontology region so we don't need to do anything else
-    // here. The blob's `next_tag_id` field exists for future use.
-    let _ = blob.next_tag_id;
+    // TODO(ENGINE7): the `Tag` counter of the root list head. The ontology
+    // load set a floor above every live tag; the blob restores a higher
+    // counter when the newest tags were removed.
+    engine.ontology.next_tag_id = engine.ontology.next_tag_id.max(blob.next_tag_id);
 }
 

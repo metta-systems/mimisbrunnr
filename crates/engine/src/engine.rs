@@ -10,7 +10,7 @@ use mimisbrunnr_index::{ChunkIndex, ForwardIndex, KvIndex, RangeIndex, TagIndex}
 use mimisbrunnr_meta::{
     BackpointerTable, LocationTable, OBJECT_RECORD_SIZE, ObjectRecord, ObjectTable,
 };
-use mimisbrunnr_ontology::{IdAllocator, InstallResult, OntologyModule, OntologyState};
+use mimisbrunnr_ontology::{InstallResult, OntologyModule, OntologyState};
 use mimisbrunnr_query::QueryExecutor;
 use mimisbrunnr_storage::{BucketAllocTable, FreespaceLru};
 use mimisbrunnr_transform::{TransformPipeline, TransformResult};
@@ -77,8 +77,6 @@ pub struct Engine {
     pub transform: TransformPipeline,
     /// Monotonic local sequence counter for newly minted ObjectIds.
     next_oid_local: u64,
-    /// Allocator base for `register_tag` (ad-hoc tags).
-    next_tag_id: u32,
     /// LSN of the most recently *replayed* WAL entry — used to make replay
     /// idempotent. Live mutations don't bump this (they go through the
     /// `record_*` helpers in `DiskEngine` instead).
@@ -90,7 +88,6 @@ impl std::fmt::Debug for Engine {
         f.debug_struct("Engine")
             .field("node_id", &self.node_id)
             .field("next_oid_local", &self.next_oid_local)
-            .field("next_tag_id", &self.next_tag_id)
             .field("last_applied_lsn", &self.last_applied_lsn)
             .field("object_count", &self.object_table.len())
             .field("oplog_len", &self.oplog.len())
@@ -120,7 +117,6 @@ impl Engine {
             node_id,
             transform: TransformPipeline::passthrough(),
             next_oid_local: 1,
-            next_tag_id: 1,
             last_applied_lsn: 0,
         }
     }
@@ -565,16 +561,7 @@ impl Engine {
         &mut self,
         module: OntologyModule,
     ) -> Result<InstallResult, EngineError> {
-        let mut alloc = IdAllocator::starting_at(self.next_free_tag_id());
-        let res = self.ontology.install(module, &mut alloc)?;
-        let max_id = self
-            .ontology
-            .tags
-            .keys()
-            .map(|t| t.raw())
-            .max()
-            .unwrap_or(0);
-        self.next_tag_id = self.next_tag_id.max(max_id + 1);
+        let res = self.ontology.install(module)?;
         self.subscriptions.refresh_ontology_links(&self.ontology);
         Ok(res)
     }
@@ -584,24 +571,10 @@ impl Engine {
         self.ontology.names.get(name).copied()
     }
 
-    /// Lowest tag id above every id the ontology holds. `next_tag_id` alone
-    /// is not enough: it restarts at 1 when a pool is reopened, while the
-    /// ontology loads every previously allocated id. TODO(ONTOLOGY1): one
-    /// allocator, owned by `OntologyState`.
-    fn next_free_tag_id(&self) -> u32 {
-        let highest_existing = self.ontology.tags.keys().map(|tag| tag.raw()).max().unwrap_or(0);
-        self.next_tag_id.max(highest_existing + 1)
-    }
-
-    /// Register an ad-hoc Label tag if absent. Returns the tag's id.
+    /// Register an ad-hoc Label tag (declared by the `local` module) if
+    /// absent. Returns the tag's id.
     pub fn register_tag(&mut self, name: &str) -> TagId {
-        if let Some(existing) = self.resolve_tag_name(name) {
-            return existing;
-        }
-        let id = TagId::new(self.next_free_tag_id());
-        self.next_tag_id = id.raw().saturating_add(1);
-        self.ontology.register_ad_hoc(id, name, self.node_id);
-        id
+        self.ontology.register_ad_hoc(name)
     }
 
     // ----------------------------------------------------------------------

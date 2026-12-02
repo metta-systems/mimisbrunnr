@@ -728,7 +728,7 @@ pub fn _event_kind_for(ev: &WatchEvent) -> EventKind {
 
 #[cfg(test)]
 mod tests {
-    use mimisbrunnr_ontology::{IdAllocator, OntologyModule, TagDefinition, TagSemantics};
+    use mimisbrunnr_ontology::{OntologyModule, TagDefinition, TagSemantics};
 
     use super::*;
 
@@ -1054,7 +1054,6 @@ mod tests {
     fn ontology_aware_indexes_via_isa_closure() {
         // ontology: car implies vehicle; subscription on IsA(vehicle).
         let mut state = OntologyState::new();
-        let mut alloc = IdAllocator::new();
         let module = OntologyModule {
             id: "core".into(),
             version: "0.1".into(),
@@ -1063,7 +1062,7 @@ mod tests {
             implications: vec![("car".into(), "vehicle".into())],
             relations: vec![],
         };
-        state.install(module, &mut alloc).unwrap();
+        state.install(module).unwrap();
         let vehicle = state.names["vehicle"];
         let car = state.names["car"];
 

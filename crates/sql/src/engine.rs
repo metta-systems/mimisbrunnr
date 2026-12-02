@@ -94,7 +94,7 @@ impl<'a> SqlEngine<'a> {
 #[cfg(test)]
 mod tests {
     use mimisbrunnr_index::{ForwardIndex, KvIndex, RangeIndex, TagIndex};
-    use mimisbrunnr_ontology::{IdAllocator, OntologyModule, OntologyState};
+    use mimisbrunnr_ontology::{OntologyModule, OntologyState};
     use mimisbrunnr_query::QueryExecutor;
     use mimisbrunnr_types::{ObjectId, TagDefinition, TagId, TagSemantics, Value};
 
@@ -112,7 +112,6 @@ mod tests {
 
     fn ontology_with(names: &[&str]) -> OntologyState {
         let mut state = OntologyState::new();
-        let mut alloc = IdAllocator::new();
         let module = OntologyModule {
             id: "test".into(),
             version: "0.1.0".into(),
@@ -121,7 +120,7 @@ mod tests {
             implications: vec![],
             relations: vec![],
         };
-        state.install(module, &mut alloc).unwrap();
+        state.install(module).unwrap();
         state
     }
 
