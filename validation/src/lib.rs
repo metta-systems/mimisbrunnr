@@ -687,25 +687,34 @@ pub struct ObjectLocation {
 const _: () = assert!(size_of::<ObjectLocation>() == 48);
 
 // =====================================================================
-// METADATA-DESIGN§2.2 BackpointerKey — 8 B, BackpointerValue — 24 B
+// METADATA-DESIGN§2.2 BackpointerKey — 32 B, BackpointerValue — 8 B
 // =====================================================================
 #[repr(C)]
 pub struct BackpointerKey {
-    pub disk_id: u16,
-    pub bucket_no: [u8; 4],      // little-endian u32 at offset 2
-    pub sector_offset: u16,
+    pub disk_id: u16,            // [0..2]
+    pub sector_offset: u16,      // [2..4]
+    pub bucket_no: u32,          // [4..8]
+    pub owner_kind: u8,          // [8..9]
+    pub _pad: [u8; 7],           // [9..16]
+    pub owner_key: [u8; 16],     // [16..32]
 }
-const _: () = assert!(size_of::<BackpointerKey>() == 8);
+const _: () = assert!(size_of::<BackpointerKey>() == 32);
+const _: () = assert!(core::mem::offset_of!(BackpointerKey, bucket_no) == 4);
+const _: () = assert!(core::mem::offset_of!(BackpointerKey, owner_key) == 16);
 
 #[repr(C)]
 pub struct BackpointerValue {
-    pub owner_kind: u8,
-    pub _pad: u8,
-    pub length_sectors: u16,
-    pub bucket_gen: u32,
-    pub owner_key: [u8; 16],
+    pub length_sectors: [u8; 3], // [0..3] u24 LE
+    pub _pad: u8,                // [3..4]
+    pub bucket_gen: u32,         // [4..8]
 }
-const _: () = assert!(size_of::<BackpointerValue>() == 24);
+const _: () = assert!(size_of::<BackpointerValue>() == 8);
+
+// OwnerKind discriminants.
+pub const OWNER_KIND_CHUNK: u8 = 0;
+pub const OWNER_KIND_BTREE_NODE: u8 = 1;
+pub const OWNER_KIND_PACKED_BLOCK: u8 = 2;
+pub const OWNER_KIND_STAGING: u8 = 3;
 
 // =====================================================================
 // INDEX-DESIGN§2.1 PackedAssertion — 16 B
@@ -1128,10 +1137,10 @@ const _: () = assert!(entries_per_block(5, CONTENT_MAP_ENTRY_BYTES, false) == 43
 const _: () = assert!(entries_per_block(6, CONTENT_MAP_ENTRY_BYTES, false) == 43);
 const _: () = assert!(entries_per_leaf(5, CONTENT_MAP_ENTRY_BYTES, false) == 2_666);
 
-// Backpointers (METADATA-DESIGN§2.2): ~12-byte keys and 24-byte fixed values, ~37 B per
-// entry — "about 6 800 backpointers per leaf".
-const _: () = assert!(entries_per_block(12, 24, false) == 110);
-const _: () = assert!(entries_per_leaf(12, 24, false) == 6_820);
+// Backpointers (METADATA-DESIGN§2.2): 32-byte keys packing to ~28 bytes and 8-byte fixed
+// values, ~37 B per entry — "about 36–40 B", "about 6 800 backpointers per leaf".
+const _: () = assert!(entries_per_block(28, size_of::<BackpointerValue>(), false) == 110);
+const _: () = assert!(entries_per_leaf(28, size_of::<BackpointerValue>(), false) == 6_820);
 
 // Bucket alloc table (ALLOCATION-DESIGN§1.1, FORMAT-DESIGN§16): 2-byte bucket keys and
 // 8-byte entries, 11 B per entry — 23 002 buckets per leaf.
@@ -1168,7 +1177,7 @@ const _: () = assert!(entries_per_leaf(4, 56, false) == 4_154);
 pub const BLOCK_SIZE: usize = 4096;
 
 // JOURNAL-DESIGN§1.3 variable-part caps: SnapshotCreate.label and owner_key
-// (METADATA-DESIGN§2.2 BackpointerValue.owner_key).
+// (METADATA-DESIGN§2.2 BackpointerKey.owner_key).
 pub const WAL_LABEL_MAX_BYTES:      usize = 256;
 pub const WAL_OWNER_KEY_BYTES:      usize = 16;
 

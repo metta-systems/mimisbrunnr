@@ -7,17 +7,16 @@
 //!   address translation. The COW radix tree itself is deferred.
 //! - METADATA-DESIGN§2.1 — `ObjectLocation`, `LocationHeader`, `ReplicaRef`, plus
 //!   variable-length parse / serialise helpers for the radix leaf encoder.
-//! - METADATA-DESIGN§2.2 — `BackpointerKey`, `BackpointerValue`, `OwnerKind` (with
-//!   pinned discriminants), and an in-memory `BackpointerTable`
-//!   placeholder with `range_in_bucket` / `range_on_disk` helpers.
+//! - METADATA-DESIGN§2.2 — `BackpointerKey` (location and owner), `BackpointerValue`,
+//!   `OwnerKind` (with pinned discriminants), and the `BackpointerTable` persisted
+//!   through the packed-key codec, with `owners_of` / `range_in_bucket` /
+//!   `range_on_disk` scans.
 //!
 //! Not yet implemented:
 //!
 //! - The live COW radix tree for the object & location tables (METADATA-DESIGN§1 + METADATA-DESIGN§2.1):
 //!   COW write path, journal-reclaim integration, leaf occupancy bitmap,
 //!   merging of pending mutations past `last_persisted_lsn` — TODO(METADATA1).
-//! - The global B+ tree backing `BtreeKind::Backpointer` with BTREE-DESIGN§1.6 key
-//!   packing — TODO(METADATA3).
 //! - Content locator in `ObjectRecord` replacing `ObjectLocation`, the location
 //!   table and `OverflowRecord` — TODO(METADATA7).
 //! - WAL integration: positional updates (METADATA1), `BackpointerInsert/Remove`
@@ -37,8 +36,8 @@ pub(crate) mod serde_pod_bytes;
 
 pub use {
     backpointer::{
-        BACKPOINTER_TABLE_REGION_SIZE, BackpointerKey, BackpointerTable, BackpointerValue,
-        OwnerKind,
+        BACKPOINTER_MAX_SECTORS, BACKPOINTER_TABLE_REGION_SIZE, BACKPOINTER_VALUE_SIZE,
+        BackpointerKey, BackpointerTable, BackpointerValue, OwnerKind,
     },
     error::MetaError,
     location::{

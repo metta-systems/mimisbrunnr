@@ -36,6 +36,10 @@ pub enum MetaError {
     #[error("invalid OwnerKind discriminant: {0}")]
     InvalidOwnerKind(u8),
 
+    /// A backpointer's extent longer than its 24-bit length field holds.
+    #[error("extent of {0} sectors exceeds a backpointer's 24-bit length")]
+    ExtentTooLong(u32),
+
     /// `ObjectLocation::parse` was given a buffer that is shorter than
     /// `LOCATION_HEADER_SIZE` or that does not contain enough trailing bytes
     /// for the declared `replica_count`.

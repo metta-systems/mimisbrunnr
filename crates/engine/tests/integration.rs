@@ -1122,15 +1122,8 @@ fn r1b3_backpointer_table_persists_across_commit_drop_open() {
     // manually so we can prove the round-trip works end-to-end.
     let entries: Vec<(BackpointerKey, BackpointerValue)> = (0u32..5)
         .map(|i| {
-            let k = BackpointerKey::new(0, 100 + i, (i as u16) * 2);
-            let v = BackpointerValue {
-                owner_kind: OwnerKind::BlobExtent as u8,
-                length_sectors: 4,
-                bucket_gen: 100 + i,
-                owner_key: [(i as u8); 16],
-                ..BackpointerValue::default()
-            };
-            (k, v)
+            let k = BackpointerKey::new(0, 100 + i, (i as u16) * 2, OwnerKind::Chunk, [(i as u8); 16]);
+            (k, BackpointerValue::new(4, 100 + i).unwrap())
         })
         .collect();
     for (k, v) in &entries {
@@ -1149,9 +1142,7 @@ fn r1b3_backpointer_table_persists_across_commit_drop_open() {
             .backpointer_table
             .get(k)
             .expect("backpointer missing after round-trip");
-        assert_eq!(got.owner_kind, v.owner_kind);
-        assert_eq!(got.bucket_gen, v.bucket_gen);
-        assert_eq!(got.owner_key, v.owner_key);
+        assert_eq!(got, v);
     }
     // Bucket-prefix scan still works.
     let scan: Vec<_> = de2.engine.backpointer_table.range_in_bucket(0, 102).collect();
@@ -1183,14 +1174,8 @@ fn all_ten_migrated_structures_round_trip_together() {
     de.set_attr(oid, year, Value::Int(2026)).unwrap();
 
     // BackpointerTable (manual insert — engine doesn't drive yet).
-    let bk = BackpointerKey::new(0, 7, 0);
-    let bv = BackpointerValue {
-        owner_kind: OwnerKind::BlobExtent as u8,
-        length_sectors: 1,
-        bucket_gen: 7,
-        owner_key: [9u8; 16],
-        ..BackpointerValue::default()
-    };
+    let bk = BackpointerKey::new(0, 7, 0, OwnerKind::Chunk, [9u8; 16]);
+    let bv = BackpointerValue::new(1, 7).unwrap();
     de.engine.backpointer_table.insert(bk, bv);
 
     // Subscriptions: register one so the subscriptions region is non-empty.
@@ -1361,14 +1346,8 @@ fn all_twelve_migrated_structures_round_trip_together() {
     de.set_attr(oid, year, Value::Int(2026)).unwrap();
 
     // BackpointerTable.
-    let bk = BackpointerKey::new(0, 7, 0);
-    let bv = BackpointerValue {
-        owner_kind: OwnerKind::BlobExtent as u8,
-        length_sectors: 1,
-        bucket_gen: 7,
-        owner_key: [9u8; 16],
-        ..BackpointerValue::default()
-    };
+    let bk = BackpointerKey::new(0, 7, 0, OwnerKind::Chunk, [9u8; 16]);
+    let bv = BackpointerValue::new(1, 7).unwrap();
     de.engine.backpointer_table.insert(bk, bv);
 
     // BucketAllocTable.

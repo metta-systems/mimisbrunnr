@@ -1,16 +1,11 @@
-//! Backpointer table types — METADATA-DESIGN§2.2.
+//! Backpointers — METADATA-DESIGN§2.2.
 //!
-//! Reverse mapping `(disk_id, bucket_no, sector_offset) → owning key` powers
-//! copygc, evacuation, scrub, resilver and cluster reconcile. The actual
-//! global B+ tree (`BtreeKind::Backpointer`) is a later phase; this module
-//! provides:
-//!
-//! - The on-disk [`BackpointerKey`] (8 B) and [`BackpointerValue`]
-//!   (24 B) struct definitions, sized exactly per spec.
-//! - The [`OwnerKind`] u8 enum with discriminants pinned per METADATA-DESIGN§2.2.
-//! - A [`BackpointerTable`] in-memory placeholder backed by a `BTreeMap`,
-//!   with a `range_in_bucket` helper that exercises the prefix-scan
-//!   property the BTREE-DESIGN§1 B+ tree will eventually accelerate.
+//! The reverse mapping from a physical location to every owner that names
+//! it powers copygc, evacuation, scrub, resilver and cluster reconcile. The
+//! owner is part of the key, so a location deduplicated across objects has
+//! one backpointer per owner, and the key orders by
+//! `(disk_id, bucket_no, sector_offset, owner_kind, owner_key)`:
+//! a bucket-prefix scan returns every owner of every location in the bucket.
 
 use {
     bytemuck::{Pod, Zeroable},
@@ -21,65 +16,107 @@ use {
     static_assertions::const_assert_eq,
     std::{
         collections::{BTreeMap, btree_map},
-        ops::Bound,
+        ops::RangeInclusive,
     },
 };
 
 use crate::error::MetaError;
 
-// ---------------- BackpointerKey (8 B) ----------------
+// ---------------- OwnerKind (u8) ----------------
 
-/// Physical-location key for the backpointer table (METADATA-DESIGN§2.2).
-///
-/// Layout:
-/// ```text
-///  [0..2]  disk_id        u16
-///  [2..6]  bucket_no      u32
-///  [6..8]  sector_offset  u16   4 KiB units within the bucket
-/// ```
-///
-/// Total = 8 bytes. In a region the key is three unsigned fields
-/// (BTREE-DESIGN§1.6) in `(disk_id, bucket_no, sector_offset)` order — the
-/// order the bucket-prefix range scan relies on.
+/// What kind of owner a backpointer names (METADATA-DESIGN§2.2).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum OwnerKind {
+    /// `owner_key` = `ObjectId` (u64 LE) ‖ the plaintext offset the chunk
+    /// starts at in that object (u64 LE), 0 for an `Extent` locator.
+    Chunk = 0,
+    /// `owner_key` = `(BtreeKind, level, min_key prefix)`.
+    BtreeNode = 1,
+    /// `owner_key` = small-object block id (BLOB-DESIGN "Small-object blocks").
+    PackedBlock = 2,
+    /// `owner_key` = `(oid, end_offset)` of a chunk being fetched in verified
+    /// groups (CLUSTER-DESIGN§3.1).
+    Staging = 3,
+}
+
+impl OwnerKind {
+    /// Decode the on-disk discriminant.
+    pub const fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::Chunk),
+            1 => Some(Self::BtreeNode),
+            2 => Some(Self::PackedBlock),
+            3 => Some(Self::Staging),
+            _ => None,
+        }
+    }
+}
+
+// ---------------- BackpointerKey (32 B) ----------------
+
+/// A physical location and one owner of it (METADATA-DESIGN§2.2).
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, Debug, Default)]
 pub struct BackpointerKey {
-    /// `[0..2]` disk id.
+    /// `[0..2]`
     pub disk_id: u16,
-    /// `[2..6]` bucket index within the disk: little-endian `u32` at a
-    /// 2-aligned offset; see [`Self::bucket_no`].
-    pub bucket_no: [u8; 4],
-    /// `[6..8]` 4 KiB sector index within the bucket.
+    /// `[2..4]` 4 KiB units within the bucket.
     pub sector_offset: u16,
+    /// `[4..8]`
+    pub bucket_no: u32,
+    /// `[8..9]` [`OwnerKind`].
+    pub owner_kind: u8,
+    /// `[9..16]`
+    pub _pad: [u8; 7],
+    /// `[16..32]` the owning key, interpreted per `owner_kind`; trailing
+    /// bytes a kind does not use are zero.
+    pub owner_key: [u8; 16],
 }
 
-const_assert_eq!(core::mem::size_of::<BackpointerKey>(), 8);
+const_assert_eq!(core::mem::size_of::<BackpointerKey>(), 32);
 
 impl BackpointerKey {
-    /// Construct a new key.
-    pub const fn new(disk_id: u16, bucket_no: u32, sector_offset: u16) -> Self {
-        Self {
-            disk_id,
-            bucket_no: bucket_no.to_le_bytes(),
-            sector_offset,
-        }
+    /// The key of `owner_kind`/`owner_key`'s backpointer to a location.
+    pub const fn new(
+        disk_id: u16,
+        bucket_no: u32,
+        sector_offset: u16,
+        owner_kind: OwnerKind,
+        owner_key: [u8; 16],
+    ) -> Self {
+        Self { disk_id, sector_offset, bucket_no, owner_kind: owner_kind as u8, _pad: [0; 7], owner_key }
     }
 
-    pub const fn bucket_no(&self) -> u32 {
-        u32::from_le_bytes(self.bucket_no)
+    /// A chunk owner: object `oid`'s chunk starting at `start_offset`.
+    pub fn chunk(disk_id: u16, bucket_no: u32, sector_offset: u16, oid: u64, start_offset: u64) -> Self {
+        let mut owner_key = [0u8; 16];
+        owner_key[..8].copy_from_slice(&oid.to_le_bytes());
+        owner_key[8..].copy_from_slice(&start_offset.to_le_bytes());
+        Self::new(disk_id, bucket_no, sector_offset, OwnerKind::Chunk, owner_key)
     }
 
-    /// `(disk_id, bucket_no, sector_offset)`, the key's sort order.
-    fn fields(&self) -> (u16, u32, u16) {
-        (self.disk_id, self.bucket_no(), self.sector_offset)
+    /// The owner kind; an unassigned discriminant is an error.
+    pub fn owner_kind(&self) -> Result<OwnerKind, MetaError> {
+        OwnerKind::from_u8(self.owner_kind).ok_or(MetaError::InvalidOwnerKind(self.owner_kind))
+    }
+
+    /// The key's sort order.
+    fn order(&self) -> (u16, u32, u16, u8, [u8; 16]) {
+        (self.disk_id, self.bucket_no, self.sector_offset, self.owner_kind, self.owner_key)
+    }
+
+    /// Every key of one location: all owners of `(disk_id, bucket_no, sector_offset)`.
+    fn location_range(disk_id: u16, bucket_no: u32, sector_offset: u16) -> RangeInclusive<Self> {
+        let first = Self { disk_id, sector_offset, bucket_no, owner_kind: 0, _pad: [0; 7], owner_key: [0; 16] };
+        let last = Self { owner_kind: u8::MAX, owner_key: [u8::MAX; 16], ..first };
+        first..=last
     }
 }
 
-// Comparison and hashing go through the numeric fields: the byte array
-// `bucket_no` would compare in the wrong order.
 impl PartialEq for BackpointerKey {
     fn eq(&self, other: &Self) -> bool {
-        self.fields() == other.fields()
+        self.order() == other.order()
     }
 }
 
@@ -93,134 +130,103 @@ impl PartialOrd for BackpointerKey {
 
 impl Ord for BackpointerKey {
     fn cmp(&self, other: &Self) -> core::cmp::Ordering {
-        self.fields().cmp(&other.fields())
+        self.order().cmp(&other.order())
     }
 }
 
 impl core::hash::Hash for BackpointerKey {
     fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
-        self.fields().hash(state);
+        self.order().hash(state);
     }
 }
 
 impl RegionKey for BackpointerKey {
-    const FIELDS: &'static [FieldKind] = &[FieldKind::Unsigned, FieldKind::Unsigned, FieldKind::Unsigned];
+    /// `(disk_id, bucket_no, sector_offset, owner_kind)` unsigned, then the
+    /// owner key as two big-endian halves, so it compares byte-wise.
+    const FIELDS: &'static [FieldKind] = &[
+        FieldKind::Unsigned,
+        FieldKind::Unsigned,
+        FieldKind::Unsigned,
+        FieldKind::Unsigned,
+        FieldKind::BigEndianBytes,
+        FieldKind::BigEndianBytes,
+    ];
 
     fn field_values(&self, out: &mut [u64]) {
-        out[0] = self.disk_id as u64;
-        out[1] = self.bucket_no() as u64;
-        out[2] = self.sector_offset as u64;
+        out[0] = u64::from(self.disk_id);
+        out[1] = u64::from(self.bucket_no);
+        out[2] = u64::from(self.sector_offset);
+        out[3] = u64::from(self.owner_kind);
+        out[4] = u64::from_be_bytes(self.owner_key[..8].try_into().expect("8 bytes"));
+        out[5] = u64::from_be_bytes(self.owner_key[8..].try_into().expect("8 bytes"));
     }
 
     fn from_field_values(fields: &[u64]) -> Result<Self, StorageError> {
         let out_of_range = |_| StorageError::RegionCorrupt("backpointer key field out of range");
-        Ok(Self::new(
-            u16::try_from(fields[0]).map_err(out_of_range)?,
-            u32::try_from(fields[1]).map_err(out_of_range)?,
-            u16::try_from(fields[2]).map_err(out_of_range)?,
-        ))
+        let mut owner_key = [0u8; 16];
+        owner_key[..8].copy_from_slice(&fields[4].to_be_bytes());
+        owner_key[8..].copy_from_slice(&fields[5].to_be_bytes());
+        Ok(Self {
+            disk_id: u16::try_from(fields[0]).map_err(out_of_range)?,
+            bucket_no: u32::try_from(fields[1]).map_err(out_of_range)?,
+            sector_offset: u16::try_from(fields[2]).map_err(out_of_range)?,
+            owner_kind: u8::try_from(fields[3]).map_err(out_of_range)?,
+            _pad: [0; 7],
+            owner_key,
+        })
     }
 }
 
-// ---------------- OwnerKind (u8) ----------------
-
-/// Discriminator for the kind of owner a backpointer points back to (METADATA-DESIGN§2.2).
-///
-/// TODO(METADATA3): the spec's `OwnerKind` is `Chunk = 0` (owner key = oid +
-/// start offset), `BtreeNode = 1`, `PackedBlock = 2`, and the owner moves from
-/// the value into `BackpointerKey`, so a deduplicated location has one
-/// backpointer per owner (METADATA-DESIGN§2.2).
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum OwnerKind {
-    /// `owner_key` = `ObjectId` (u64) || extent_index (u64).
-    BlobExtent = 1,
-    /// `owner_key` = first 16 B of chunk_hash (BLAKE3 prefix).
-    Chunk = 2,
-    /// `owner_key` = `(BtreeKind, level, min_key prefix)`.
-    BtreeNode = 3,
-    /// `owner_key` = `TagId` (u32) || container_idx (u32).
-    TagBitmapExtent = 4,
-    /// `owner_key` = `ObjectId` (u64).
-    OverflowRecord = 5,
-}
-
-impl OwnerKind {
-    /// Decode from the on-disk discriminant.
-    pub const fn from_u8(v: u8) -> Option<Self> {
-        match v {
-            1 => Some(Self::BlobExtent),
-            2 => Some(Self::Chunk),
-            3 => Some(Self::BtreeNode),
-            4 => Some(Self::TagBitmapExtent),
-            5 => Some(Self::OverflowRecord),
-            _ => None,
-        }
-    }
-}
-
-// ---------------- BackpointerValue (24 B) ----------------
+// ---------------- BackpointerValue (8 B) ----------------
 
 /// Value stored under a [`BackpointerKey`] (METADATA-DESIGN§2.2).
-///
-/// Layout:
-/// ```text
-///  [0..1]   owner_kind      u8   OwnerKind discriminant
-///  [1..2]   _pad            u8
-///  [2..4]   length_sectors  u16   extent length in 4 KiB sectors
-///  [4..8]   bucket_gen      u32   bucket generation at insertion time
-///  [8..24]  owner_key       [u8; 16]   interpreted per OwnerKind
-/// ```
-///
-/// Equality is byte-wise over the full 16-byte `owner_key` (METADATA-DESIGN§2.2
-/// "owner_key padding"), so writers must zero unused trailing bytes.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, Debug, Default, PartialEq, Eq)]
 pub struct BackpointerValue {
-    /// `[0..1]` `OwnerKind` discriminator.
-    pub owner_kind: u8,
-    /// `[1..2]` padding.
+    /// `[0..3]` u24 LE: extent length in 4 KiB sectors.
+    pub length_sectors: [u8; 3],
+    /// `[3..4]`
     pub _pad: u8,
-    /// `[2..4]` extent length in 4 KiB sectors.
-    ///
-    /// TODO(METADATA3): the spec widens this to a u24 at `[1..4]` so a 256 MiB
-    /// bucket's 65 536 sectors fit.
-    pub length_sectors: u16,
-    /// `[4..8]` bucket generation at insertion (used for lazy invalidation).
+    /// `[4..8]` bucket generation at insertion time.
     pub bucket_gen: u32,
-    /// `[8..24]` 16-byte owner key (interpreted per `owner_kind`).
-    pub owner_key: [u8; 16],
 }
 
-const_assert_eq!(core::mem::size_of::<BackpointerValue>(), 24);
+const_assert_eq!(core::mem::size_of::<BackpointerValue>(), 8);
+
+/// Size in bytes of [`BackpointerValue`].
+pub const BACKPOINTER_VALUE_SIZE: usize = 8;
+
+/// Largest extent a backpointer records, in 4 KiB sectors (u24).
+pub const BACKPOINTER_MAX_SECTORS: u32 = (1 << 24) - 1;
 
 impl BackpointerValue {
-    /// Decode the `owner_kind` byte.
-    pub fn owner_kind(&self) -> Result<OwnerKind, MetaError> {
-        OwnerKind::from_u8(self.owner_kind).ok_or(MetaError::InvalidOwnerKind(self.owner_kind))
+    /// A value for an extent of `length_sectors` in a bucket of generation
+    /// `bucket_gen`; a length above [`BACKPOINTER_MAX_SECTORS`] is an error.
+    pub fn new(length_sectors: u32, bucket_gen: u32) -> Result<Self, MetaError> {
+        if length_sectors > BACKPOINTER_MAX_SECTORS {
+            return Err(MetaError::ExtentTooLong(length_sectors));
+        }
+        let bytes = length_sectors.to_le_bytes();
+        Ok(Self { length_sectors: [bytes[0], bytes[1], bytes[2]], _pad: 0, bucket_gen })
+    }
+
+    /// Extent length in 4 KiB sectors.
+    pub fn length_sectors(&self) -> u32 {
+        let [low, middle, high] = self.length_sectors;
+        u32::from_le_bytes([low, middle, high, 0])
     }
 }
 
-/// Size in bytes of [`BackpointerValue`] (24). Pinned by `const_assert_eq!`.
-pub const BACKPOINTER_VALUE_SIZE: usize = 24;
+// ---------------- BackpointerTable ----------------
 
-// ---------------- BackpointerTable (in-memory placeholder) ----------------
-
-/// In-memory mirror of the global backpointer B+ tree.
-///
-/// ## Persistence
-///
-/// On disk the table occupies one 256 KiB [`Region`] of
-/// [`BtreeKind::Backpointer`] keyed by [`BackpointerKey`]; values are the
-/// 24-byte [`BackpointerValue`] byte image.
+/// In-memory mirror of the global backpointer tree, persisted as one region
+/// of [`BtreeKind::Backpointer`].
 #[derive(Debug, Default)]
 pub struct BackpointerTable {
     entries: BTreeMap<BackpointerKey, BackpointerValue>,
 }
 
-/// 256 KiB region size in bytes (matches the spec's 18-bit
-/// `region_size_log2`). Engine code sizes the on-disk slot from this.
-#[allow(dead_code)] // not yet consumed by the engine layout.
+/// 256 KiB region size in bytes (the spec's 18-bit `region_size_log2`).
 pub const BACKPOINTER_TABLE_REGION_SIZE: u64 = 256 * 1024;
 const REGION_SIZE_LOG2: u8 = 18;
 
@@ -255,45 +261,43 @@ impl BackpointerTable {
         self.entries.is_empty()
     }
 
-    /// Iterator over all entries in `(disk_id, bucket_no, sector_offset)` order.
+    /// Every entry in key order.
     pub fn iter(&self) -> btree_map::Iter<'_, BackpointerKey, BackpointerValue> {
         self.entries.iter()
     }
 
-    /// Range scan of every backpointer in `(disk_id, bucket_no)`. The
-    /// METADATA-DESIGN§2.2 "bucket-prefix scan" is the foundation of copygc /
-    /// evacuation / scrub. The proper BTREE-DESIGN§1 B+ tree turns this into one or
-    /// two contiguous leaf loads; here it's a `BTreeMap::range`.
+    /// Every owner of one location; the location may be freed only when
+    /// this is empty (SNAPSHOTS-DESIGN§1.6, "References").
+    pub fn owners_of(
+        &self,
+        disk_id: u16,
+        bucket_no: u32,
+        sector_offset: u16,
+    ) -> btree_map::Range<'_, BackpointerKey, BackpointerValue> {
+        self.entries.range(BackpointerKey::location_range(disk_id, bucket_no, sector_offset))
+    }
+
+    /// The bucket-prefix scan: every owner of every location in
+    /// `(disk_id, bucket_no)`.
     pub fn range_in_bucket(
         &self,
         disk_id: u16,
         bucket_no: u32,
     ) -> btree_map::Range<'_, BackpointerKey, BackpointerValue> {
-        let lo = BackpointerKey::new(disk_id, bucket_no, 0);
-        let hi = BackpointerKey::new(disk_id, bucket_no, u16::MAX);
-        self.entries
-            .range((Bound::Included(lo), Bound::Included(hi)))
+        let first = *BackpointerKey::location_range(disk_id, bucket_no, 0).start();
+        let last = *BackpointerKey::location_range(disk_id, bucket_no, u16::MAX).end();
+        self.entries.range(first..=last)
     }
 
-    /// Range scan of every backpointer on a given disk. Used by disk
-    /// evacuation (METADATA-DESIGN§2.2 "Operations enabled" table).
-    pub fn range_on_disk(
-        &self,
-        disk_id: u16,
-    ) -> btree_map::Range<'_, BackpointerKey, BackpointerValue> {
-        let lo = BackpointerKey::new(disk_id, 0, 0);
-        let hi = BackpointerKey::new(disk_id, u32::MAX, u16::MAX);
-        self.entries
-            .range((Bound::Included(lo), Bound::Included(hi)))
+    /// Every backpointer on one disk (disk evacuation).
+    pub fn range_on_disk(&self, disk_id: u16) -> btree_map::Range<'_, BackpointerKey, BackpointerValue> {
+        let first = *BackpointerKey::location_range(disk_id, 0, 0).start();
+        let last = *BackpointerKey::location_range(disk_id, u32::MAX, u16::MAX).end();
+        self.entries.range(first..=last)
     }
 
-    /// Write the table as the 256 KiB region at byte `offset`, keyed by
-    /// [`BackpointerKey`], each value a 24-byte [`BackpointerValue`].
-    pub fn flush_to_region<D: BlockDevice>(
-        &self,
-        device: &D,
-        offset: u64,
-    ) -> Result<(), MetaError> {
+    /// Write the table as the region at byte `offset`.
+    pub fn flush_to_region<D: BlockDevice>(&self, device: &D, offset: u64) -> Result<(), MetaError> {
         let mut region = Region::create_in_place(device, offset, region_params(), &[])?;
         let entries: Vec<(BackpointerKey, RunEntry<'_>)> = self
             .entries
@@ -306,10 +310,7 @@ impl BackpointerTable {
 
     /// Read the table from the region at byte `offset`; a never-written
     /// (all-zero) region is an empty table.
-    pub fn load_from_region<D: BlockDevice>(
-        device: &D,
-        offset: u64,
-    ) -> Result<Self, MetaError> {
+    pub fn load_from_region<D: BlockDevice>(device: &D, offset: u64) -> Result<Self, MetaError> {
         let mut probe = [0u8; 8];
         device.read_at(offset, &mut probe)?;
         if probe.iter().all(|&byte| byte == 0) {
@@ -318,12 +319,9 @@ impl BackpointerTable {
         let region = Region::open(device, offset, BtreeKind::Backpointer)?;
         let mut entries = BTreeMap::new();
         for (key, value) in region.entries::<D, BackpointerKey>(device)? {
-            let value = *bytemuck::try_from_bytes::<BackpointerValue>(&value).map_err(|_| {
-                MetaError::BufferTooSmall {
-                    needed: BACKPOINTER_VALUE_SIZE,
-                    got: value.len(),
-                }
-            })?;
+            key.owner_kind()?;
+            let value = *bytemuck::try_from_bytes::<BackpointerValue>(&value)
+                .map_err(|_| MetaError::BufferTooSmall { needed: BACKPOINTER_VALUE_SIZE, got: value.len() })?;
             entries.insert(key, value);
         }
         Ok(Self { entries })
@@ -342,312 +340,150 @@ fn region_params() -> RegionParams {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use {super::*, mimisbrunnr_storage::FileBlockDevice, tempfile::TempDir};
 
-    #[test]
-    fn key_size_is_8() {
-        // u16 + [u8; 4] + u16 = 8 bytes, no padding.
-        assert_eq!(core::mem::size_of::<BackpointerKey>(), 8);
+    fn fresh_device() -> (TempDir, FileBlockDevice) {
+        let dir = TempDir::new().unwrap();
+        let dev = FileBlockDevice::open(&dir.path().join("backpointer_table.bin"), 1 << 20).unwrap();
+        (dir, dev)
+    }
+
+    fn value(length_sectors: u32) -> BackpointerValue {
+        BackpointerValue::new(length_sectors, 1).unwrap()
     }
 
     #[test]
-    fn value_size_is_24() {
-        // u8 + u8 + u16 + u32 + [u8;16] = 1+1+2+4+16 = 24 bytes, no padding.
-        assert_eq!(core::mem::size_of::<BackpointerValue>(), 24);
+    fn layout_matches_the_spec() {
+        let key = BackpointerKey::chunk(0x0102, 0x0304_0506, 0x0708, 0x1111, 0x2222);
+        let bytes = bytemuck::bytes_of(&key);
+        assert_eq!(bytes.len(), 32);
+        assert_eq!(&bytes[0..2], &0x0102u16.to_le_bytes());
+        assert_eq!(&bytes[2..4], &0x0708u16.to_le_bytes());
+        assert_eq!(&bytes[4..8], &0x0304_0506u32.to_le_bytes());
+        assert_eq!(bytes[8], OwnerKind::Chunk as u8);
+        assert_eq!(&bytes[9..16], &[0; 7]);
+        assert_eq!(&bytes[16..24], &0x1111u64.to_le_bytes());
+        assert_eq!(&bytes[24..32], &0x2222u64.to_le_bytes());
+        let value = BackpointerValue::new(0x01_0203, 0xdead_beef).unwrap();
+        assert_eq!(bytemuck::bytes_of(&value), &[0x03, 0x02, 0x01, 0, 0xef, 0xbe, 0xad, 0xde]);
     }
 
     #[test]
-    fn owner_kind_discriminants_pinned() {
-        assert_eq!(OwnerKind::BlobExtent as u8, 1);
-        assert_eq!(OwnerKind::Chunk as u8, 2);
-        assert_eq!(OwnerKind::BtreeNode as u8, 3);
-        assert_eq!(OwnerKind::TagBitmapExtent as u8, 4);
-        assert_eq!(OwnerKind::OverflowRecord as u8, 5);
-    }
-
-    #[test]
-    fn owner_kind_round_trip() {
-        for v in [1u8, 2, 3, 4, 5] {
-            assert_eq!(OwnerKind::from_u8(v).unwrap() as u8, v);
+    fn owner_kind_discriminants_are_pinned() {
+        let kinds = [OwnerKind::Chunk, OwnerKind::BtreeNode, OwnerKind::PackedBlock, OwnerKind::Staging];
+        for (value, kind) in kinds.into_iter().enumerate() {
+            assert_eq!(kind as u8, value as u8);
+            assert_eq!(OwnerKind::from_u8(value as u8), Some(kind));
         }
-        assert!(OwnerKind::from_u8(0).is_none());
-        assert!(OwnerKind::from_u8(6).is_none());
+        assert_eq!(OwnerKind::from_u8(4), None);
     }
 
     #[test]
-    fn invalid_owner_kind_decoding_errors() {
-        let v = BackpointerValue {
-            owner_kind: 99,
-            ..BackpointerValue::default()
-        };
+    fn a_256_mib_extent_round_trips_its_length_and_longer_ones_are_refused() {
+        // 256 MiB in 4 KiB sectors no longer fits the old u16 field.
+        let sectors = 256 * 1024 * 1024 / 4096;
+        assert_eq!(sectors, 65_536);
+        let (_dir, dev) = fresh_device();
+        let mut table = BackpointerTable::new();
+        let key = BackpointerKey::chunk(1, 9, 0, 42, 0);
+        table.insert(key, value(sectors));
+        table.flush_to_region(&dev, 0).unwrap();
+        let back = BackpointerTable::load_from_region(&dev, 0).unwrap();
+        assert_eq!(back.get(&key).unwrap().length_sectors(), sectors);
         assert!(matches!(
-            v.owner_kind(),
-            Err(MetaError::InvalidOwnerKind(99))
+            BackpointerValue::new(BACKPOINTER_MAX_SECTORS + 1, 1),
+            Err(MetaError::ExtentTooLong(_))
         ));
     }
 
     #[test]
-    fn key_orders_by_disk_then_bucket_then_sector() {
-        let a = BackpointerKey::new(1, 100, 0);
-        let b = BackpointerKey::new(1, 100, 5);
-        let c = BackpointerKey::new(1, 200, 0);
-        let d = BackpointerKey::new(2, 0, 0);
-        assert!(a < b);
-        assert!(b < c);
-        assert!(c < d);
-    }
-
-    fn dummy_value(kind: OwnerKind, gen_: u32) -> BackpointerValue {
-        BackpointerValue {
-            owner_kind: kind as u8,
-            length_sectors: 1,
-            bucket_gen: gen_,
-            ..BackpointerValue::default()
+    fn a_location_named_by_three_objects_has_three_backpointers_until_the_last_goes() {
+        let mut table = BackpointerTable::new();
+        let owners: Vec<BackpointerKey> = [10u64, 20, 30].iter().map(|oid| BackpointerKey::chunk(1, 5, 3, *oid, 0)).collect();
+        for key in &owners {
+            table.insert(*key, value(8));
         }
+        assert_eq!(table.owners_of(1, 5, 3).count(), 3);
+        table.remove(&owners[0]);
+        table.remove(&owners[2]);
+        // Still named: not free.
+        assert_eq!(table.owners_of(1, 5, 3).map(|(key, _)| *key).collect::<Vec<_>>(), vec![owners[1]]);
+        table.remove(&owners[1]);
+        assert_eq!(table.owners_of(1, 5, 3).count(), 0);
     }
 
     #[test]
-    fn range_in_bucket_scoped_to_disk_and_bucket() {
-        let mut t = BackpointerTable::new();
-        // disk=1 bucket=10
-        t.insert(
-            BackpointerKey::new(1, 10, 0),
-            dummy_value(OwnerKind::BlobExtent, 1),
-        );
-        t.insert(
-            BackpointerKey::new(1, 10, 7),
-            dummy_value(OwnerKind::BlobExtent, 1),
-        );
-        t.insert(
-            BackpointerKey::new(1, 10, u16::MAX),
-            dummy_value(OwnerKind::BlobExtent, 1),
-        );
-        // disk=1 bucket=11 (excluded)
-        t.insert(
-            BackpointerKey::new(1, 11, 0),
-            dummy_value(OwnerKind::Chunk, 1),
-        );
-        // disk=2 bucket=10 (excluded)
-        t.insert(
-            BackpointerKey::new(2, 10, 0),
-            dummy_value(OwnerKind::Chunk, 1),
-        );
-
-        let hits: Vec<_> = t.range_in_bucket(1, 10).map(|(k, _)| *k).collect();
-        assert_eq!(hits.len(), 3);
-        for k in &hits {
-            let (disk, bucket) = (k.disk_id, k.bucket_no());
-            assert_eq!(disk, 1);
-            assert_eq!(bucket, 10);
-        }
-    }
-
-    #[test]
-    fn range_on_disk_excludes_other_disks() {
-        let mut t = BackpointerTable::new();
-        t.insert(
-            BackpointerKey::new(1, 0, 0),
-            dummy_value(OwnerKind::BlobExtent, 1),
-        );
-        t.insert(
-            BackpointerKey::new(1, 5, 9),
-            dummy_value(OwnerKind::Chunk, 1),
-        );
-        t.insert(
-            BackpointerKey::new(3, 0, 0),
-            dummy_value(OwnerKind::Chunk, 1),
-        );
-        let hits: Vec<_> = t.range_on_disk(1).map(|(k, _)| k.disk_id).collect();
-        assert_eq!(hits, vec![1, 1]);
-    }
-
-    #[test]
-    fn insert_remove_get_round_trip() {
-        let mut t = BackpointerTable::new();
-        let k = BackpointerKey::new(7, 42, 3);
-        let v = dummy_value(OwnerKind::OverflowRecord, 99);
-        assert!(t.is_empty());
-        t.insert(k, v);
-        assert_eq!(t.len(), 1);
-        let got = t.get(&k).unwrap();
-        assert_eq!(got.owner_kind, OwnerKind::OverflowRecord as u8);
-        let removed = t.remove(&k).unwrap();
-        assert_eq!(removed.owner_kind, OwnerKind::OverflowRecord as u8);
-        assert!(t.is_empty());
-    }
-
-    #[test]
-    fn value_round_trip_via_bytemuck() {
-        let v = BackpointerValue {
-            owner_kind: OwnerKind::BlobExtent as u8,
-            length_sectors: 4,
-            bucket_gen: 0xdead_beef,
-            owner_key: [9u8; 16],
-            ..BackpointerValue::default()
-        };
-
-        let bytes = bytemuck::bytes_of(&v);
-        assert_eq!(bytes.len(), 24);
-        let v2: &BackpointerValue = bytemuck::from_bytes(bytes);
-        assert_eq!(v2.length_sectors, 4);
-        assert_eq!(v2.bucket_gen, 0xdead_beef);
-        assert_eq!(v2.owner_key, [9u8; 16]);
-    }
-
-    #[test]
-    fn key_round_trip_via_bytemuck() {
-        let k = BackpointerKey::new(0xabcd, 0x1234_5678, 0xaabb);
-        let bytes = bytemuck::bytes_of(&k);
-        assert_eq!(bytes.len(), 8);
-        let k2: &BackpointerKey = bytemuck::from_bytes(bytes);
-        assert_eq!(*k2, k);
-    }
-
-    // ----- B+ tree region round-trip -----
-
-    use mimisbrunnr_storage::FileBlockDevice;
-    use tempfile::TempDir;
-
-    fn fresh_device() -> (TempDir, FileBlockDevice) {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("backpointer_table.bin");
-        let dev = FileBlockDevice::open(&path, 1 << 20).unwrap();
-        (dir, dev)
-    }
-
-    fn make_bp(disk: u16, bucket: u32, sector: u16, kind: OwnerKind) -> (BackpointerKey, BackpointerValue) {
-        let k = BackpointerKey::new(disk, bucket, sector);
-        let mut owner_key = [0u8; 16];
-        owner_key[0..2].copy_from_slice(&disk.to_le_bytes());
-        owner_key[2..6].copy_from_slice(&bucket.to_le_bytes());
-        let v = BackpointerValue {
-            owner_kind: kind as u8,
-            length_sectors: 8,
-            bucket_gen: bucket,
-            owner_key,
-            ..BackpointerValue::default()
-        };
-        (k, v)
-    }
-
-    #[test]
-    fn backpointer_region_round_trip_empty() {
+    fn a_bucket_prefix_scan_returns_exactly_that_buckets_backpointers_one_per_owner() {
         let (_dir, dev) = fresh_device();
-        let t = BackpointerTable::load_from_region(&dev, 0).unwrap();
-        assert!(t.is_empty());
-    }
-
-    #[test]
-    fn backpointer_region_round_trip_preserves_entries() {
-        let (_dir, dev) = fresh_device();
-        let mut t = BackpointerTable::new();
+        let mut table = BackpointerTable::new();
         for disk in 0u16..3 {
             for bucket in 0u32..4 {
-                for sector in [0u16, 1, 7] {
-                    let (k, v) = make_bp(disk, bucket, sector, OwnerKind::BlobExtent);
-                    t.insert(k, v);
+                for sector in [0u16, 1, u16::MAX] {
+                    for oid in [1u64, 2] {
+                        table.insert(BackpointerKey::chunk(disk, bucket, sector, oid, 0), value(1));
+                    }
                 }
             }
         }
-        // One with a different OwnerKind for kind-byte coverage.
-        let (k, v) = make_bp(9, 99, 9, OwnerKind::TagBitmapExtent);
-        t.insert(k, v);
-
-        let expected_len = t.len();
-        t.flush_to_region(&dev, 0).unwrap();
-        let back = BackpointerTable::load_from_region(&dev, 0).unwrap();
-        assert_eq!(back.len(), expected_len);
-
-        // Spot-check via range_in_bucket — preserves the prefix-scan property.
-        let scan: Vec<_> = back.range_in_bucket(0, 0).collect();
-        assert_eq!(scan.len(), 3); // sectors 0, 1, 7
-        let scan2: Vec<_> = back.range_in_bucket(2, 3).collect();
-        assert_eq!(scan2.len(), 3);
-
-        // Different-kind entry survives.
-        let special = back
-            .get(&BackpointerKey::new(9, 99, 9))
-            .expect("special bp missing");
-        assert_eq!(special.owner_kind, OwnerKind::TagBitmapExtent as u8);
-    }
-
-    #[test]
-    fn backpointer_region_round_trip_single_entry() {
-        let (_dir, dev) = fresh_device();
-        let mut t = BackpointerTable::new();
-        let (k, v) = make_bp(7, 700, 13, OwnerKind::Chunk);
-        t.insert(k, v);
-        t.flush_to_region(&dev, 0).unwrap();
-        let back = BackpointerTable::load_from_region(&dev, 0).unwrap();
-        assert_eq!(back.len(), 1);
-        let got = back.get(&k).unwrap();
-        assert_eq!(got.owner_kind, OwnerKind::Chunk as u8);
-        assert_eq!(got.bucket_gen, 700);
-    }
-
-    #[test]
-    fn backpointer_region_overwrite_replaces_state() {
-        let (_dir, dev) = fresh_device();
-        let mut first = BackpointerTable::new();
-        let (k1, v1) = make_bp(1, 100, 0, OwnerKind::BlobExtent);
-        let (k2, v2) = make_bp(1, 200, 0, OwnerKind::BlobExtent);
-        first.insert(k1, v1);
-        first.insert(k2, v2);
-        first.flush_to_region(&dev, 0).unwrap();
-
-        let mut second = BackpointerTable::new();
-        let (k9, v9) = make_bp(99, 999, 9, OwnerKind::OverflowRecord);
-        second.insert(k9, v9);
-        second.flush_to_region(&dev, 0).unwrap();
-
-        let back = BackpointerTable::load_from_region(&dev, 0).unwrap();
-        assert_eq!(back.len(), 1);
-        assert_eq!(
-            back.get(&k9).unwrap().owner_kind,
-            OwnerKind::OverflowRecord as u8
-        );
-        assert!(back.get(&k1).is_none());
-    }
-
-    #[test]
-    fn backpointer_region_stores_fixed_values_under_three_field_keys() {
-        let (_dir, dev) = fresh_device();
-        let mut table = BackpointerTable::new();
-        for sector in 0u16..20 {
-            let (key, value) = make_bp(2, 40, sector, OwnerKind::BlobExtent);
-            table.insert(key, value);
-        }
+        let mut node_owner = [0u8; 16];
+        node_owner[0] = 7;
+        table.insert(BackpointerKey::new(1, 2, 1, OwnerKind::BtreeNode, node_owner), value(64));
         table.flush_to_region(&dev, 0).unwrap();
-        let region = Region::open(&dev, 0, BtreeKind::Backpointer).unwrap();
-        assert_eq!(region.run_count(), 1);
-        let key = BackpointerKey::new(2, 40, 13);
-        let value = region.lookup(&dev, &key).unwrap().unwrap();
-        assert_eq!(value.as_bytes(), bytemuck::bytes_of(table.get(&key).unwrap()));
-        assert!(region.lookup(&dev, &BackpointerKey::new(2, 41, 0)).unwrap().is_none());
+        let back = BackpointerTable::load_from_region(&dev, 0).unwrap();
+        assert_eq!(back.len(), table.len());
+
+        let scan: Vec<BackpointerKey> = back.range_in_bucket(1, 2).map(|(key, _)| *key).collect();
+        assert_eq!(scan.len(), 3 * 2 + 1);
+        assert!(scan.iter().all(|key| key.disk_id == 1 && key.bucket_no == 2));
+        assert!(scan.windows(2).all(|pair| pair[0] < pair[1]));
+        // Owners of one location sort together, chunk owners before the node.
+        let at_sector_one: Vec<OwnerKind> = back.owners_of(1, 2, 1).map(|(key, _)| key.owner_kind().unwrap()).collect();
+        assert_eq!(at_sector_one, [OwnerKind::Chunk, OwnerKind::Chunk, OwnerKind::BtreeNode]);
+        assert_eq!(back.range_on_disk(2).count(), 4 * 3 * 2);
     }
 
     #[test]
-    fn backpointer_region_rejects_wrong_value_size() {
+    fn owner_keys_compare_byte_wise() {
+        // 0x01 in the first byte sorts after 0xff in the last.
+        let mut low = [0u8; 16];
+        low[15] = 0xff;
+        let mut high = [0u8; 16];
+        high[0] = 0x01;
+        let (dir, dev) = fresh_device();
+        let _keep = dir;
+        let mut table = BackpointerTable::new();
+        table.insert(BackpointerKey::new(0, 0, 0, OwnerKind::PackedBlock, high), value(1));
+        table.insert(BackpointerKey::new(0, 0, 0, OwnerKind::PackedBlock, low), value(2));
+        table.flush_to_region(&dev, 0).unwrap();
+        let back = BackpointerTable::load_from_region(&dev, 0).unwrap();
+        let order: Vec<[u8; 16]> = back.iter().map(|(key, _)| key.owner_key).collect();
+        assert_eq!(order, [low, high]);
+    }
+
+    #[test]
+    fn malformed_regions_are_defined_errors() {
         let (_dir, dev) = fresh_device();
         let mut region = Region::create_in_place(&dev, 0, region_params(), &[]).unwrap();
-        let short_value = [0u8; 10];
-        region
-            .append_entries(&dev, 0, &[(BackpointerKey::new(1, 2, 3), RunEntry::Value(&short_value))])
-            .unwrap();
-        let err = BackpointerTable::load_from_region(&dev, 0).unwrap_err();
-        assert!(matches!(err, MetaError::BufferTooSmall { needed: BACKPOINTER_VALUE_SIZE, got: 10 }));
-    }
+        let key = BackpointerKey::chunk(1, 2, 3, 4, 0);
+        region.append_entries(&dev, 0, &[(key, RunEntry::Value(&[0u8; 5]))]).unwrap();
+        assert!(matches!(
+            BackpointerTable::load_from_region(&dev, 0),
+            Err(MetaError::BufferTooSmall { needed: BACKPOINTER_VALUE_SIZE, got: 5 })
+        ));
 
-    #[test]
-    fn backpointer_region_load_kind_mismatch_fails() {
+        let (_dir, dev) = fresh_device();
+        let mut region = Region::create_in_place(&dev, 0, region_params(), &[]).unwrap();
+        let bad = BackpointerKey { owner_kind: 9, ..key };
+        region.append_entries(&dev, 0, &[(bad, RunEntry::Value(bytemuck::bytes_of(&value(1))))]).unwrap();
+        assert!(matches!(BackpointerTable::load_from_region(&dev, 0), Err(MetaError::InvalidOwnerKind(9))));
+
         let (_dir, dev) = fresh_device();
         let mut objects = crate::ObjectTable::new();
         objects.insert(crate::ObjectRecord::new(1));
         objects.flush_to_region(&dev, 0).unwrap();
-        let err = BackpointerTable::load_from_region(&dev, 0).unwrap_err();
         assert!(matches!(
-            err,
-            MetaError::Storage(StorageError::RegionKindMismatch { expected, actual })
+            BackpointerTable::load_from_region(&dev, 0),
+            Err(MetaError::Storage(StorageError::RegionKindMismatch { expected, actual }))
                 if expected == BtreeKind::Backpointer as u16 && actual == BtreeKind::ObjectTable as u16
         ));
     }

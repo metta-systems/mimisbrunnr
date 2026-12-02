@@ -411,7 +411,7 @@ mod tests {
         // `load_from_region` refuses it via the kind check.
         let (_dir, dev) = fresh_device();
         let mut backpointers = crate::BackpointerTable::new();
-        backpointers.insert(crate::BackpointerKey::new(1, 2, 3), crate::BackpointerValue::default());
+        backpointers.insert(crate::BackpointerKey::chunk(1, 2, 3, 4, 0), crate::BackpointerValue::default());
         backpointers.flush_to_region(&dev, 0).unwrap();
 
         let err = ObjectTable::load_from_region(&dev, 0).unwrap_err();
