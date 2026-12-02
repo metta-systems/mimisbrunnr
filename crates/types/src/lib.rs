@@ -39,7 +39,7 @@ pub use object_states::{CompressionState, EncryptionState, ObjectState};
 pub use ontology::{TagDefinition, TagRelation, TagSemantics, ValueType};
 pub use placement::{ChunkParams, ChunkingAlgo, PlacementRule};
 pub use presence::ContentPresence;
-pub use query::{CmpOp, Query};
+pub use query::{CmpOp, Query, UNKNOWN_TAG};
 pub use storage_policy::StoragePolicy;
 pub use transform::{CompressionAlgo, EncryptionMode};
 pub use value::{

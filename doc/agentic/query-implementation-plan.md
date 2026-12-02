@@ -15,10 +15,6 @@ Design: [query-design.md](query-design.md) · Decisions: [query-decisions.md](qu
 - [ ] **QUERY4 — `Related` through relation-term postings**, in both directions (forward from forward entries). Prerequisite: [INDEX13](index-implementation-plan.md).
 - [ ] **QUERY17 — Predicate properties in `Related` and traversal.** An inverse name traverses in reverse, a symmetric predicate in both directions, a transitive one through its closure unless one step is asked for; traversal returns edge annotations from the subjects' forward entries (QUERY-DESIGN "Evaluation", "Post-operations"; ONTOLOGY-DESIGN "Relation predicates"). Prerequisites: QUERY4, [ONTOLOGY21](ontology-implementation-plan.md), [INDEX20](index-implementation-plan.md). Acceptance: on the software-development example, `produces` from `main.rs` returns `main.o`, `vesper`, `vesper.stripped`, the image and `kernel-tests.log`, and one step returns `main.o` and `kernel-tests.log`; `duplicate-of` stored once matches from both ends; the `derived-from` traversal from `main.o` returns each input with its annotated hash.
 
-## Encoding
-
-- [ ] **QUERY11 — Positional `Query` encoding.** The stored form of `Query` and `CmpOp` encodes as QUERY-DESIGN§1.2 pins (variant index first, tags by `TagUid`, `Value` operands through `Value::encode`, with the `crates/types::cbor` helpers), replacing the derived `Serialize` wherever a query reaches the disk; until QUERY13 removes `IsA`, it is written as `HasTag { direct: false }`. Acceptance: fixed expected bytes for one query of every variant; decode rejects an unknown variant index with a defined error.
-
 ## SQL
 
 - [ ] **QUERY5 — `ORDER BY`** through ordered collections. Prerequisite: [INDEX15](index-implementation-plan.md).
