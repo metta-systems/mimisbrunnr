@@ -571,6 +571,15 @@ impl Engine {
         self.ontology.names.get(name).copied()
     }
 
+    /// The tag `name` resolves to, or a new ad-hoc label when no tag carries
+    /// it; an ambiguous bare name fails, listing its qualified candidates.
+    pub fn resolve_or_register_tag(&mut self, name: &str) -> Result<TagId, EngineError> {
+        match self.ontology.resolve(name) {
+            Err(mimisbrunnr_ontology::OntologyError::UnknownTag(_)) => Ok(self.register_tag(name)),
+            resolved => Ok(resolved?),
+        }
+    }
+
     /// Register an ad-hoc Label tag (declared by the `local` module) if
     /// absent. Returns the tag's id.
     pub fn register_tag(&mut self, name: &str) -> TagId {

@@ -18,6 +18,11 @@ pub type SubscriptionId = u64;
 /// Ontology module identifier (SPECIFICATION-DESIGN§4) — e.g. `"systems.metta.music"`.
 pub type ModuleId = String;
 
+/// A tag's 128-bit uid, the same on every node; sync, modules and exports
+/// name tags by it (ONTOLOGY-DESIGN "Identity").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TagUid(pub [u8; 16]);
+
 /// Tag identifier (SPECIFICATION-DESIGN§2.1). Newtype wrapper around `u32` so that tags
 /// can never be confused with raw integers in attribute values, object IDs,
 /// or counters.

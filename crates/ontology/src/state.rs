@@ -17,7 +17,7 @@ use mimisbrunnr_storage::{
 };
 use mimisbrunnr_types::{
     ChunkParams, ChunkingAlgo, CompressionAlgo, ModuleId, StoragePolicy, TagDefinition,
-    TagId, TagRelation, TagSemantics, ValueType,
+    TagId, TagRelation, TagSemantics, TagUid, ValueType,
 };
 
 use crate::{
@@ -79,7 +79,8 @@ enum RuleIdentity {
 #[derive(Debug, Clone, Default)]
 pub struct OntologyState {
     pub tags: HashMap<TagId, TagDefinition>,
-    /// Canonical names and aliases.
+    /// Every name that resolves to one tag: unique bare names and aliases,
+    /// and qualified names `module:name`.
     pub names: HashMap<String, TagId>,
     pub dag: ImplicationDag,
     /// `Requires` relations (SPECIFICATION-DESIGN§3.2). `ImpliedBy` relations are folded
@@ -87,7 +88,12 @@ pub struct OntologyState {
     pub relations: Vec<(TagId, TagRelation, TagId)>,
     pub installed_modules: HashMap<ModuleId, ModuleRecord>,
     /// The uid of every tag.
-    pub uids: HashMap<TagId, Uid>,
+    pub uids: HashMap<TagId, TagUid>,
+    /// The tag of every uid.
+    pub tags_by_uid: HashMap<TagUid, TagId>,
+    /// Bare names (canonical or alias) several tags carry, with those tags;
+    /// they resolve only qualified (ONTOLOGY-DESIGN "Names").
+    pub ambiguous: BTreeMap<String, Vec<TagId>>,
     /// Alias name → the tag it names; stored in that tag's record.
     pub aliases: BTreeMap<String, TagId>,
     /// The next `TagId` to allocate; ids are never reused. TODO(ENGINE7):
@@ -106,8 +112,8 @@ pub fn module_uid(module_id: &str) -> Uid {
 
 /// A module tag's uid: the first 128 bits of
 /// `BLAKE3("mimir-tag" ‖ module_id ‖ 0x00 ‖ name)` (ONTOLOGY-DESIGN "Identity").
-pub fn module_tag_uid(module_id: &str, name: &str) -> Uid {
-    uid_of(&[b"mimir-tag", module_id.as_bytes(), &[0], name.as_bytes()])
+pub fn module_tag_uid(module_id: &str, name: &str) -> TagUid {
+    TagUid(uid_of(&[b"mimir-tag", module_id.as_bytes(), &[0], name.as_bytes()]))
 }
 
 /// Id of the pool's module that declares ad-hoc tags.
@@ -171,10 +177,28 @@ impl OntologyState {
         let mut module_relations: Vec<(TagId, TagRelation, TagId)> = Vec::new();
         let mut element_constraints: Vec<(TagId, TagId)> = Vec::new();
 
-        // Step 1: register tags. Skip if name already exists.
+        // Step 1: register tags. A bare name is this module's own tag, found
+        // again by its uid on reinstall or upgrade; a qualified name
+        // re-declares another module's tag to share it.
         for def in module.tags {
-            if self.names.contains_key(&def.name) {
+            if let Some((owner, _)) = def.name.split_once(':')
+                && owner != module_id
+                && self.installed_modules.contains_key(owner)
+            {
+                let shared = self.resolve(&def.name)?;
+                if !same_kind(&self.tags[&shared].semantics, &def.semantics) {
+                    return Err(OntologyError::SharedTagMismatch(def.name));
+                }
                 tags_skipped += 1;
+                newly_registered_tags.push(shared);
+                continue;
+            }
+            let uid = module_tag_uid(&module_id, &def.name);
+            if let Some(&existing) = self.tags_by_uid.get(&uid) {
+                tags_skipped += 1;
+                if !newly_registered_tags.contains(&existing) {
+                    newly_registered_tags.push(existing);
+                }
                 continue;
             }
             let id = self.allocate_tag_id();
@@ -187,12 +211,23 @@ impl OntologyState {
                 element_constraints.push((id, constraint));
             }
             self.dag.add_tag(id);
-            self.names.insert(new_def.name.clone(), id);
-            self.uids.insert(id, module_tag_uid(&module_id, &new_def.name));
+            self.uids.insert(id, uid);
+            self.tags_by_uid.insert(uid, id);
             self.tags.insert(id, new_def);
             tags_registered += 1;
             newly_registered_tags.push(id);
         }
+        // Provisional provenance so this module's names resolve qualified.
+        self.installed_modules.insert(module_id.clone(), ModuleRecord {
+            id: module_id.clone(),
+            version: module_version.clone(),
+            name: module_name.clone(),
+            digest,
+            installed_tags: newly_registered_tags.clone(),
+            installed_implications: Vec::new(),
+            installed_relations: Vec::new(),
+        });
+        self.rebuild_names();
         for (collection, constraint) in element_constraints {
             if !self.tags.contains_key(&constraint) {
                 return Err(OntologyError::TagNotFound(constraint));
@@ -207,37 +242,33 @@ impl OntologyState {
         // Step 1b: an alias is a name on its target's record; a tag this
         // module declared under the alias name goes.
         for (from_name, _, to_name) in module.relations.iter().filter(|(_, kind, _)| *kind == TagRelation::Alias) {
-            let to = *self
-                .names
-                .get(to_name)
-                .ok_or_else(|| OntologyError::UnknownTag(to_name.clone()))?;
-            match self.names.get(from_name) {
-                Some(&declared) if newly_registered_tags.contains(&declared) => {
+            let to = self.resolve_in_module(&module_id, to_name)?;
+            let declared_uid = module_tag_uid(&module_id, from_name);
+            match self.tags_by_uid.get(&declared_uid).copied() {
+                Some(declared) if newly_registered_tags.contains(&declared) => {
                     self.tags.remove(&declared);
                     self.uids.remove(&declared);
+                    self.tags_by_uid.remove(&declared_uid);
                     self.dag.remove_tag(declared);
                     newly_registered_tags.retain(|tag| *tag != declared);
-                    tags_registered -= 1;
+                    tags_registered = tags_registered.saturating_sub(1);
                 }
                 Some(_) => return Err(OntologyError::DuplicateTagName(from_name.clone())),
                 None => {}
             }
-            self.names.insert(from_name.clone(), to);
             self.aliases.insert(from_name.clone(), to);
         }
+        if let Some(record) = self.installed_modules.get_mut(&module_id) {
+            record.installed_tags = newly_registered_tags.clone();
+        }
+        self.rebuild_names();
 
         // Step 2: add implications by name.
         let mut implications_added = 0usize;
         let mut module_implications: Vec<(TagId, TagId)> = Vec::new();
         for (from_name, to_name) in module.implications {
-            let from = *self
-                .names
-                .get(&from_name)
-                .ok_or_else(|| OntologyError::UnknownTag(from_name.clone()))?;
-            let to = *self
-                .names
-                .get(&to_name)
-                .ok_or_else(|| OntologyError::UnknownTag(to_name.clone()))?;
+            let from = self.resolve_in_module(&module_id, &from_name)?;
+            let to = self.resolve_in_module(&module_id, &to_name)?;
             self.dag.add_implication(from, to)?;
             module_implications.push((from, to));
             implications_added += 1;
@@ -261,14 +292,8 @@ impl OntologyState {
                     "use [[implications]] instead of a relation of kind `implied-by`".into(),
                 ));
             }
-            let from = *self
-                .names
-                .get(&from_name)
-                .ok_or_else(|| OntologyError::UnknownTag(from_name.clone()))?;
-            let to = *self
-                .names
-                .get(&to_name)
-                .ok_or_else(|| OntologyError::UnknownTag(to_name.clone()))?;
+            let from = self.resolve_in_module(&module_id, &from_name)?;
+            let to = self.resolve_in_module(&module_id, &to_name)?;
             let edge = (from, kind, to);
             if !self.relations.contains(&edge) {
                 self.relations.push(edge);
@@ -329,7 +354,7 @@ impl OntologyState {
         // Walk new tags: skip ones already registered with same semantics,
         // error on semantics change.
         for t in &new.tags {
-            if let Some(&existing_id) = self.names.get(&t.name) {
+            if let Some(&existing_id) = self.tags_by_uid.get(&module_tag_uid(&new.id, &t.name)) {
                 let existing = &self.tags[&existing_id];
                 if existing.semantics != t.semantics {
                     return Err(OntologyError::ModuleParse(format!(
@@ -432,23 +457,124 @@ impl OntologyState {
             if shared_tags.contains(&tag) {
                 continue;
             }
-            if let Some(def) = self.tags.remove(&tag) {
-                self.names.remove(&def.name);
+            self.tags.remove(&tag);
+            if let Some(uid) = self.uids.remove(&tag) {
+                self.tags_by_uid.remove(&uid);
             }
-            self.uids.remove(&tag);
-            let names = &mut self.names;
-            self.aliases.retain(|alias, target| {
-                let keep = *target != tag;
-                if !keep {
-                    names.remove(alias);
-                }
-                keep
-            });
+            self.aliases.retain(|_, target| *target != tag);
             self.dag.remove_tag(tag);
             removed += 1;
         }
+        self.rebuild_names();
 
         Ok(removed)
+    }
+
+    /// The tag `name` names: a qualified name `module:name`, or a bare name
+    /// or alias that only one tag carries (ONTOLOGY-DESIGN "Names").
+    pub fn resolve(&self, name: &str) -> Result<TagId, OntologyError> {
+        if let Some(&tag) = self.names.get(name) {
+            return Ok(tag);
+        }
+        match self.ambiguous.get(name) {
+            Some(tags) => Err(OntologyError::AmbiguousName {
+                name: name.to_owned(),
+                candidates: tags.iter().map(|tag| self.qualified_name(*tag)).collect(),
+            }),
+            None => Err(OntologyError::UnknownTag(name.to_owned())),
+        }
+    }
+
+    /// Resolution inside `module_id`'s declarations: its own tags and
+    /// aliases first, then [`Self::resolve`].
+    fn resolve_in_module(&self, module_id: &str, name: &str) -> Result<TagId, OntologyError> {
+        if let Some(&tag) = self.tags_by_uid.get(&module_tag_uid(module_id, name)) {
+            return Ok(tag);
+        }
+        if let Some(&tag) = self.names.get(&format!("{module_id}:{name}")) {
+            return Ok(tag);
+        }
+        self.resolve(name)
+    }
+
+    /// One name per tag for listings: its bare name when that resolves to
+    /// it, else its qualified name.
+    pub fn display_names(&self) -> impl Iterator<Item = (String, TagId)> + '_ {
+        self.tags.iter().map(|(tag, def)| {
+            if self.names.get(&def.name) == Some(tag) {
+                (def.name.clone(), *tag)
+            } else {
+                (self.qualified_name(*tag), *tag)
+            }
+        })
+    }
+
+    /// `module:name` for a tag with a declaring module, else its bare name.
+    pub fn qualified_name(&self, tag: TagId) -> String {
+        let name = self.tags.get(&tag).map_or("?", |def| def.name.as_str());
+        match self.declaring_module(tag) {
+            Some(module) => format!("{module}:{name}"),
+            None => name.to_owned(),
+        }
+    }
+
+    /// The module whose namespace the tag was declared in: the one whose
+    /// uid derivation gives the tag's uid, or `local` for an ad-hoc tag.
+    fn declaring_module(&self, tag: TagId) -> Option<&str> {
+        let def = self.tags.get(&tag)?;
+        let uid = self.uids.get(&tag)?;
+        let mut local = None;
+        for module in self.installed_modules.values() {
+            if !module.installed_tags.contains(&tag) {
+                continue;
+            }
+            if module.id == LOCAL_MODULE_ID {
+                local = Some(LOCAL_MODULE_ID);
+            } else if module_tag_uid(&module.id, &def.name) == *uid {
+                return Some(&module.id);
+            }
+        }
+        local
+    }
+
+    /// Recompute `names` and `ambiguous` from tags, aliases and provenance.
+    fn rebuild_names(&mut self) {
+        let mut bare: BTreeMap<&str, Vec<TagId>> = BTreeMap::new();
+        let mut qualified: HashMap<String, TagId> = HashMap::new();
+        let mut declaring: HashMap<TagId, &str> = HashMap::new();
+        for module in self.installed_modules.values() {
+            for tag in &module.installed_tags {
+                let (Some(def), Some(uid)) = (self.tags.get(tag), self.uids.get(tag)) else {
+                    continue;
+                };
+                if module.id == LOCAL_MODULE_ID {
+                    declaring.entry(*tag).or_insert(LOCAL_MODULE_ID);
+                } else if module_tag_uid(&module.id, &def.name) == *uid {
+                    declaring.insert(*tag, &module.id);
+                }
+            }
+        }
+        let tag_names = self.tags.iter().map(|(tag, def)| (def.name.as_str(), *tag));
+        let alias_names = self.aliases.iter().map(|(alias, tag)| (alias.as_str(), *tag));
+        for (name, tag) in tag_names.chain(alias_names) {
+            let tags = bare.entry(name).or_default();
+            if !tags.contains(&tag) {
+                tags.push(tag);
+            }
+            if let Some(module) = declaring.get(&tag) {
+                qualified.insert(format!("{module}:{name}"), tag);
+            }
+        }
+        self.ambiguous.clear();
+        self.names = qualified;
+        for (name, mut tags) in bare {
+            if let [tag] = tags[..] {
+                self.names.insert(name.to_owned(), tag);
+            } else {
+                tags.sort();
+                self.ambiguous.insert(name.to_owned(), tags);
+            }
+        }
     }
 
     /// Compute the materialised tag set for an object's direct tags.
@@ -586,14 +712,27 @@ impl OntologyState {
 
     /// The tag named `name`, or a new ad-hoc label declared by the `local`
     /// module with a random uid (ONTOLOGY-DESIGN "Identity").
+    ///
+    /// An ambiguous bare name stands for the `local` tag of that name, so the
+    /// tag is created in the `local` namespace; callers that must report the
+    /// ambiguity use [`Self::resolve`] first.
     pub fn register_ad_hoc(&mut self, name: &str) -> TagId {
-        if let Some(&existing) = self.names.get(name) {
+        let qualified = format!("{LOCAL_MODULE_ID}:{name}");
+        if let Some(&existing) = self.names.get(name).or_else(|| self.names.get(&qualified)) {
             return existing;
         }
         let id = self.allocate_tag_id();
         self.dag.add_tag(id);
-        self.names.insert(name.to_owned(), id);
-        self.uids.insert(id, rand::random());
+        match self.ambiguous.get_mut(name) {
+            Some(tags) => tags.push(id),
+            None => {
+                self.names.insert(name.to_owned(), id);
+            }
+        }
+        self.names.insert(qualified, id);
+        let uid = TagUid(rand::random());
+        self.uids.insert(id, uid);
+        self.tags_by_uid.insert(uid, id);
         self.tags.insert(id, TagDefinition {
             id,
             name: name.into(),
@@ -713,7 +852,7 @@ impl OntologyState {
                 TagSemantics::Hierarchical => return Err(OntologyError::HierarchicalTag(def.name.clone())),
             };
             let record = TagRecord {
-                uid,
+                uid: uid.0,
                 name: def.name.clone(),
                 aliases: self
                     .aliases
@@ -824,11 +963,10 @@ impl OntologyState {
                 state.installed_modules.get_mut(module_id).expect("loaded above").installed_tags.push(id);
             }
             for alias in record.aliases {
-                state.names.insert(alias.clone(), id);
                 state.aliases.insert(alias, id);
             }
-            state.names.insert(record.name.clone(), id);
-            state.uids.insert(id, record.uid);
+            state.uids.insert(id, TagUid(record.uid));
+            state.tags_by_uid.insert(TagUid(record.uid), id);
             state.dag.add_tag(id);
             state.tags.insert(id, TagDefinition { id, name: record.name, semantics, implies: Vec::new(), storage });
         }
@@ -863,7 +1001,17 @@ impl OntologyState {
         // A floor only: the persisted counter (TODO(ENGINE7)) can be higher
         // when the newest tags were removed.
         state.next_tag_id = state.tags.keys().map(|tag| tag.raw()).max().map_or(1, |highest| highest + 1);
+        state.rebuild_names();
         Ok(state)
+    }
+}
+
+/// Whether a re-declaration matches a tag's kind, value type and collection
+/// flavour ("Sharing a tag").
+fn same_kind(existing: &TagSemantics, declared: &TagSemantics) -> bool {
+    match (existing, declared) {
+        (TagSemantics::OrderedCollection { .. }, TagSemantics::OrderedCollection { .. }) => true,
+        _ => existing == declared,
     }
 }
 
@@ -1039,18 +1187,60 @@ mod tests {
     }
 
     #[test]
-    fn install_idempotent_re_install_skips() {
+    fn two_modules_declaring_one_name_get_two_tags_reachable_qualified() {
         let mut state = OntologyState::new();
-        let m = module("core", vec![label("file"), label("binary")], &[]);
-        state.install(m).unwrap();
+        state.install(module("systems.metta.music", vec![label("album"), label("song")], &[])).unwrap();
+        let res = state.install(module("systems.metta.photos", vec![label("album"), label("photo")], &[])).unwrap();
+        assert_eq!((res.tags_registered, res.tags_skipped), (2, 0));
+        assert_eq!(state.tags.len(), 4);
 
-        // Second module redeclares one of the same tag names.
-        let m2 = module("ext", vec![label("file"), label("media")], &[]);
-        let res = state.install(m2).unwrap();
-        assert_eq!(res.tags_registered, 1);
-        assert_eq!(res.tags_skipped, 1);
-        // Total tags = file, binary, media
-        assert_eq!(state.tags.len(), 3);
+        let music = state.resolve("systems.metta.music:album").unwrap();
+        let photos = state.resolve("systems.metta.photos:album").unwrap();
+        assert_ne!(music, photos);
+        match state.resolve("album") {
+            Err(OntologyError::AmbiguousName { candidates, .. }) => assert_eq!(
+                candidates,
+                ["systems.metta.music:album", "systems.metta.photos:album"]
+            ),
+            other => panic!("expected an ambiguous name, got {other:?}"),
+        }
+        assert_eq!(state.resolve("song").unwrap(), state.resolve("systems.metta.music:song").unwrap());
+        // A uid depends only on the declaring module and name.
+        assert_eq!(state.uids[&music], module_tag_uid("systems.metta.music", "album"));
+
+        // Removing one of them makes the bare name unique again.
+        state.scrub(&"systems.metta.photos".to_string()).unwrap();
+        assert_eq!(state.resolve("album").unwrap(), music);
+    }
+
+    #[test]
+    fn names_inside_a_module_prefer_its_own_tags_and_ad_hoc_tags_stay_local() {
+        let mut state = OntologyState::new();
+        state.install(module("a", vec![label("album")], &[])).unwrap();
+        // `b` declares its own `album` and an implication naming it bare.
+        state.install(module("b", vec![label("album"), label("single")], &[("single", "album")])).unwrap();
+        let (a_album, b_album) = (state.resolve("a:album").unwrap(), state.resolve("b:album").unwrap());
+        let single = state.resolve("single").unwrap();
+        assert!(state.dag.is_a(single, b_album) && !state.dag.is_a(single, a_album));
+
+        // An ambiguous name registered ad hoc is the `local` tag of that name.
+        let local_album = state.register_ad_hoc("album");
+        assert!(![a_album, b_album].contains(&local_album));
+        assert_eq!(state.register_ad_hoc("album"), local_album);
+        assert_eq!(state.resolve("local:album").unwrap(), local_album);
+        assert!(matches!(state.resolve("album"), Err(OntologyError::AmbiguousName { candidates, .. }) if candidates.len() == 3));
+    }
+
+    #[test]
+    fn module_reinstall_after_upgrade_keeps_uids_and_ids() {
+        let mut state = OntologyState::new();
+        state.install(module("m", vec![label("a")], &[])).unwrap();
+        let a = state.resolve("a").unwrap();
+        let mut upgrade = module("m", vec![label("a"), label("b")], &[]);
+        upgrade.version = "0.2.0".into();
+        state.upgrade(upgrade).unwrap();
+        assert_eq!(state.resolve("m:a").unwrap(), a);
+        assert_eq!(state.tags.len(), 2);
     }
 
     #[test]
@@ -1174,23 +1364,23 @@ mod tests {
                 module("A", vec![label("media"), label("audio")], &[]),
             )
             .unwrap();
-        // module B re-declares `media` (will be skipped) and adds `video`
-        state
+        // module B shares `media` by re-declaring it qualified, and adds `video`
+        let res = state
             .install(
-                module("B", vec![label("media"), label("video")], &[]),
+                module("B", vec![label("A:media"), label("video")], &[]),
             )
             .unwrap();
-
-        // We need module B to *also* count `media` as installed_by-it for the
-        // shared-tag scrub semantics to kick in. Simulate by replicating B's
-        // record to claim `media`.
+        assert_eq!((res.tags_registered, res.tags_skipped), (1, 1));
         let media_id = state.names["media"];
-        state
-            .installed_modules
-            .get_mut("B")
-            .unwrap()
-            .installed_tags
-            .push(media_id);
+        assert!(state.installed_modules["B"].installed_tags.contains(&media_id));
+
+        // A re-declaration with another kind fails.
+        let mut keyed = label("A:audio");
+        keyed.semantics = TagSemantics::Attribute { value_type: ValueType::Text };
+        assert!(matches!(
+            state.install(module("C", vec![keyed], &[])),
+            Err(OntologyError::SharedTagMismatch(_))
+        ));
 
         let removed = state.scrub(&"A".to_string()).unwrap();
         // `audio` was exclusive to A → removed; `media` now claimed by B too → stays.

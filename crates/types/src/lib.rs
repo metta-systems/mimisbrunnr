@@ -33,7 +33,7 @@ pub use assertion::{Assertion, TagOrigin};
 pub use disk::{DiskDescriptor, DiskState, MediaType, StorageTier};
 pub use error::TypesError;
 pub use timestamp::HybridTimestamp;
-pub use ids::{DiskId, ModuleId, NodeId, SubscriptionId, TagId};
+pub use ids::{DiskId, ModuleId, NodeId, SubscriptionId, TagId, TagUid};
 pub use object_id::ObjectId;
 pub use object_states::{CompressionState, EncryptionState, ObjectState};
 pub use ontology::{TagDefinition, TagRelation, TagSemantics, ValueType};

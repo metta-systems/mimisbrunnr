@@ -319,14 +319,13 @@ impl<'a> TagVfs<'a> {
         // Show every tag with a non-empty bitmap, sorted lexically by name.
         let mut names: Vec<(String, TagId)> = self
             .ontology
-            .names
-            .iter()
-            .filter_map(|(name, &tag)| {
+            .display_names()
+            .filter_map(|(name, tag)| {
                 let bm = self.tag_index.query_simple(tag)?;
                 if bm.is_empty() {
                     None
                 } else {
-                    Some((name.clone(), tag))
+                    Some((name, tag))
                 }
             })
             .collect();
@@ -361,9 +360,8 @@ impl<'a> TagVfs<'a> {
         //    refinement).
         let mut refinements: Vec<(String, TagId)> = self
             .ontology
-            .names
-            .iter()
-            .filter_map(|(name, &tag)| {
+            .display_names()
+            .filter_map(|(name, tag)| {
                 if current_tags.contains(&tag) {
                     return None;
                 }
@@ -372,7 +370,7 @@ impl<'a> TagVfs<'a> {
                 if refined.is_empty() {
                     None
                 } else {
-                    Some((name.clone(), tag))
+                    Some((name, tag))
                 }
             })
             .collect();

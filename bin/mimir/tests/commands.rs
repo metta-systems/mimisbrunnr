@@ -410,6 +410,30 @@ to = "album"
 }
 
 #[test]
+fn tagging_with_an_ambiguous_name_fails_and_a_qualified_name_works() {
+    let f = Fixture::new();
+    let mut engine = f.open();
+    for module_id in ["test.music", "test.photos"] {
+        let path = f._tmp.path().join(format!("{module_id}.toml"));
+        let source = format!(
+            "[module]\nid = \"{module_id}\"\nversion = \"0.1.0\"\nname = \"x\"\n\n[[tags]]\nname = \"album\"\nsemantics = \"label\"\n"
+        );
+        std::fs::write(&path, source).unwrap();
+        capture(|w| commands::run_ontology_install(&mut engine, w, &path).unwrap());
+    }
+    let oid = engine.create_object().unwrap();
+    let oid_arg = format!("obj:{}", oid.local_seq());
+
+    let mut sink = Vec::new();
+    let err = commands::run_tag(&mut engine, &mut sink, &oid_arg, &["album".into()]).unwrap_err();
+    let message = err.to_string();
+    assert!(message.contains("test.music:album") && message.contains("test.photos:album"), "{message}");
+
+    let out = capture(|w| commands::run_tag(&mut engine, w, &oid_arg, &["test.music:album".into()]).unwrap());
+    assert!(out.contains("tagged"), "{out}");
+}
+
+#[test]
 fn ontology_orphans_lists_ad_hoc_tags() {
     let f = Fixture::new();
     let mut engine = f.open();

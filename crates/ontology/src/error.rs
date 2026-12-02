@@ -61,6 +61,15 @@ pub enum OntologyError {
     #[error("module serialise error: {0}")]
     ModuleSerialise(String),
 
+    /// A bare name several installed tags carry; each candidate is listed by
+    /// its qualified name.
+    #[error("tag name `{name}` is ambiguous: {}", candidates.join(", "))]
+    AmbiguousName { name: String, candidates: Vec<String> },
+
+    /// A module re-declaring another module's tag must match its declaration.
+    #[error("`{0}` re-declares a tag with a different kind or value type")]
+    SharedTagMismatch(String),
+
     /// Hierarchical tags wait for `hierarchy_sep` on attribute keys
     /// (ONTOLOGY-DESIGN "Tags and attribute keys").
     #[error("tag `{0}` is hierarchical; hierarchical attribute keys are not supported yet")]

@@ -115,10 +115,7 @@ pub fn run_tag<W: Write>(
     ensure_object(engine, oid)?;
 
     for tag_name in tag_names {
-        let tag_id = engine
-            .engine
-            .resolve_tag_name(tag_name)
-            .unwrap_or_else(|| engine.engine.register_tag(tag_name));
+        let tag_id = engine.engine.resolve_or_register_tag(tag_name)?;
         engine.add_tag(oid, tag_id)?;
         writeln!(out, "tagged {oid} {tag_name}")?;
     }
@@ -133,10 +130,7 @@ pub fn run_untag<W: Write>(
     tag_name: &str,
 ) -> CommandResult {
     let oid = parse_oid(oid_arg).map_err(CommandError::BadArg)?;
-    let tag_id = engine
-        .engine
-        .resolve_tag_name(tag_name)
-        .ok_or_else(|| CommandError::NotFound(format!("tag {tag_name:?}")))?;
+    let tag_id = resolve_existing_tag(engine, tag_name)?;
     engine.remove_tag(oid, tag_id)?;
     writeln!(out, "untagged {oid} {tag_name}")?;
     Ok(())
@@ -153,10 +147,7 @@ pub fn run_set<W: Write>(
 ) -> CommandResult {
     let oid = parse_oid(oid_arg).map_err(CommandError::BadArg)?;
     ensure_object(engine, oid)?;
-    let key_id = engine
-        .engine
-        .resolve_tag_name(key)
-        .unwrap_or_else(|| engine.engine.register_tag(key));
+    let key_id = engine.engine.resolve_or_register_tag(key)?;
     let value = parse_value(raw_value, kind).map_err(CommandError::BadArg)?;
     engine.set_attr(oid, key_id, value.clone())?;
     writeln!(out, "set {oid} {key}={value}")?;
@@ -367,10 +358,7 @@ pub fn run_explore<W: Write>(
     tag_name: &str,
     max_facets: usize,
 ) -> CommandResult {
-    let tag_id = engine
-        .engine
-        .resolve_tag_name(tag_name)
-        .ok_or_else(|| CommandError::NotFound(format!("tag {tag_name:?}")))?;
+    let tag_id = resolve_existing_tag(engine, tag_name)?;
 
     let executor = mimisbrunnr::query::QueryExecutor::new(
         &engine.engine.tag_index,
@@ -493,10 +481,7 @@ pub fn run_ontology_show<W: Write>(
     out: &mut W,
     name: &str,
 ) -> CommandResult {
-    let id = engine
-        .engine
-        .resolve_tag_name(name)
-        .ok_or_else(|| CommandError::NotFound(format!("tag {name:?}")))?;
+    let id = resolve_existing_tag(engine, name)?;
     let def = engine
         .engine
         .ontology
@@ -739,6 +724,14 @@ pub fn run_project_import<W: Write>(
 // =========================================================================
 // Internal helpers.
 // =========================================================================
+
+/// An existing tag by name; an ambiguous name reports its qualified candidates.
+fn resolve_existing_tag(engine: &DiskEngine, name: &str) -> Result<TagId, CommandError> {
+    match engine.engine.ontology.resolve(name) {
+        Err(OntologyError::UnknownTag(_)) => Err(CommandError::NotFound(format!("tag {name:?}"))),
+        resolved => Ok(resolved?),
+    }
+}
 
 fn ensure_object(engine: &DiskEngine, oid: ObjectId) -> CommandResult {
     if engine.engine.object_table.get(oid.to_u64()).is_none() {
