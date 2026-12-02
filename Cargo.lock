@@ -2177,7 +2177,7 @@ dependencies = [
 name = "mimisbrunnr-ontology"
 version = "0.1.0"
 dependencies = [
- "ciborium",
+ "blake3",
  "log",
  "mimisbrunnr-storage",
  "mimisbrunnr-types",

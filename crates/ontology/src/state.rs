@@ -3,32 +3,32 @@
 //!
 //! ## Persistence (ONTOLOGY-DESIGN§1)
 //!
-//! The ontology is fully loaded into memory at mount and rewritten as a
-//! single coherent [`OntologyImage`] (CBOR) on every checkpoint. On disk
-//! the image lives as one entry per snapshot (`u32` snapshot key, CBOR value
-//! bytes in an ordinary run) inside the BTREE-DESIGN§1 B+ tree [`Region`] of
-//! [`BtreeKind::Ontology`] — `RootPointer.ontology_root`
-//! points at this region directly (no 4 KiB envelope block).
-//!
-//! Updates are batch-shaped (rare; one update touches many tags and
-//! relations at once), so the on-disk form is optimised for batch rewrite
-//! and compact serialised size — not per-element disk-resident lookup.
-//! See ONTOLOGY-DESIGN§1 (`doc/agentic/ontology-design.md`) for the rationale.
+//! The ontology is one record per tag, rule and module in the
+//! [`BtreeKind::Ontology`] region at `RootPointer.ontology_root`, keyed
+//! `(record_kind, a, b, snapshot)`. Mount loads every record and rebuilds
+//! the name maps, uid map and implication DAG; a flush writes only the
+//! records that changed since the last flush or load.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use mimisbrunnr_storage::{
-    BlockDevice, BtreeKind,
+    BlockDevice, BtreeKind, StorageError,
     region::{Region, RegionParams, RunEntry},
 };
-use mimisbrunnr_types::{ModuleId, StoragePolicy, TagDefinition, TagId, TagRelation};
-use serde::{Deserialize, Serialize};
+use mimisbrunnr_types::{
+    ChunkParams, ChunkingAlgo, CompressionAlgo, ModuleId, NodeId, StoragePolicy, TagDefinition,
+    TagId, TagRelation, TagSemantics, ValueType,
+};
 
 use crate::{
     error::{OntologyError, StorageAxis},
-    implication_dag::{DagSnapshot, ImplicationDag},
+    implication_dag::ImplicationDag,
     materializer::Materializer,
     module::{IdAllocator, InstallResult, OntologyModule},
+    records::{
+        self, CompressionRecord, OntologyKey, RECORD_KIND_MODULE, RECORD_KIND_RULE, RECORD_KIND_TAG,
+        RuleParams, RuleRecord, StoragePolicyRecord, TagRecord, Target, Uid,
+    },
 };
 
 /// 256 KiB region size in bytes (matches the spec's 18-bit
@@ -48,21 +48,30 @@ fn region_params() -> RegionParams {
 }
 
 /// Bookkeeping per installed module: lets us scrub later by knowing which
-/// tags / implications / relations this module added.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// tags / implications / relations this module added. Persisted as the
+/// module's record plus the provenance of its tag and rule records.
+#[derive(Debug, Clone, PartialEq)]
 pub struct ModuleRecord {
     pub id: ModuleId,
     pub version: String,
     pub name: String,
+    /// BLAKE3 of the module's TOML source form. TODO(ONTOLOGY14): the
+    /// compiled module's digest.
+    pub digest: [u8; 32],
     /// Tags this module *registered* (not pre-existing, not shared with
     /// another module at the time of install).
     pub installed_tags: Vec<TagId>,
     /// Implications this module added at install time.
     pub installed_implications: Vec<(TagId, TagId)>,
-    /// Tag-to-tag relations (mutex / requires / alias) this module added
-    /// at install time. `ImpliedBy` relations live in `installed_implications`.
-    #[serde(default)]
+    /// `Requires` relations this module added at install time.
     pub installed_relations: Vec<(TagId, TagRelation, TagId)>,
+}
+
+/// Identity of a rule record, independent of its rule id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum RuleIdentity {
+    Implies(TagId, TagId),
+    Requires(TagId, TagId),
 }
 
 /// Live ontology registry. Owns the [`ImplicationDag`], the tag tables, the
@@ -70,13 +79,48 @@ pub struct ModuleRecord {
 #[derive(Debug, Clone, Default)]
 pub struct OntologyState {
     pub tags: HashMap<TagId, TagDefinition>,
+    /// Canonical names and aliases.
     pub names: HashMap<String, TagId>,
     pub dag: ImplicationDag,
-    /// Tag-to-tag relations carrying `MutuallyExclusive` / `Requires` /
-    /// `Alias` semantics (SPECIFICATION-DESIGN§3.2). `ImpliedBy` relations are folded
+    /// `Requires` relations (SPECIFICATION-DESIGN§3.2). `ImpliedBy` relations are folded
     /// into `dag` and `TagDefinition.implies` rather than stored here.
     pub relations: Vec<(TagId, TagRelation, TagId)>,
     pub installed_modules: HashMap<ModuleId, ModuleRecord>,
+    /// The uid of every tag.
+    pub uids: HashMap<TagId, Uid>,
+    /// Alias name → the tag it names; stored in that tag's record.
+    pub aliases: BTreeMap<String, TagId>,
+    /// Rule id of every rule record.
+    rule_ids: BTreeMap<RuleIdentity, u64>,
+    /// Region offset and record images as last flushed or loaded.
+    persisted: Option<(u64, BTreeMap<OntologyKey, Vec<u8>>)>,
+}
+
+/// `module_uid`: the first 128 bits of `BLAKE3("mimir-module" ‖ module_id)`.
+pub fn module_uid(module_id: &str) -> Uid {
+    uid_of(&[b"mimir-module", module_id.as_bytes()])
+}
+
+/// A module tag's uid: the first 128 bits of
+/// `BLAKE3("mimir-tag" ‖ module_id ‖ 0x00 ‖ name)` (ONTOLOGY-DESIGN "Identity").
+pub fn module_tag_uid(module_id: &str, name: &str) -> Uid {
+    uid_of(&[b"mimir-tag", module_id.as_bytes(), &[0], name.as_bytes()])
+}
+
+/// An ad-hoc tag's uid, unique per node. TODO(ONTOLOGY1): random, with the
+/// `local` module in its provenance.
+fn ad_hoc_tag_uid(node_id: NodeId, tag: TagId) -> Uid {
+    uid_of(&[b"mimir-local-tag", &node_id.to_le_bytes(), &tag.raw().to_le_bytes()])
+}
+
+fn uid_of(parts: &[&[u8]]) -> Uid {
+    let mut hasher = blake3::Hasher::new();
+    for part in parts {
+        hasher.update(part);
+    }
+    let mut uid = [0; 16];
+    uid.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
+    uid
 }
 
 impl OntologyState {
@@ -116,9 +160,24 @@ impl OntologyState {
         let module_name = module.name.clone();
         let module_version = module.version.clone();
 
+        // TODO(ONTOLOGY16): hierarchical attribute keys (`hierarchy_sep`).
+        if let Some(def) = module.tags.iter().find(|def| def.semantics == TagSemantics::Hierarchical) {
+            return Err(OntologyError::HierarchicalTag(def.name.clone()));
+        }
+        // Single-valued keys replace mutual exclusion (ONTOLOGY16).
+        if let Some((from, _, to)) =
+            module.relations.iter().find(|(_, kind, _)| *kind == TagRelation::MutuallyExclusive)
+        {
+            return Err(OntologyError::MutuallyExclusive { from: from.clone(), to: to.clone() });
+        }
+        // TODO(ONTOLOGY14): the compiled module's digest.
+        let digest = *blake3::hash(module.to_toml()?.as_bytes()).as_bytes();
+
         let mut tags_registered = 0usize;
         let mut tags_skipped = 0usize;
         let mut newly_registered_tags: Vec<TagId> = Vec::new();
+        let mut module_relations: Vec<(TagId, TagRelation, TagId)> = Vec::new();
+        let mut element_constraints: Vec<(TagId, TagId)> = Vec::new();
 
         // Step 1: register tags. Skip if name already exists.
         for def in module.tags {
@@ -130,11 +189,50 @@ impl OntologyState {
             let id = allocator.next_id();
             let mut new_def = def;
             new_def.id = id;
+            // A member constraint is a `Requires` rule on the collection.
+            if let TagSemantics::OrderedCollection { element_constraint } = &mut new_def.semantics
+                && let Some(constraint) = element_constraint.take()
+            {
+                element_constraints.push((id, constraint));
+            }
             self.dag.add_tag(id);
             self.names.insert(new_def.name.clone(), id);
+            self.uids.insert(id, module_tag_uid(&module_id, &new_def.name));
             self.tags.insert(id, new_def);
             tags_registered += 1;
             newly_registered_tags.push(id);
+        }
+        for (collection, constraint) in element_constraints {
+            if !self.tags.contains_key(&constraint) {
+                return Err(OntologyError::TagNotFound(constraint));
+            }
+            let edge = (collection, TagRelation::Requires, constraint);
+            if !self.relations.contains(&edge) {
+                self.relations.push(edge);
+            }
+            module_relations.push(edge);
+        }
+
+        // Step 1b: an alias is a name on its target's record; a tag this
+        // module declared under the alias name goes.
+        for (from_name, _, to_name) in module.relations.iter().filter(|(_, kind, _)| *kind == TagRelation::Alias) {
+            let to = *self
+                .names
+                .get(to_name)
+                .ok_or_else(|| OntologyError::UnknownTag(to_name.clone()))?;
+            match self.names.get(from_name) {
+                Some(&declared) if newly_registered_tags.contains(&declared) => {
+                    self.tags.remove(&declared);
+                    self.uids.remove(&declared);
+                    self.dag.remove_tag(declared);
+                    newly_registered_tags.retain(|tag| *tag != declared);
+                    tags_registered -= 1;
+                }
+                Some(_) => return Err(OntologyError::DuplicateTagName(from_name.clone())),
+                None => {}
+            }
+            self.names.insert(from_name.clone(), to);
+            self.aliases.insert(from_name.clone(), to);
         }
 
         // Step 2: add implications by name.
@@ -160,11 +258,13 @@ impl OntologyState {
             }
         }
 
-        // Step 3: add tag-to-tag relations (mutex / requires / alias).
-        // `ImpliedBy` would duplicate the dag edges built in phase 2 and is
-        // rejected. References must resolve to known tag names.
-        let mut module_relations: Vec<(TagId, TagRelation, TagId)> = Vec::new();
+        // Step 3: add `Requires` relations. `ImpliedBy` would duplicate the
+        // dag edges built in phase 2 and is rejected. References must resolve
+        // to known tag names.
         for (from_name, kind, to_name) in module.relations {
+            if kind == TagRelation::Alias {
+                continue;
+            }
             if matches!(kind, TagRelation::ImpliedBy) {
                 return Err(OntologyError::ModuleParse(
                     "use [[implications]] instead of a relation of kind `implied-by`".into(),
@@ -193,6 +293,7 @@ impl OntologyState {
             id: module_id.clone(),
             version: module_version,
             name: module_name.clone(),
+            digest,
             installed_tags: newly_registered_tags,
             installed_implications: module_implications,
             installed_relations: module_relations,
@@ -345,6 +446,15 @@ impl OntologyState {
             if let Some(def) = self.tags.remove(&tag) {
                 self.names.remove(&def.name);
             }
+            self.uids.remove(&tag);
+            let names = &mut self.names;
+            self.aliases.retain(|alias, target| {
+                let keep = *target != tag;
+                if !keep {
+                    names.remove(alias);
+                }
+                keep
+            });
             self.dag.remove_tag(tag);
             removed += 1;
         }
@@ -489,54 +599,74 @@ impl OntologyState {
         IdAllocator::starting_at(max)
     }
 
-    // ---------------------------------------------------------------------
-    // CBOR persistence (ONTOLOGY-DESIGN§1).
-    // ---------------------------------------------------------------------
-
-    /// Serialise to a standalone CBOR(OntologyImage) blob (no BTREE-DESIGN§1 framing).
-    /// Useful for tooling and tests; the on-disk path goes through
-    /// [`Self::flush_to_region`].
-    pub fn serialise(&self) -> Result<Vec<u8>, OntologyError> {
-        let image = self.to_image();
-        let mut buf = Vec::new();
-        ciborium::ser::into_writer(&image, &mut buf)
-            .map_err(|e| OntologyError::Cbor(e.to_string()))?;
-        Ok(buf)
+    /// Register an ad-hoc label (no module) under `id`.
+    pub fn register_ad_hoc(&mut self, id: TagId, name: &str, node_id: NodeId) {
+        self.dag.add_tag(id);
+        self.names.insert(name.to_owned(), id);
+        self.uids.insert(id, ad_hoc_tag_uid(node_id, id));
+        self.tags.insert(id, TagDefinition {
+            id,
+            name: name.into(),
+            semantics: TagSemantics::Label,
+            implies: vec![],
+            storage: None,
+        });
     }
 
-    /// Restore a state produced by [`Self::serialise`].
-    pub fn deserialise(bytes: &[u8]) -> Result<Self, OntologyError> {
-        let image: OntologyImage =
-            ciborium::de::from_reader(bytes).map_err(|e| OntologyError::Cbor(e.to_string()))?;
-        image.into_state()
-    }
+    // ---------------------------------------------------------------------
+    // Ontology tree (ONTOLOGY-DESIGN§1). Every record is written under
+    // snapshot 0 until SNAPSHOT2.
+    // ---------------------------------------------------------------------
 
-    // ----------------------------------------------------------------
-    // BTREE-DESIGN§1 region persistence (ONTOLOGY-DESIGN§1) — one entry per
-    // snapshot, keyed by the `u32` snapshot id, value CBOR(OntologyImage).
-    // SNAPSHOT2 will populate non-zero snapshots; today every write goes
-    // under `snapshot = 0`.
-    // ----------------------------------------------------------------
-
-    /// Write the in-memory state as a fresh 256 KiB [`Region`] of
-    /// [`BtreeKind::Ontology`] at byte `offset` on `device`: one entry
-    /// `(snapshot = 0, CBOR(OntologyImage))`.
+    /// Write the records that changed since the last flush or load of the
+    /// region at `offset` as one run (whiteouts for removed records), and
+    /// return how many it wrote. A region not yet written by this state, or
+    /// one too full for the run, is rewritten with every record.
     pub fn flush_to_region<D: BlockDevice>(
-        &self,
+        &mut self,
         device: &D,
         offset: u64,
-    ) -> Result<(), OntologyError> {
-        let image_bytes = self.serialise()?;
+    ) -> Result<usize, OntologyError> {
+        let records = self.encoded_records()?;
+        if let Some((persisted_offset, persisted)) = &self.persisted
+            && *persisted_offset == offset
+        {
+            let mut changes: Vec<(OntologyKey, RunEntry<'_>)> = records
+                .iter()
+                .filter(|(key, bytes)| persisted.get(*key) != Some(*bytes))
+                .map(|(key, bytes)| (*key, RunEntry::Value(bytes)))
+                .collect();
+            changes.extend(
+                persisted.keys().filter(|key| !records.contains_key(*key)).map(|key| (*key, RunEntry::Whiteout)),
+            );
+            changes.sort_by_key(|(key, _)| *key);
+            let written = changes.len();
+            if written == 0 {
+                return Ok(0);
+            }
+            let mut region = Region::open(device, offset, BtreeKind::Ontology)?;
+            match region.append_entries(device, 0, &changes) {
+                Ok(()) => {
+                    drop(changes);
+                    self.persisted = Some((offset, records));
+                    return Ok(written);
+                }
+                Err(StorageError::RegionFull { .. }) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let entries: Vec<(OntologyKey, RunEntry<'_>)> =
+            records.iter().map(|(key, bytes)| (*key, RunEntry::Value(bytes))).collect();
         let mut region = Region::create_in_place(device, offset, region_params(), &[])?;
-        let entries = [(0u32, RunEntry::Value(&image_bytes))];
         region.append_entries(device, 0, &entries)?;
-        Ok(())
+        let written = entries.len();
+        drop(entries);
+        self.persisted = Some((offset, records));
+        Ok(written)
     }
 
-    /// Read the in-memory state from the 256 KiB region at byte
-    /// `offset` on `device`. Picks the entry with the highest snapshot
-    /// key; an all-zero (never-written) region or a region without
-    /// entries returns [`Self::default`].
+    /// Load every record of the region at `offset`, the newest snapshot of
+    /// each; an all-zero (never-written) region returns [`Self::default`].
     pub fn load_from_region<D: BlockDevice>(
         device: &D,
         offset: u64,
@@ -547,81 +677,259 @@ impl OntologyState {
             return Ok(Self::default());
         }
         let region = Region::open(device, offset, BtreeKind::Ontology)?;
-        let entries = region.entries::<D, u32>(device)?;
-        // Entries come back in key order: the last is the newest snapshot.
-        match entries.last() {
-            Some((_snapshot, image_bytes)) => Self::deserialise(image_bytes),
-            None => Ok(Self::default()),
-        }
+        let entries = region.entries::<D, OntologyKey>(device)?;
+        // Key order puts a record's newest snapshot last.
+        let newest: BTreeMap<(u8, u64, u64), &[u8]> =
+            entries.iter().map(|(key, value)| (key.identity(), &value[..])).collect();
+        let mut state = Self::from_records(&newest)?;
+        state.persisted =
+            Some((offset, entries.iter().map(|(key, value)| (*key, value.to_vec())).collect()));
+        Ok(state)
     }
 
-    fn to_image(&self) -> OntologyImage {
-        let mut tags: Vec<TagDefinition> = self.tags.values().cloned().collect();
-        tags.sort_by_key(|t| t.id);
-        let mut modules: Vec<ModuleRecord> = self.installed_modules.values().cloned().collect();
-        modules.sort_by(|a, b| a.id.cmp(&b.id));
-        let mut relations = self.relations.clone();
-        relations.sort();
-        OntologyImage {
-            format_version: ONTOLOGY_IMAGE_FORMAT_VERSION,
-            tags,
-            dag: self.dag.snapshot(),
-            relations,
-            modules,
+    /// Every record of the current state, keyed for the ontology tree.
+    /// Assigns rule ids to new rules and drops the ids of removed ones.
+    fn encoded_records(&mut self) -> Result<BTreeMap<OntologyKey, Vec<u8>>, OntologyError> {
+        let key = |record_kind, a, b| OntologyKey { record_kind, a, b, snapshot: 0 };
+        let mut modules: Vec<(&ModuleRecord, Uid)> = self
+            .installed_modules
+            .values()
+            .map(|module| (module, module_uid(&module.id)))
+            .collect();
+        modules.sort_by(|left, right| left.0.id.cmp(&right.0.id));
+        let mut records = BTreeMap::new();
+
+        for (id, def) in &self.tags {
+            let uid = *self.uids.get(id).ok_or(OntologyError::MissingUid(*id))?;
+            let (kind, value_type, collection) = match def.semantics {
+                TagSemantics::Label => (0, 0, 0),
+                TagSemantics::Grouping => (0, 0, 1),
+                TagSemantics::OrderedCollection { .. } => (0, 0, 2),
+                TagSemantics::Attribute { value_type } => (1, value_type_code(value_type), 0),
+                TagSemantics::Hierarchical => return Err(OntologyError::HierarchicalTag(def.name.clone())),
+            };
+            let record = TagRecord {
+                uid,
+                name: def.name.clone(),
+                aliases: self
+                    .aliases
+                    .iter()
+                    .filter(|(_, target)| *target == id)
+                    .map(|(alias, _)| alias.clone())
+                    .collect(),
+                kind,
+                value_type,
+                collection,
+                hierarchy_sep: 0,
+                ngram: 0,
+                storage: def.storage.as_ref().map(|policy| storage_record(&def.name, policy)).transpose()?,
+                provenance: modules
+                    .iter()
+                    .filter(|(module, _)| module.installed_tags.contains(id))
+                    .map(|(_, uid)| *uid)
+                    .collect(),
+                record_field: 0,
+                inverse: None,
+                flags: 0,
+            };
+            records.insert(key(RECORD_KIND_TAG, u64::from(id.raw()), 0), record.encode());
         }
+
+        let mut rules: BTreeMap<RuleIdentity, (RuleParams, Vec<Uid>)> = BTreeMap::new();
+        for (from, to) in self.dag.edges() {
+            let provenance = modules
+                .iter()
+                .filter(|(module, _)| module.installed_implications.contains(&(from, to)))
+                .map(|(_, uid)| *uid)
+                .collect();
+            let params = RuleParams::Implies { from: from.raw(), to: Target::Tag(to.raw()) };
+            rules.insert(RuleIdentity::Implies(from, to), (params, provenance));
+        }
+        for &(tag, kind, needs) in &self.relations {
+            if kind != TagRelation::Requires {
+                continue;
+            }
+            let provenance = modules
+                .iter()
+                .filter(|(module, _)| module.installed_relations.contains(&(tag, kind, needs)))
+                .map(|(_, uid)| *uid)
+                .collect();
+            let params = RuleParams::Requires { tag: Target::Tag(tag.raw()), needs: Target::Tag(needs.raw()) };
+            rules.insert(RuleIdentity::Requires(tag, needs), (params, provenance));
+        }
+        self.rule_ids.retain(|identity, _| rules.contains_key(identity));
+        // TODO(ENGINE7): rule ids from the `Rule` id counter, never reused.
+        let mut next_rule_id = self.rule_ids.values().max().map_or(1, |highest| highest + 1);
+        for (identity, (params, provenance)) in rules {
+            let rule_id = *self.rule_ids.entry(identity).or_insert_with(|| {
+                next_rule_id += 1;
+                next_rule_id - 1
+            });
+            let record = RuleRecord { params, provenance, state: 0 };
+            records.insert(key(RECORD_KIND_RULE, rule_id, 0), record.encode()?);
+        }
+
+        for (module, uid) in &modules {
+            let record = records::ModuleRecord {
+                uid: *uid,
+                id: module.id.clone(),
+                module_version: module.version.clone(),
+                name: module.name.clone(),
+                installers: vec![module.id.clone()],
+                core: false,
+                digest: module.digest,
+                requires: Vec::new(),
+            };
+            let high = u64::from_be_bytes(uid[..8].try_into().expect("8 bytes"));
+            let low = u64::from_be_bytes(uid[8..].try_into().expect("8 bytes"));
+            records.insert(key(RECORD_KIND_MODULE, high, low), record.encode());
+        }
+        Ok(records)
+    }
+
+    /// Rebuild the state from the tree's records, newest snapshot of each.
+    fn from_records(records: &BTreeMap<(u8, u64, u64), &[u8]>) -> Result<Self, OntologyError> {
+        let mut state = Self::default();
+        let mut module_ids: HashMap<Uid, ModuleId> = HashMap::new();
+        for (_, bytes) in records.range((RECORD_KIND_MODULE, 0, 0)..) {
+            let record = records::ModuleRecord::decode(bytes)?;
+            module_ids.insert(record.uid, record.id.clone());
+            state.installed_modules.insert(record.id.clone(), ModuleRecord {
+                id: record.id,
+                version: record.module_version,
+                name: record.name,
+                digest: record.digest,
+                installed_tags: Vec::new(),
+                installed_implications: Vec::new(),
+                installed_relations: Vec::new(),
+            });
+        }
+        for (&(_, tag_id, _), bytes) in records.range((RECORD_KIND_TAG, 0, 0)..(RECORD_KIND_RULE, 0, 0)) {
+            let record = TagRecord::decode(bytes)?;
+            let id = TagId::new(u32::try_from(tag_id).map_err(|_| OntologyError::Unsupported("tag id above u32"))?);
+            let semantics = match (record.kind, record.collection, record.hierarchy_sep) {
+                (0, 0, _) => TagSemantics::Label,
+                (0, 1, _) => TagSemantics::Grouping,
+                (0, 2, _) => TagSemantics::OrderedCollection { element_constraint: None },
+                (1, 0, 0) => TagSemantics::Attribute { value_type: value_type_from_code(record.value_type)? },
+                _ => return Err(OntologyError::Unsupported("tag kind, collection or hierarchy")),
+            };
+            let storage = record.storage.as_ref().map(storage_policy).transpose()?;
+            for uid in &record.provenance {
+                let module_id = module_ids.get(uid).ok_or(OntologyError::UnknownModuleUid(*uid))?;
+                state.installed_modules.get_mut(module_id).expect("loaded above").installed_tags.push(id);
+            }
+            for alias in record.aliases {
+                state.names.insert(alias.clone(), id);
+                state.aliases.insert(alias, id);
+            }
+            state.names.insert(record.name.clone(), id);
+            state.uids.insert(id, record.uid);
+            state.dag.add_tag(id);
+            state.tags.insert(id, TagDefinition { id, name: record.name, semantics, implies: Vec::new(), storage });
+        }
+
+        for (&(_, rule_id, _), bytes) in records.range((RECORD_KIND_RULE, 0, 0)..(RECORD_KIND_MODULE, 0, 0)) {
+            let record = RuleRecord::decode(bytes)?;
+            let identity = match record.params {
+                RuleParams::Implies { from, to: Target::Tag(to) } => {
+                    let (from, to) = (TagId::new(from), TagId::new(to));
+                    state.dag.add_implication(from, to)?;
+                    state.tags.get_mut(&from).ok_or(OntologyError::TagNotFound(from))?.implies.push(to);
+                    RuleIdentity::Implies(from, to)
+                }
+                RuleParams::Requires { tag: Target::Tag(tag), needs: Target::Tag(needs) } => {
+                    state.relations.push((TagId::new(tag), TagRelation::Requires, TagId::new(needs)));
+                    RuleIdentity::Requires(TagId::new(tag), TagId::new(needs))
+                }
+                _ => return Err(OntologyError::Unsupported("rule kind or value target")),
+            };
+            for uid in &record.provenance {
+                let module_id = module_ids.get(uid).ok_or(OntologyError::UnknownModuleUid(*uid))?;
+                let module = state.installed_modules.get_mut(module_id).expect("loaded above");
+                match identity {
+                    RuleIdentity::Implies(from, to) => module.installed_implications.push((from, to)),
+                    RuleIdentity::Requires(tag, needs) => {
+                        module.installed_relations.push((tag, TagRelation::Requires, needs))
+                    }
+                }
+            }
+            state.rule_ids.insert(identity, rule_id);
+        }
+        Ok(state)
     }
 }
 
-/// Format version of [`OntologyImage`]. Bumped on incompatible CBOR shape
-/// changes; readers refuse newer versions they don't recognise.
-pub const ONTOLOGY_IMAGE_FORMAT_VERSION: u16 = 1;
-
-/// On-disk image of the ontology (ONTOLOGY-DESIGN§1). Serialised as the value of
-/// each entry in the [`BtreeKind::Ontology`] BTREE-DESIGN§1 region keyed by
-/// `snapshot: u32`, and also as the body of [`OntologyState::serialise`].
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct OntologyImage {
-    /// Format version — see [`ONTOLOGY_IMAGE_FORMAT_VERSION`].
-    pub format_version: u16,
-    /// Tag definitions, sorted by id for deterministic encoding.
-    pub tags: Vec<TagDefinition>,
-    /// Implication DAG.
-    pub dag: DagSnapshot,
-    /// Tag-to-tag relations (mutex / requires / alias), sorted for
-    /// deterministic encoding. `ImpliedBy` semantics live in `dag`.
-    #[serde(default)]
-    pub relations: Vec<(TagId, TagRelation, TagId)>,
-    /// Installed module bookkeeping records, sorted by id.
-    pub modules: Vec<ModuleRecord>,
+fn value_type_code(value_type: ValueType) -> u64 {
+    match value_type {
+        ValueType::Text => 0,
+        ValueType::Int => 1,
+        ValueType::Float => 2,
+        ValueType::Timestamp => 3,
+        ValueType::Blob => 4,
+    }
 }
 
-impl OntologyImage {
-    fn into_state(self) -> Result<OntologyState, OntologyError> {
-        if self.format_version > ONTOLOGY_IMAGE_FORMAT_VERSION {
-            return Err(OntologyError::Cbor(format!(
-                "ontology image format_version {} exceeds supported {}",
-                self.format_version, ONTOLOGY_IMAGE_FORMAT_VERSION
-            )));
-        }
-        let mut tags = HashMap::new();
-        let mut names = HashMap::new();
-        for def in self.tags {
-            names.insert(def.name.clone(), def.id);
-            tags.insert(def.id, def);
-        }
-        let dag = ImplicationDag::from_snapshot(self.dag)?;
-        let mut installed_modules = HashMap::new();
-        for record in self.modules {
-            installed_modules.insert(record.id.clone(), record);
-        }
-        Ok(OntologyState {
-            tags,
-            names,
-            dag,
-            relations: self.relations,
-            installed_modules,
+fn value_type_from_code(code: u64) -> Result<ValueType, OntologyError> {
+    Ok(match code {
+        0 => ValueType::Text,
+        1 => ValueType::Int,
+        2 => ValueType::Float,
+        3 => ValueType::Timestamp,
+        4 => ValueType::Blob,
+        _ => return Err(OntologyError::Unsupported("value type")),
+    })
+}
+
+fn storage_record(tag_name: &str, policy: &StoragePolicy) -> Result<StoragePolicyRecord, OntologyError> {
+    if policy.encryption.is_some() {
+        // TODO(ENCRYPTION6): the encryption element of a tag's storage policy.
+        return Err(OntologyError::EncryptionPolicy(tag_name.to_owned()));
+    }
+    Ok(StoragePolicyRecord {
+        chunking: policy.chunking.map(|params| {
+            // ChunkParamsRecord (INDEX-DESIGN§4.3): algo, flags, padding, three u32 sizes.
+            let mut image = [0u8; 16];
+            image[0] = params.algo as u8;
+            image[4..8].copy_from_slice(&params.min_size.to_le_bytes());
+            image[8..12].copy_from_slice(&params.avg_size.to_le_bytes());
+            image[12..16].copy_from_slice(&params.max_size.to_le_bytes());
+            image
+        }),
+        deduplication: None,
+        compression: policy.compression.map(|algo| match algo {
+            CompressionAlgo::None => CompressionRecord::None,
+            CompressionAlgo::Zstd(level) => CompressionRecord::Zstd(i64::from(level)),
+            CompressionAlgo::Lz4 => CompressionRecord::Lz4,
+        }),
+    })
+}
+
+fn storage_policy(record: &StoragePolicyRecord) -> Result<StoragePolicy, OntologyError> {
+    let size = |image: &[u8; 16], at: usize| u32::from_le_bytes(image[at..at + 4].try_into().expect("4 bytes"));
+    let chunking = record
+        .chunking
+        .map(|image| {
+            let algo = match image[0] {
+                0 => ChunkingAlgo::None,
+                1 => ChunkingAlgo::FixedSize,
+                2 => ChunkingAlgo::FastCDC,
+                _ => return Err(OntologyError::Unsupported("chunking algorithm")),
+            };
+            Ok(ChunkParams { algo, min_size: size(&image, 4), avg_size: size(&image, 8), max_size: size(&image, 12) })
         })
-    }
+        .transpose()?;
+    let compression = record
+        .compression
+        .map(|compression| match compression {
+            CompressionRecord::None => Ok(CompressionAlgo::None),
+            CompressionRecord::Zstd(level) => i32::try_from(level)
+                .map(CompressionAlgo::Zstd)
+                .map_err(|_| OntologyError::Unsupported("zstd level")),
+            CompressionRecord::Lz4 => Ok(CompressionAlgo::Lz4),
+        })
+        .transpose()?;
+    Ok(StoragePolicy { chunking, compression, encryption: None })
 }
 
 #[cfg(test)]
@@ -934,35 +1242,7 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn cbor_round_trip() {
-        let mut state = OntologyState::new();
-        let mut alloc = IdAllocator::new();
-        state
-            .install(
-                module(
-                    "core",
-                    vec![
-                        label_with_storage("file", compress_only(9)),
-                        label("binary"),
-                    ],
-                    &[("binary", "file")],
-                ),
-                &mut alloc,
-            )
-            .unwrap();
-
-        let bytes = state.serialise().unwrap();
-        let back = OntologyState::deserialise(&bytes).unwrap();
-        assert_eq!(state.tags.len(), back.tags.len());
-        assert_eq!(state.dag.edge_count(), back.dag.edge_count());
-        assert_eq!(state.installed_modules.len(), back.installed_modules.len());
-        let bin = back.names["binary"];
-        let resolved = back.resolve_policy(&[bin], &StoragePolicy::default());
-        assert_eq!(resolved.compression, Some(CompressionAlgo::Zstd(9)));
-    }
-
-    // ----- B+ tree region round-trip -----
+    // ----- Ontology tree round-trip -----
 
     use mimisbrunnr_storage::FileBlockDevice;
     use tempfile::TempDir;
@@ -1018,9 +1298,127 @@ mod tests {
         let bin = back.names["binary"];
         let resolved = back.resolve_policy(&[bin], &StoragePolicy::default());
         assert_eq!(resolved.compression, Some(CompressionAlgo::Zstd(9)));
-        // Module bookkeeping is preserved.
-        assert!(back.installed_modules.contains_key("core"));
-        assert!(back.installed_modules.contains_key("ext"));
+        // Module bookkeeping, uids and digests are preserved.
+        assert_eq!(back.installed_modules, state.installed_modules);
+        assert_eq!(back.uids, state.uids);
+        assert_eq!(back.uids[&back.names["file"]], module_tag_uid("core", "file"));
+        for (id, def) in &state.tags {
+            assert_eq!(&back.tags[id], def);
+        }
+    }
+
+    #[test]
+    fn creating_one_tag_writes_one_record_and_removals_survive_reopen() {
+        let (_dir, dev) = fresh_device();
+        let mut state = OntologyState::new();
+        let mut alloc = IdAllocator::new();
+        state
+            .install(module("core", vec![label("file"), label("binary")], &[("binary", "file")]), &mut alloc)
+            .unwrap();
+        // Two tags, one rule, one module.
+        assert_eq!(state.flush_to_region(&dev, 0).unwrap(), 4);
+        assert_eq!(state.flush_to_region(&dev, 0).unwrap(), 0);
+
+        state.register_ad_hoc(TagId::new(10), "holiday", 7);
+        assert_eq!(state.flush_to_region(&dev, 0).unwrap(), 1);
+
+        let mut back = OntologyState::load_from_region(&dev, 0).unwrap();
+        assert_eq!(back.names["holiday"], TagId::new(10));
+        assert_eq!(back.uids[&TagId::new(10)], state.uids[&TagId::new(10)]);
+        back.register_ad_hoc(TagId::new(11), "travel", 7);
+        assert_eq!(back.flush_to_region(&dev, 0).unwrap(), 1);
+
+        // Scrubbing the module whites out its tags, its rule and its record.
+        back.scrub(&"core".to_string()).unwrap();
+        assert_eq!(back.flush_to_region(&dev, 0).unwrap(), 4);
+        let reopened = OntologyState::load_from_region(&dev, 0).unwrap();
+        assert!(reopened.installed_modules.is_empty());
+        assert!(!reopened.names.contains_key("file"));
+        assert_eq!(reopened.dag.edge_count(), 0);
+        assert!(reopened.names.contains_key("holiday") && reopened.names.contains_key("travel"));
+    }
+
+    #[test]
+    fn a_newer_record_version_fails_with_a_defined_error() {
+        let (_dir, dev) = fresh_device();
+        let mut state = OntologyState::new();
+        state.register_ad_hoc(TagId::new(1), "x", 1);
+        state.flush_to_region(&dev, 0).unwrap();
+        let key = OntologyKey { record_kind: RECORD_KIND_TAG, a: 1, b: 0, snapshot: 0 };
+        let mut bytes = state.persisted.as_ref().unwrap().1[&key].clone();
+        bytes[1] = 0x02;
+        let mut region = Region::open(&dev, 0, BtreeKind::Ontology).unwrap();
+        region.append_entries(&dev, 0, &[(key, RunEntry::Value(&bytes))]).unwrap();
+        assert!(matches!(
+            OntologyState::load_from_region(&dev, 0),
+            Err(OntologyError::Record(mimisbrunnr_types::TypesError::RecordVersionTooNew { found: 2, .. }))
+        ));
+    }
+
+    #[test]
+    fn hierarchical_tags_and_mutual_exclusion_fail_install_and_change_nothing() {
+        let mut state = OntologyState::new();
+        let mut alloc = IdAllocator::new();
+        let mut location = label("location");
+        location.semantics = TagSemantics::Hierarchical;
+        let err = state.install(module("geo", vec![label("place"), location], &[]), &mut alloc).unwrap_err();
+        assert!(matches!(err, OntologyError::HierarchicalTag(name) if name == "location"));
+        let err = state
+            .install(
+                module_with_relations(
+                    "status",
+                    vec![label("active"), label("discontinued")],
+                    &[],
+                    &[("active", TagRelation::MutuallyExclusive, "discontinued")],
+                ),
+                &mut alloc,
+            )
+            .unwrap_err();
+        assert!(matches!(err, OntologyError::MutuallyExclusive { .. }));
+        assert!(state.tags.is_empty() && state.installed_modules.is_empty());
+    }
+
+    #[test]
+    fn an_element_constraint_installs_as_a_requires_rule() {
+        let source = r#"
+[module]
+id = "systems.metta.music"
+version = "1.0.0"
+name = "Music"
+
+[[tags]]
+name = "audio"
+semantics = "label"
+
+[[tags]]
+name = "playlist"
+semantics = "ordered-collection"
+element_constraint = "audio"
+"#;
+        let (_dir, dev) = fresh_device();
+        let mut state = OntologyState::new();
+        state.install(OntologyModule::from_toml(source).unwrap(), &mut IdAllocator::new()).unwrap();
+        state.flush_to_region(&dev, 0).unwrap();
+        let back = OntologyState::load_from_region(&dev, 0).unwrap();
+        let (playlist, audio) = (back.names["playlist"], back.names["audio"]);
+        assert_eq!(back.relations, vec![(playlist, TagRelation::Requires, audio)]);
+        assert_eq!(back.tags[&playlist].semantics, TagSemantics::OrderedCollection { element_constraint: None });
+        assert_eq!(
+            back.installed_modules["systems.metta.music"].installed_relations,
+            vec![(playlist, TagRelation::Requires, audio)]
+        );
+    }
+
+    #[test]
+    fn an_encryption_policy_fails_to_persist() {
+        let (_dir, dev) = fresh_device();
+        let mut state = OntologyState::new();
+        let policy = StoragePolicy {
+            encryption: Some(mimisbrunnr_types::EncryptionMode::Xts),
+            ..Default::default()
+        };
+        state.install(module("x", vec![label_with_storage("secret", policy)], &[]), &mut IdAllocator::new()).unwrap();
+        assert!(matches!(state.flush_to_region(&dev, 0), Err(OntologyError::EncryptionPolicy(_))));
     }
 
     #[test]
@@ -1050,33 +1448,34 @@ mod tests {
     #[test]
     fn ontology_region_latest_snapshot_wins() {
         let (_dir, dev) = fresh_device();
-        let mut older = OntologyState::new();
-        let mut alloc = IdAllocator::new();
-        older
-            .install(module("old", vec![label("x")], &[]), &mut alloc)
-            .unwrap();
-        let mut newer = OntologyState::new();
-        let mut alloc2 = IdAllocator::new();
-        newer
-            .install(module("new", vec![label("y")], &[]), &mut alloc2)
-            .unwrap();
-        let older_bytes = older.serialise().unwrap();
-        let newer_bytes = newer.serialise().unwrap();
+        let record = |name: &str| {
+            TagRecord {
+                uid: [1; 16],
+                name: name.into(),
+                aliases: vec![],
+                kind: 0,
+                value_type: 0,
+                collection: 0,
+                hierarchy_sep: 0,
+                ngram: 0,
+                storage: None,
+                provenance: vec![],
+                record_field: 0,
+                inverse: None,
+                flags: 0,
+            }
+            .encode()
+        };
+        let (older, newer) = (record("old"), record("new"));
+        let key = |snapshot| OntologyKey { record_kind: RECORD_KIND_TAG, a: 1, b: 0, snapshot };
         let mut region = Region::create_in_place(&dev, 0, region_params(), &[]).unwrap();
         region
-            .append_entries(
-                &dev,
-                0,
-                &[
-                    (0u32, RunEntry::Value(&older_bytes)),
-                    (3u32, RunEntry::Value(&newer_bytes)),
-                ],
-            )
+            .append_entries(&dev, 0, &[(key(0), RunEntry::Value(&older)), (key(3), RunEntry::Value(&newer))])
             .unwrap();
 
         let back = OntologyState::load_from_region(&dev, 0).unwrap();
-        assert!(back.installed_modules.contains_key("new"));
-        assert!(!back.installed_modules.contains_key("old"));
+        assert_eq!(back.tags[&TagId::new(1)].name, "new");
+        assert!(!back.names.contains_key("old"));
     }
 
     #[test]
@@ -1127,24 +1526,25 @@ mod tests {
         let mut alloc = IdAllocator::new();
         let m = module_with_relations(
             "core",
-            vec![label("active"), label("discontinued"), label("usb-c"), label("electronics")],
+            vec![label("usb-c"), label("electronics"), label("laptop"), label("notebook")],
             &[],
             &[
-                ("active", TagRelation::MutuallyExclusive, "discontinued"),
                 ("usb-c", TagRelation::Requires, "electronics"),
+                ("laptop", TagRelation::Alias, "notebook"),
             ],
         );
         state.install(m, &mut alloc).unwrap();
-        assert_eq!(state.relations.len(), 2);
-        let active = state.names["active"];
-        let discontinued = state.names["discontinued"];
         let usb_c = state.names["usb-c"];
         let electronics = state.names["electronics"];
-        assert!(state.relations.contains(&(active, TagRelation::MutuallyExclusive, discontinued)));
-        assert!(state.relations.contains(&(usb_c, TagRelation::Requires, electronics)));
+        let notebook = state.names["notebook"];
+        assert_eq!(state.relations, vec![(usb_c, TagRelation::Requires, electronics)]);
+        // The alias names its target; the tag declared under it is gone.
+        assert_eq!(state.names["laptop"], notebook);
+        assert_eq!(state.tags.len(), 3);
 
         let rec = &state.installed_modules["core"];
-        assert_eq!(rec.installed_relations.len(), 2);
+        assert_eq!(rec.installed_relations.len(), 1);
+        assert_eq!(rec.installed_tags.len(), 3);
     }
 
     #[test]
@@ -1190,7 +1590,7 @@ mod tests {
                     vec![label("active"), label("discontinued"), label("laptop"), label("notebook")],
                     &[],
                     &[
-                        ("active", TagRelation::MutuallyExclusive, "discontinued"),
+                        ("active", TagRelation::Requires, "discontinued"),
                         ("laptop", TagRelation::Alias, "notebook"),
                     ],
                 ),
@@ -1200,34 +1600,13 @@ mod tests {
 
         state.flush_to_region(&dev, 0).unwrap();
         let back = OntologyState::load_from_region(&dev, 0).unwrap();
-        assert_eq!(back.relations.len(), 2);
         let active = back.names["active"];
         let discontinued = back.names["discontinued"];
-        let laptop = back.names["laptop"];
         let notebook = back.names["notebook"];
-        assert!(back.relations.contains(&(active, TagRelation::MutuallyExclusive, discontinued)));
-        assert!(back.relations.contains(&(laptop, TagRelation::Alias, notebook)));
-        assert_eq!(back.installed_modules["core"].installed_relations.len(), 2);
-    }
-
-    #[test]
-    fn cbor_round_trip_preserves_relations() {
-        let mut state = OntologyState::new();
-        let mut alloc = IdAllocator::new();
-        state
-            .install(
-                module_with_relations(
-                    "x",
-                    vec![label("a"), label("b")],
-                    &[],
-                    &[("a", TagRelation::Requires, "b")],
-                ),
-                &mut alloc,
-            )
-            .unwrap();
-        let bytes = state.serialise().unwrap();
-        let back = OntologyState::deserialise(&bytes).unwrap();
-        assert_eq!(state.relations, back.relations);
+        assert_eq!(back.relations, vec![(active, TagRelation::Requires, discontinued)]);
+        assert_eq!(back.names["laptop"], notebook);
+        assert_eq!(back.aliases, state.aliases);
+        assert_eq!(back.installed_modules["core"].installed_relations.len(), 1);
     }
 
     #[test]
@@ -1255,6 +1634,7 @@ mod tests {
             id: "B".into(),
             version: "0.1.0".into(),
             name: "B".into(),
+            digest: [0; 32],
             installed_tags: vec![],
             installed_implications: vec![],
             installed_relations: vec![(a, TagRelation::Requires, b)],

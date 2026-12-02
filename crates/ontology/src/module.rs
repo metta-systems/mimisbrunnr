@@ -216,7 +216,16 @@ impl OntologyModule {
             .map(|i| (i.from, i.to))
             .collect();
 
-        let mut relations = Vec::with_capacity(parsed.relations.len());
+        // A member constraint is a `Requires` rule on the collection
+        // (ONTOLOGY-DESIGN "Rejected alternatives").
+        let mut relations: Vec<(String, TagRelation, String)> = parsed
+            .tags
+            .iter()
+            .filter_map(|t| {
+                let constraint = t.element_constraint.clone()?;
+                Some((t.name.clone(), TagRelation::Requires, constraint))
+            })
+            .collect();
         for r in parsed.relations {
             let kind = parse_relation_kind(&r.kind)?;
             relations.push((r.from, kind, r.to));

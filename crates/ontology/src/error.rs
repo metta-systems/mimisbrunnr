@@ -61,8 +61,34 @@ pub enum OntologyError {
     #[error("module serialise error: {0}")]
     ModuleSerialise(String),
 
-    #[error("CBOR error: {0}")]
-    Cbor(String),
+    /// Hierarchical tags wait for `hierarchy_sep` on attribute keys
+    /// (ONTOLOGY-DESIGN "Tags and attribute keys").
+    #[error("tag `{0}` is hierarchical; hierarchical attribute keys are not supported yet")]
+    HierarchicalTag(String),
+
+    /// Mutual exclusion is a single-valued attribute key, not a relation.
+    #[error("`{from}` mutually-exclusive `{to}`: declare one single-valued attribute key instead")]
+    MutuallyExclusive { from: String, to: String },
+
+    /// A tag in memory without a uid cannot be written.
+    #[error("tag {0} has no uid")]
+    MissingUid(TagId),
+
+    /// A record's provenance names a module with no module record.
+    #[error("provenance names unknown module uid {0:02x?}")]
+    UnknownModuleUid([u8; 16]),
+
+    /// A record this build cannot represent in memory.
+    #[error("unsupported ontology record content: {0}")]
+    Unsupported(&'static str),
+
+    /// The encryption axis of a tag's storage policy has no encoding yet.
+    #[error("tag `{0}` declares an encryption policy, which cannot be persisted yet")]
+    EncryptionPolicy(String),
+
+    /// An ontology record failed to decode.
+    #[error("ontology record: {0}")]
+    Record(#[from] mimisbrunnr_types::TypesError),
 
     /// Reading or writing the ontology's region failed in the storage layer.
     #[error("storage error: {0}")]

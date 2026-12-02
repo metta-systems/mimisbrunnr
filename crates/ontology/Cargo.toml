@@ -8,7 +8,7 @@ license.workspace = true
 [dependencies]
 mimisbrunnr-storage = { workspace = true }
 mimisbrunnr-types = { workspace = true }
-ciborium = { workspace = true }
+blake3 = { workspace = true }
 log = { workspace = true }
 petgraph = { workspace = true }
 serde = { workspace = true }

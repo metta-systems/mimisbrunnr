@@ -15,8 +15,8 @@ use mimisbrunnr_query::QueryExecutor;
 use mimisbrunnr_storage::{BucketAllocTable, FreespaceLru};
 use mimisbrunnr_transform::{TransformPipeline, TransformResult};
 use mimisbrunnr_types::{
-    Assertion, ChangeInterest, NodeId, ObjectId, ObjectState, Query, SubscriptionId, TagDefinition,
-    TagId, TagOrigin, TagSemantics, Value,
+    Assertion, ChangeInterest, NodeId, ObjectId, ObjectState, Query, SubscriptionId,
+    TagId, TagOrigin, Value,
 };
 use mimisbrunnr_unix::PathProjection;
 use mimisbrunnr_watch::{Retention, SubscriptionEngine};
@@ -600,16 +600,7 @@ impl Engine {
         }
         let id = TagId::new(self.next_free_tag_id());
         self.next_tag_id = id.raw().saturating_add(1);
-        let def = TagDefinition {
-            id,
-            name: name.into(),
-            semantics: TagSemantics::Label,
-            implies: vec![],
-            storage: None,
-        };
-        self.ontology.dag.add_tag(id);
-        self.ontology.names.insert(name.to_string(), id);
-        self.ontology.tags.insert(id, def);
+        self.ontology.register_ad_hoc(id, name, self.node_id);
         id
     }
 

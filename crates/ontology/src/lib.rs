@@ -8,7 +8,7 @@
 //!
 //! See SPECIFICATION-DESIGN§3 (Ontology layer) and SPECIFICATION-DESIGN§4 (Modules), and
 //! ONTOLOGY-DESIGN§1 (on-disk persistence), all under `doc/agentic/`. State persists as one
-//! CBOR `OntologyImage` per snapshot in the `BtreeKind::Ontology` B+ tree region.
+//! record per tag, rule and module in the `BtreeKind::Ontology` tree.
 
 #![forbid(unsafe_code)]
 
@@ -16,13 +16,14 @@ mod error;
 mod implication_dag;
 mod materializer;
 mod module;
+pub mod records;
 mod state;
 
 pub use error::{OntologyError, StorageAxis};
 pub use implication_dag::ImplicationDag;
 pub use materializer::Materializer;
 pub use module::{IdAllocator, InstallResult, OntologyModule};
-pub use state::{ModuleRecord, OntologyState};
+pub use state::{ModuleRecord, OntologyState, module_tag_uid, module_uid};
 
 // Re-export the logical types so downstream callers can use the engine
 // without an extra `mimisbrunnr-types` dep just for tag definitions.
