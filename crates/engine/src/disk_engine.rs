@@ -190,7 +190,7 @@ use mimisbrunnr_types::{
     ChangeInterest, DiskId, ObjectId, Query, SubscriptionId, TagId, Value,
 };
 use mimisbrunnr_unix::PathProjection;
-use mimisbrunnr_journal::{Checkpoint, Wal, WalOp, WalOpKind};
+use mimisbrunnr_journal::{Checkpoint, OntologyDelete, OntologyPut, Wal, WalOp, WalOpKind};
 use mimisbrunnr_watch::{Retention, SubscriptionEngine};
 use serde::{Deserialize, Serialize};
 
@@ -666,6 +666,8 @@ impl DiskEngine {
                 continue;
             }
         }
+        self.engine.ontology.settle()?;
+        self.engine.subscriptions.refresh_ontology_links(&self.engine.ontology);
         Ok(())
     }
 
@@ -680,6 +682,7 @@ impl DiskEngine {
         if self.read_only {
             return Err(EngineError::ReadOnly);
         }
+        self.journal_ontology()?;
         // 1. Save index state.
         self.save_index_state()?;
 
@@ -931,8 +934,8 @@ impl DiskEngine {
         self.engine.subscribe(name, query, interest, retention)
     }
 
-    /// Install an ontology module; no WAL entry. The module ends up in the
-    /// index-zone CBOR blob at the next `commit`.
+    /// Install an ontology module: its records are journaled as one jset of
+    /// `OntologyPut` entries before this returns. On failure nothing changes.
     pub fn install_ontology_module(
         &mut self,
         module: OntologyModule,
@@ -940,7 +943,18 @@ impl DiskEngine {
         if self.read_only {
             return Err(EngineError::ReadOnly);
         }
-        self.engine.install_ontology_module(module)
+        // Earlier changes (ad-hoc tags) go first, in their own jset.
+        self.journal_ontology()?;
+        let before = self.engine.ontology.clone();
+        let result = self
+            .engine
+            .install_ontology_module(module)
+            .and_then(|result| self.journal_ontology().map(|()| result));
+        if result.is_err() {
+            self.engine.ontology = before;
+            self.engine.subscriptions.refresh_ontology_links(&self.engine.ontology);
+        }
+        result
     }
 
     // -------------------------------------------------------------------
@@ -967,7 +981,25 @@ impl DiskEngine {
     // Internals.
     // -------------------------------------------------------------------
 
+    /// Journal the ontology records changed since the last call as one jset,
+    /// so they replay before any later entry that names their tags.
+    fn journal_ontology(&mut self) -> Result<(), EngineError> {
+        let ops: Vec<WalOp> = self
+            .engine
+            .ontology
+            .take_record_changes()?
+            .into_iter()
+            .map(|((record_kind, a, b), record)| match record {
+                Some(record) => WalOp::OntologyPut(OntologyPut { record_kind, a, b, record }),
+                None => WalOp::OntologyDelete(OntologyDelete { record_kind, a, b }),
+            })
+            .collect();
+        self.wal.append_batch(self.primary_device.as_ref(), &ops, self.engine.clock.now())?;
+        Ok(())
+    }
+
     fn append_wal(&mut self, op: &OpKind) -> Result<u64, EngineError> {
+        self.journal_ontology()?;
         let wal_op = project_op(op);
         Ok(self.wal.append(self.primary_device.as_ref(), &wal_op, self.engine.clock.now())?)
     }

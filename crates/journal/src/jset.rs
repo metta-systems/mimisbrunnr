@@ -74,6 +74,7 @@ pub struct WalEntry {
 
 /// The bytes of a jset `seq` holding one entry, timestamped `timestamp` itself (`hlc_delta` 0),
 /// in an 8-aligned buffer.
+#[cfg(test)]
 pub(crate) fn encode_single(
     seq: u64,
     last_seq: u64,
@@ -81,13 +82,23 @@ pub(crate) fn encode_single(
     payload: &[u8],
     timestamp: HybridTimestamp,
 ) -> Result<Vec<u64>, WalError> {
-    debug_assert!(payload.len().is_multiple_of(8), "payload records are word-aligned");
-    let entries_len = size_of::<EntryHead>() + payload.len();
+    encode(seq, last_seq, &[(op_kind, payload)], timestamp)
+}
+
+/// One jset holding `entries` in order, every entry at the jset's base
+/// timestamp (their logical clocks follow in entry order on decode).
+pub(crate) fn encode(
+    seq: u64,
+    last_seq: u64,
+    entries: &[(WalOpKind, &[u8])],
+    timestamp: HybridTimestamp,
+) -> Result<Vec<u64>, WalError> {
+    let entries_len: usize = entries.iter().map(|(_, payload)| size_of::<EntryHead>() + payload.len()).sum();
     let size = (size_of::<JsetHeader>() + entries_len).next_multiple_of(BLOCK_SIZE);
-    if size > JSET_MAX_SIZE {
+    if size > JSET_MAX_SIZE || entries.len() > 1 << 16 {
         return Err(WalError::PayloadTooLarge {
-            size: payload.len(),
-            max: JSET_MAX_SIZE - size_of::<JsetHeader>() - size_of::<EntryHead>(),
+            size: entries_len,
+            max: JSET_MAX_SIZE - size_of::<JsetHeader>(),
         });
     }
     let header = JsetHeader {
@@ -96,24 +107,28 @@ pub(crate) fn encode_single(
         last_seq,
         hlc_base: WalHybridTimestampWire::from_logical(timestamp),
         payload_len: entries_len as u32,
-        entry_count: 1,
+        entry_count: entries.len() as u32,
         plain_len: entries_len as u32,
         flags: 0,
         _pad: 0,
         checksum: 0,
     };
-    let head = EntryHead {
-        op_kind: op_kind as u8,
-        flags: 0,
-        len: (payload.len() / 8) as u16, // fits: the jset cap is below 2¹⁶ words
-        hlc_delta: 0,
-    };
     let mut words = vec![0u64; size / 8];
     let bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut words);
-    let entries_start = size_of::<JsetHeader>();
-    bytes[..entries_start].copy_from_slice(bytemuck::bytes_of(&header));
-    bytes[entries_start..entries_start + 8].copy_from_slice(bytemuck::bytes_of(&head));
-    bytes[entries_start + 8..entries_start + entries_len].copy_from_slice(payload);
+    let mut offset = size_of::<JsetHeader>();
+    bytes[..offset].copy_from_slice(bytemuck::bytes_of(&header));
+    for (op_kind, payload) in entries {
+        debug_assert!(payload.len().is_multiple_of(8), "payload records are word-aligned");
+        let head = EntryHead {
+            op_kind: *op_kind as u8,
+            flags: 0,
+            len: (payload.len() / 8) as u16, // fits: the jset cap is below 2¹⁶ words
+            hlc_delta: 0,
+        };
+        bytes[offset..offset + 8].copy_from_slice(bytemuck::bytes_of(&head));
+        bytes[offset + 8..offset + 8 + payload.len()].copy_from_slice(payload);
+        offset += 8 + payload.len();
+    }
     let checksum = checksum64(bytes);
     bytes[CHECKSUM_OFFSET..CHECKSUM_OFFSET + 8].copy_from_slice(&checksum.to_le_bytes());
     Ok(words)

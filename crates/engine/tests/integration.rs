@@ -471,6 +471,60 @@ fn tag_ids_never_reused_after_reopen() {
 }
 
 #[test]
+fn a_crash_after_an_install_and_before_the_checkpoint_replays_records_and_postings() {
+    let tmp = TempDir::new().unwrap();
+    let (cfg, cfg_path) = small_pool(&tmp);
+
+    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    de.commit().unwrap();
+    de.install_ontology_module(OntologyModule {
+        id: "core".into(),
+        version: "0.1".into(),
+        name: "core".into(),
+        tags: vec![label("vehicle"), label("car")],
+        implications: vec![("car".into(), "vehicle".into())],
+        relations: vec![],
+    })
+    .unwrap();
+    let (car, vehicle) = (de.engine.resolve_tag_name("car").unwrap(), de.engine.resolve_tag_name("vehicle").unwrap());
+    let adhoc = de.engine.register_tag("adhoc");
+    let oid = de.create_object().unwrap();
+    de.add_tag(oid, car).unwrap();
+    de.add_tag(oid, adhoc).unwrap();
+    let uids = de.engine.ontology.uids.clone();
+    drop(de); // no commit: the ontology exists only in the journal
+
+    let de = DiskEngine::open(&cfg_path).unwrap();
+    assert_eq!(de.engine.resolve_tag_name("car"), Some(car));
+    assert_eq!(de.engine.resolve_tag_name("vehicle"), Some(vehicle));
+    assert_eq!(de.engine.resolve_tag_name("adhoc"), Some(adhoc));
+    assert_eq!(de.engine.ontology.uids, uids);
+    assert!(de.engine.ontology.installed_modules.contains_key("core"));
+    // The derived posting replays because the rule was there first.
+    assert!(de.engine.tag_index.contains(car, oid));
+    assert!(de.engine.tag_index.contains(vehicle, oid));
+    assert!(de.engine.tag_index.contains(adhoc, oid));
+}
+
+#[test]
+fn a_module_removal_before_a_crash_replays_as_deletes() {
+    let tmp = TempDir::new().unwrap();
+    let (cfg, cfg_path) = small_pool(&tmp);
+
+    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let (car, _) = install_car_vehicle(&mut de.engine);
+    de.commit().unwrap();
+    de.engine.ontology.scrub(&"core".to_string()).unwrap();
+    de.create_object().unwrap(); // journals the pending deletes first
+    drop(de);
+
+    let de = DiskEngine::open(&cfg_path).unwrap();
+    assert!(!de.engine.ontology.installed_modules.contains_key("core"));
+    assert_eq!(de.engine.resolve_tag_name("car"), None);
+    assert!(!de.engine.ontology.tags.contains_key(&car));
+}
+
+#[test]
 fn removing_the_newest_tags_and_reopening_never_lowers_the_tag_counter() {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);

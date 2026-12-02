@@ -267,15 +267,32 @@ impl Wal {
         op: &WalOp,
         timestamp: HybridTimestamp,
     ) -> Result<u64, WalError> {
-        let (op_kind, payload) = op.encode()?;
-        self.append_raw(device, op_kind, &payload, timestamp)
+        Ok(self.append_batch(device, std::slice::from_ref(op), timestamp)?[0])
     }
 
+    /// Append `ops` as one durable jset, so replay applies all of them or
+    /// none, and return their LSNs in order.
+    pub fn append_batch(
+        &mut self,
+        device: &dyn BlockDevice,
+        ops: &[WalOp],
+        timestamp: HybridTimestamp,
+    ) -> Result<Vec<u64>, WalError> {
+        if ops.is_empty() {
+            return Ok(Vec::new());
+        }
+        let encoded = ops.iter().map(WalOp::encode).collect::<Result<Vec<_>, _>>()?;
+        let entries: Vec<(WalOpKind, &[u8])> =
+            encoded.iter().map(|(op_kind, payload)| (*op_kind, payload.as_slice())).collect();
+        let seq = self.append_raw(device, &entries, timestamp)?;
+        Ok((0..ops.len()).map(|index| jset::lsn(seq, index as u16)).collect())
+    }
+
+    /// Write one jset of `entries`; returns its sequence number.
     fn append_raw(
         &mut self,
         device: &dyn BlockDevice,
-        op_kind: WalOpKind,
-        payload: &[u8],
+        entries: &[(WalOpKind, &[u8])],
         timestamp: HybridTimestamp,
     ) -> Result<u64, WalError> {
         if self.read_only {
@@ -285,7 +302,7 @@ impl Wal {
         if seq > MAX_SEQ {
             return Err(WalError::LsnOverflow);
         }
-        let words = jset::encode_single(seq, self.trim_seq, op_kind, payload, timestamp)?;
+        let words = jset::encode(seq, self.trim_seq, entries, timestamp)?;
         let bytes: &[u8] = bytemuck::cast_slice(&words);
         let sectors = (bytes.len() / BLOCK_SIZE) as u32;
         if sectors > self.sectors_per_bucket() {
@@ -308,8 +325,8 @@ impl Wal {
         self.next_sector += sectors;
         self.next_seq = seq + 1;
         self.durable_last_seq = self.trim_seq;
-        trace!("journal::append seq={seq} kind={op_kind:?} payload_len={}", payload.len());
-        Ok(jset::lsn(seq, 0))
+        trace!("journal::append seq={seq} entries={}", entries.len());
+        Ok(seq)
     }
 
     // ---------- Checkpoint and replay ----------
@@ -437,6 +454,21 @@ mod tests {
         assert_eq!(oids(&reopened, &device), [0, 1, 2, 3, 4]);
         let entry = &reopened.entries_from(&device, jset::lsn(3, 0)).unwrap()[0];
         assert_eq!((entry.lsn, entry.timestamp), (jset::lsn(3, 0), timestamp()));
+    }
+
+    #[test]
+    fn a_batch_is_one_jset_with_consecutive_lsns_that_survives_reopen() {
+        let (_file, device) = device();
+        let mut wal = format(&device);
+        wal.append(&device, &create_object(0), timestamp()).unwrap();
+        let ops: Vec<WalOp> = (1..4).map(create_object).collect();
+        let lsns = wal.append_batch(&device, &ops, timestamp()).unwrap();
+        assert_eq!(lsns, [jset::lsn(2, 0), jset::lsn(2, 1), jset::lsn(2, 2)]);
+        assert_eq!(wal.next_lsn(), jset::lsn(3, 0));
+        let reopened = reopen(&device);
+        assert_eq!(oids(&reopened, &device), [0, 1, 2, 3]);
+        let entries = reopened.entries_from(&device, 0).unwrap();
+        assert_eq!(entries.iter().map(|entry| entry.lsn).collect::<Vec<_>>()[1..], lsns);
     }
 
     #[test]

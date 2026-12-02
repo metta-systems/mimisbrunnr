@@ -103,7 +103,19 @@ pub struct OntologyState {
     rule_ids: BTreeMap<RuleIdentity, u64>,
     /// Region offset and record images as last flushed or loaded.
     persisted: Option<(u64, BTreeMap<OntologyKey, Vec<u8>>)>,
+    /// Record images the region and journal already hold, by
+    /// `(record_kind, a, b)`.
+    journaled: BTreeMap<(u8, u64, u64), Vec<u8>>,
+    /// Journal records applied by replay since the state was last rebuilt.
+    replay_pending: bool,
+    /// Advances whenever a rule or constraint record changes; derived state
+    /// keyed on the rules is rebuilt only then (ONTOLOGY-DESIGN§1, "Updates").
+    pub rules_epoch: u64,
 }
+
+/// One record change for the journal: `Some` bytes put the record, `None`
+/// deletes it.
+pub type RecordChange = ((u8, u64, u64), Option<Vec<u8>>);
 
 /// `module_uid`: the first 128 bits of `BLAKE3("mimir-module" ‖ module_id)`.
 pub fn module_uid(module_id: &str) -> Uid {
@@ -808,6 +820,56 @@ impl OntologyState {
         Ok(written)
     }
 
+    /// The record puts and deletes since the last call (or load), to journal
+    /// as `OntologyPut` / `OntologyDelete`; advances `rules_epoch` when a
+    /// rule record is among them.
+    pub fn take_record_changes(&mut self) -> Result<Vec<RecordChange>, OntologyError> {
+        let records: BTreeMap<(u8, u64, u64), Vec<u8>> =
+            self.encoded_records()?.into_iter().map(|(key, bytes)| (key.identity(), bytes)).collect();
+        let mut changes: Vec<RecordChange> = records
+            .iter()
+            .filter(|(identity, bytes)| self.journaled.get(*identity) != Some(*bytes))
+            .map(|(identity, bytes)| (*identity, Some(bytes.clone())))
+            .collect();
+        changes.extend(
+            self.journaled.keys().filter(|identity| !records.contains_key(*identity)).map(|identity| (*identity, None)),
+        );
+        if changes.iter().any(|((record_kind, _, _), _)| *record_kind == RECORD_KIND_RULE) {
+            self.rules_epoch += 1;
+        }
+        self.journaled = records;
+        Ok(changes)
+    }
+
+    /// Replay: `OntologyPut`. The state is rebuilt by [`Self::settle`].
+    pub fn replay_put(&mut self, record_kind: u8, a: u64, b: u64, record: Vec<u8>) {
+        self.journaled.insert((record_kind, a, b), record);
+        self.replay_pending = true;
+    }
+
+    /// Replay: `OntologyDelete`. The state is rebuilt by [`Self::settle`].
+    pub fn replay_delete(&mut self, record_kind: u8, a: u64, b: u64) {
+        self.journaled.remove(&(record_kind, a, b));
+        self.replay_pending = true;
+    }
+
+    /// Rebuild the state from the replayed records, if any were applied;
+    /// the tag counter only rises past the records' ids.
+    pub fn settle(&mut self) -> Result<(), OntologyError> {
+        if !self.replay_pending {
+            return Ok(());
+        }
+        let records: BTreeMap<(u8, u64, u64), &[u8]> =
+            self.journaled.iter().map(|(identity, bytes)| (*identity, bytes.as_slice())).collect();
+        let mut rebuilt = Self::from_records(&records)?;
+        rebuilt.next_tag_id = rebuilt.next_tag_id.max(self.next_tag_id);
+        rebuilt.rules_epoch = self.rules_epoch + 1;
+        rebuilt.persisted = self.persisted.take();
+        rebuilt.journaled = std::mem::take(&mut self.journaled);
+        *self = rebuilt;
+        Ok(())
+    }
+
     /// Load every record of the region at `offset`, the newest snapshot of
     /// each; an all-zero (never-written) region returns [`Self::default`].
     pub fn load_from_region<D: BlockDevice>(
@@ -825,6 +887,7 @@ impl OntologyState {
         let newest: BTreeMap<(u8, u64, u64), &[u8]> =
             entries.iter().map(|(key, value)| (key.identity(), &value[..])).collect();
         let mut state = Self::from_records(&newest)?;
+        state.journaled = newest.iter().map(|(identity, bytes)| (*identity, bytes.to_vec())).collect();
         state.persisted =
             Some((offset, entries.iter().map(|(key, value)| (*key, value.to_vec())).collect()));
         Ok(state)
@@ -1522,6 +1585,42 @@ mod tests {
         assert_eq!(reopened.installed_modules[LOCAL_MODULE_ID].installed_tags, vec![holiday, travel]);
         assert!(!reopened.names.contains_key("file"));
         assert_eq!(reopened.dag.edge_count(), 0);
+    }
+
+    #[test]
+    fn only_rule_changes_advance_the_rules_epoch_and_replay_rebuilds_the_state() {
+        let mut state = OntologyState::new();
+        state.register_ad_hoc("a");
+        state.register_ad_hoc("b");
+        let changes = state.take_record_changes().unwrap();
+        assert_eq!(changes.len(), 3); // two tags and the `local` module
+        assert_eq!(state.rules_epoch, 0);
+        assert!(state.take_record_changes().unwrap().is_empty());
+
+        state.install(module("m", vec![label("car"), label("vehicle")], &[("car", "vehicle")])).unwrap();
+        let install = state.take_record_changes().unwrap();
+        assert_eq!(install.len(), 4); // two tags, one rule, one module
+        assert_eq!(state.rules_epoch, 1);
+        state.register_ad_hoc("c");
+        state.take_record_changes().unwrap();
+        assert_eq!(state.rules_epoch, 1);
+
+        // Replaying every change onto an empty state rebuilds the same ontology.
+        let mut replayed = OntologyState::new();
+        for ((record_kind, a, b), record) in changes.into_iter().chain(install) {
+            match record {
+                Some(record) => replayed.replay_put(record_kind, a, b, record),
+                None => replayed.replay_delete(record_kind, a, b),
+            }
+        }
+        replayed.settle().unwrap();
+        let (car, vehicle) = (replayed.resolve("car").unwrap(), replayed.resolve("vehicle").unwrap());
+        assert_eq!((car, vehicle), (state.resolve("car").unwrap(), state.resolve("vehicle").unwrap()));
+        assert!(replayed.dag.is_a(car, vehicle));
+        assert_eq!(replayed.uids[&car], state.uids[&car]);
+        assert_eq!(replayed.installed_modules["m"], state.installed_modules["m"]);
+        // Replayed records are already journaled.
+        assert!(replayed.take_record_changes().unwrap().is_empty());
     }
 
     #[test]
