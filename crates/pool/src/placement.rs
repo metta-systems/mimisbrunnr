@@ -1,83 +1,280 @@
-//! Placement-rule serialisation helpers.
-//!
-//! ## Persistence
-//!
-//! On disk the rule set occupies one 256 KiB BTREE-DESIGN§1 B+ tree region of
-//! [`BtreeKind::PlacementRules`]. The whole `Vec<PlacementRule>` is
-//! encoded with [`encode_placement_rules`] into the opaque value bytes of a
-//! single entry keyed by `u32 snapshot` (always `0` today) in an ordinary
-//! run of a [`Region`]; reload decodes it with [`decode_placement_rules`].
-//!
-//! TODO(POOL5): replace the single-entry blob with the
-//! POOL-DESIGN§1 native per-rule shape — a sorted run keyed by `(rule_id,
-//! snapshot)` with one `PlacementRule` per entry. `RootPointer.placement_rules_root`
-//! refers to this region.
+//! Placement rules (POOL-DESIGN§1.3): one positional, versioned
+//! `PlacementRuleRecord` per rule in a [`BtreeKind::PlacementRules`] region,
+//! keyed `(rule_id, snapshot)`, with each rule's query in the stored form
+//! (QUERY-DESIGN§1.2).
+
+use std::collections::BTreeMap;
 
 use mimisbrunnr_storage::{
-    BlockDevice, BtreeKind,
+    BlockDevice, BtreeKind, StorageError,
     region::{Region, RegionParams, RunEntry},
 };
-use mimisbrunnr_types::PlacementRule;
+use mimisbrunnr_types::{
+    ChunkParams, PlacementRule, Query, StorageTier, TagId, TagUid, TypesError,
+    cbor::{CborReader, CborWriter},
+};
 
 use crate::error::PoolError;
 
-/// 256 KiB region size in bytes (matches the spec's 18-bit
-/// `region_size_log2`). Engine code sizes the on-disk slot from this.
-#[allow(dead_code)] // not yet consumed by the engine layout.
+/// 256 KiB region size in bytes (the spec's 18-bit `region_size_log2`).
 pub const PLACEMENT_RULES_REGION_SIZE: u64 = 256 * 1024;
 const REGION_SIZE_LOG2: u8 = 18;
 
-/// Encoded placement-rule blob: opaque CBOR bytes ready to write into a
-/// metadata-zone block.
-pub type PlacementRulesBlob = Vec<u8>;
+/// Schema version of `PlacementRuleRecord`.
+pub const PLACEMENT_RULE_RECORD_VERSION: u16 = 1;
 
-/// CBOR-encode the rule list.
-pub fn encode_placement_rules(rules: &[PlacementRule]) -> Result<PlacementRulesBlob, PoolError> {
-    let mut buf = Vec::new();
-    ciborium::ser::into_writer(&rules.to_vec(), &mut buf)
-        .map_err(|e| PoolError::CborEncode(e.to_string()))?;
-    Ok(buf)
-}
-
-/// CBOR-decode a rule list blob.
-pub fn decode_placement_rules(bytes: &[u8]) -> Result<Vec<PlacementRule>, PoolError> {
-    ciborium::de::from_reader(bytes).map_err(|e| PoolError::CborDecode(e.to_string()))
-}
-
-// ----------------------------------------------------------------
-// BTREE-DESIGN§1 B+ tree persistence (single CBOR-valued entry).
-// ----------------------------------------------------------------
-
-/// Write the rule list as a fresh 256 KiB [`Region`] of
-/// [`BtreeKind::PlacementRules`] at byte `offset` on `device`: one entry
-/// `(snapshot = 0, CBOR(Vec<PlacementRule>))`.
-pub fn flush_placement_rules_to_region<D: BlockDevice>(
-    rules: &[PlacementRule],
-    device: &D,
-    offset: u64,
-) -> Result<(), PoolError> {
-    let rules_bytes = encode_placement_rules(rules)?;
-    let mut region = Region::create_in_place(device, offset, region_params(), &[])?;
-    region.append_entries(device, 0, &[(0u32, RunEntry::Value(&rules_bytes))])?;
-    Ok(())
-}
-
-/// Read the rule list from the 256 KiB region at byte `offset` on
-/// `device`. Picks the entry under `snapshot = 0`; an all-zero
-/// (never-written) region or one without that entry returns `Vec::new()`.
-pub fn load_placement_rules_from_region<D: BlockDevice>(
-    device: &D,
-    offset: u64,
-) -> Result<Vec<PlacementRule>, PoolError> {
-    let mut probe = [0u8; 8];
-    device.read_at(offset, &mut probe)?;
-    if probe.iter().all(|&b| b == 0) {
-        return Ok(Vec::new());
+/// Encode one rule as its `PlacementRuleRecord`, naming tags by the uid
+/// `uid_of` gives.
+pub fn encode_rule(
+    rule: &PlacementRule,
+    uid_of: &dyn Fn(TagId) -> Option<TagUid>,
+) -> Result<Vec<u8>, PoolError> {
+    let mut writer = CborWriter::new();
+    match rule {
+        PlacementRule::Pin { query, tier } => {
+            writer.record(PLACEMENT_RULE_RECORD_VERSION, 3);
+            writer.uint(0x00);
+            query.encode_stored(&mut writer, uid_of)?;
+            writer.uint(*tier as u64);
+        }
+        PlacementRule::Prefer { query, tier, priority } => {
+            writer.record(PLACEMENT_RULE_RECORD_VERSION, 4);
+            writer.uint(0x01);
+            query.encode_stored(&mut writer, uid_of)?;
+            writer.uint(*tier as u64);
+            writer.uint(u64::from(*priority));
+        }
+        PlacementRule::Replicate { query, min_replicas, across_disks } => {
+            if *min_replicas == 0 {
+                return Err(PoolError::InvalidPlacementRule("min_replicas is 1..=255"));
+            }
+            writer.record(PLACEMENT_RULE_RECORD_VERSION, 4);
+            writer.uint(0x02);
+            query.encode_stored(&mut writer, uid_of)?;
+            writer.uint(u64::from(*min_replicas));
+            writer.bool(*across_disks);
+        }
+        PlacementRule::Colocate { query } => {
+            writer.record(PLACEMENT_RULE_RECORD_VERSION, 2);
+            writer.uint(0x03);
+            query.encode_stored(&mut writer, uid_of)?;
+        }
+        PlacementRule::AutoTier { hot_threshold_days, warm_threshold_days, cold_after } => {
+            writer.record(PLACEMENT_RULE_RECORD_VERSION, 4);
+            writer.uint(0x04);
+            writer.uint(u64::from(*hot_threshold_days));
+            writer.uint(u64::from(*warm_threshold_days));
+            writer.uint(u64::from(*cold_after));
+        }
+        PlacementRule::Chunk { query, params } => {
+            writer.record(PLACEMENT_RULE_RECORD_VERSION, 3);
+            writer.uint(0x05);
+            query.encode_stored(&mut writer, uid_of)?;
+            writer.bytes(&params.to_record());
+        }
     }
-    let region = Region::open(device, offset, BtreeKind::PlacementRules)?;
-    match region.lookup(device, &0u32)? {
-        Some(rules_bytes) => decode_placement_rules(rules_bytes.as_bytes()),
-        None => Ok(Vec::new()),
+    Ok(writer.into_bytes())
+}
+
+/// Decode one `PlacementRuleRecord`, resolving uids through `tag_of`.
+pub fn decode_rule(
+    bytes: &[u8],
+    tag_of: &dyn Fn(TagUid) -> Option<TagId>,
+) -> Result<PlacementRule, PoolError> {
+    let mut reader = CborReader::new(bytes);
+    let mut fields = reader.record(PLACEMENT_RULE_RECORD_VERSION)?;
+    let mut next = |reader: &mut CborReader<'_>| -> Result<(), PoolError> {
+        fields
+            .field(reader, |_| Ok(()))?
+            .ok_or(PoolError::InvalidPlacementRule("missing field"))
+    };
+    // Each `next` call claims one field; the decoder then reads it.
+    next(&mut reader)?;
+    let kind = reader.uint()?;
+    let query = |reader: &mut CborReader<'_>| Query::decode_stored(reader, tag_of);
+    let tier = |reader: &mut CborReader<'_>| -> Result<StorageTier, PoolError> {
+        let raw = reader.uint()?;
+        u8::try_from(raw)
+            .ok()
+            .and_then(StorageTier::from_u8)
+            .ok_or(PoolError::InvalidPlacementRule("tier"))
+    };
+    let small = |reader: &mut CborReader<'_>, min: u64, what: &'static str| -> Result<u8, PoolError> {
+        let raw = reader.uint()?;
+        u8::try_from(raw).ok().filter(|value| u64::from(*value) >= min).ok_or(PoolError::InvalidPlacementRule(what))
+    };
+    let days = |reader: &mut CborReader<'_>| -> Result<u32, PoolError> {
+        u32::try_from(reader.uint()?).map_err(|_| PoolError::InvalidPlacementRule("days"))
+    };
+    let rule = match kind {
+        0x00 => {
+            next(&mut reader)?;
+            let query = query(&mut reader)?;
+            next(&mut reader)?;
+            PlacementRule::Pin { query, tier: tier(&mut reader)? }
+        }
+        0x01 => {
+            next(&mut reader)?;
+            let query = query(&mut reader)?;
+            next(&mut reader)?;
+            let tier = tier(&mut reader)?;
+            next(&mut reader)?;
+            PlacementRule::Prefer { query, tier, priority: small(&mut reader, 0, "priority")? }
+        }
+        0x02 => {
+            next(&mut reader)?;
+            let query = query(&mut reader)?;
+            next(&mut reader)?;
+            let min_replicas = small(&mut reader, 1, "min_replicas")?;
+            next(&mut reader)?;
+            PlacementRule::Replicate { query, min_replicas, across_disks: reader.bool()? }
+        }
+        0x03 => {
+            next(&mut reader)?;
+            PlacementRule::Colocate { query: query(&mut reader)? }
+        }
+        0x04 => {
+            next(&mut reader)?;
+            let hot_threshold_days = days(&mut reader)?;
+            next(&mut reader)?;
+            let warm_threshold_days = days(&mut reader)?;
+            next(&mut reader)?;
+            PlacementRule::AutoTier { hot_threshold_days, warm_threshold_days, cold_after: days(&mut reader)? }
+        }
+        0x05 => {
+            next(&mut reader)?;
+            let query = query(&mut reader)?;
+            next(&mut reader)?;
+            let image = reader.bytes()?;
+            let image: &[u8; 16] =
+                image.try_into().map_err(|_| PoolError::InvalidPlacementRule("chunking is 16 bytes"))?;
+            let params = ChunkParams::from_record(image).ok_or(PoolError::InvalidPlacementRule("chunking algorithm"))?;
+            PlacementRule::Chunk { query, params }
+        }
+        // TODO(POOL9): presence rules (KeepLocal, Stub, Prefetch, Evict).
+        0x80..=0x83 => return Err(PoolError::UnsupportedPlacementRule(kind)),
+        _ => return Err(TypesError::UnknownVariant { type_name: "PlacementRuleRecord kind", index: kind }.into()),
+    };
+    fields.finish()?;
+    reader.finish()?;
+    Ok(rule)
+}
+
+/// Record images by `(rule_id, snapshot)`.
+type RecordImages = BTreeMap<(u64, u32), Vec<u8>>;
+
+/// The pool's placement rules by rule id, with the record images the
+/// region holds so a flush writes only what changed.
+#[derive(Debug, Clone, Default)]
+pub struct PlacementRuleSet {
+    rules: BTreeMap<u64, PlacementRule>,
+    /// TODO(ENGINE7): the `PlacementRule` id counter of the root list head.
+    next_rule_id: u64,
+    /// Region offset and the images it holds, as last flushed or loaded.
+    persisted: Option<(u64, RecordImages)>,
+}
+
+impl PlacementRuleSet {
+    /// Add `rule` under the next rule id and return the id.
+    pub fn add(&mut self, rule: PlacementRule) -> u64 {
+        let id = self.next_rule_id.max(1);
+        self.next_rule_id = id + 1;
+        self.rules.insert(id, rule);
+        id
+    }
+
+    /// Remove the rule with `id`.
+    pub fn remove(&mut self, id: u64) -> Option<PlacementRule> {
+        self.rules.remove(&id)
+    }
+
+    /// The rules in id order.
+    pub fn iter(&self) -> impl Iterator<Item = (u64, &PlacementRule)> {
+        self.rules.iter().map(|(id, rule)| (*id, rule))
+    }
+
+    /// Number of rules.
+    pub fn len(&self) -> usize {
+        self.rules.len()
+    }
+
+    /// Whether there are no rules.
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
+    /// Write the records changed since the last flush or load of the region
+    /// at `offset` as one run (whiteouts for removed rules) and return how
+    /// many it wrote; a region this set has not written, or one too full for
+    /// the run, is rewritten with every rule.
+    pub fn flush_to_region<D: BlockDevice>(
+        &mut self,
+        device: &D,
+        offset: u64,
+        uid_of: &dyn Fn(TagId) -> Option<TagUid>,
+    ) -> Result<usize, PoolError> {
+        let records = self
+            .rules
+            .iter()
+            .map(|(id, rule)| Ok(((*id, 0u32), encode_rule(rule, uid_of)?)))
+            .collect::<Result<BTreeMap<_, _>, PoolError>>()?;
+        if let Some((persisted_offset, persisted)) = &self.persisted
+            && *persisted_offset == offset
+        {
+            let mut changes: Vec<((u64, u32), RunEntry<'_>)> = records
+                .iter()
+                .filter(|(key, bytes)| persisted.get(*key) != Some(*bytes))
+                .map(|(key, bytes)| (*key, RunEntry::Value(bytes)))
+                .collect();
+            changes.extend(persisted.keys().filter(|key| !records.contains_key(*key)).map(|key| (*key, RunEntry::Whiteout)));
+            changes.sort_by_key(|(key, _)| *key);
+            let written = changes.len();
+            if written == 0 {
+                return Ok(0);
+            }
+            let mut region = Region::open(device, offset, BtreeKind::PlacementRules)?;
+            match region.append_entries(device, 0, &changes) {
+                Ok(()) => {
+                    drop(changes);
+                    self.persisted = Some((offset, records));
+                    return Ok(written);
+                }
+                Err(StorageError::RegionFull { .. }) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let entries: Vec<((u64, u32), RunEntry<'_>)> =
+            records.iter().map(|(key, bytes)| (*key, RunEntry::Value(bytes))).collect();
+        let mut region = Region::create_in_place(device, offset, region_params(), &[])?;
+        region.append_entries(device, 0, &entries)?;
+        let written = entries.len();
+        drop(entries);
+        self.persisted = Some((offset, records));
+        Ok(written)
+    }
+
+    /// Load the rules of the region at `offset`, the newest snapshot of
+    /// each; an all-zero (never-written) region is an empty set.
+    pub fn load_from_region<D: BlockDevice>(
+        device: &D,
+        offset: u64,
+        tag_of: &dyn Fn(TagUid) -> Option<TagId>,
+    ) -> Result<Self, PoolError> {
+        let mut probe = [0u8; 8];
+        device.read_at(offset, &mut probe)?;
+        if probe.iter().all(|&b| b == 0) {
+            return Ok(Self::default());
+        }
+        let region = Region::open(device, offset, BtreeKind::PlacementRules)?;
+        let entries = region.entries::<D, (u64, u32)>(device)?;
+        let mut rules = BTreeMap::new();
+        // Key order puts a rule's newest snapshot last.
+        for ((id, _snapshot), bytes) in &entries {
+            rules.insert(*id, decode_rule(bytes, tag_of)?);
+        }
+        let next_rule_id = rules.keys().max().map_or(1, |highest| highest + 1);
+        let persisted = entries.iter().map(|(key, bytes)| (*key, bytes.to_vec())).collect();
+        Ok(Self { rules, next_rule_id, persisted: Some((offset, persisted)) })
     }
 }
 
@@ -95,155 +292,139 @@ fn region_params() -> RegionParams {
 mod tests {
     use {
         super::*,
-        mimisbrunnr_types::{ChunkParams, ChunkingAlgo, Query, StorageTier, TagId},
+        mimisbrunnr_storage::FileBlockDevice,
+        mimisbrunnr_types::{ChunkingAlgo, Value},
+        tempfile::TempDir,
     };
 
-    #[test]
-    fn round_trip_empty() {
-        let bytes = encode_placement_rules(&[]).unwrap();
-        let back = decode_placement_rules(&bytes).unwrap();
-        assert!(back.is_empty());
+    fn uid_of(tag: TagId) -> Option<TagUid> {
+        Some(TagUid([tag.raw() as u8; 16]))
     }
 
-    #[test]
-    fn round_trip_mixed() {
-        let rules = vec![
-            PlacementRule::Pin {
-                query: Query::HasTag(TagId::new(1)),
-                tier: StorageTier::Hot,
-            },
-            PlacementRule::AutoTier {
-                hot_threshold_days: 7,
-                warm_threshold_days: 30,
-                cold_after: 90,
-            },
-            PlacementRule::Chunk {
-                query: Query::HasTag(TagId::new(2)),
-                params: ChunkParams {
-                    algo: ChunkingAlgo::FastCDC,
-                    min_size: 16 * 1024,
-                    avg_size: 64 * 1024,
-                    max_size: 256 * 1024,
-                },
-            },
-        ];
-        let bytes = encode_placement_rules(&rules).unwrap();
-        let back = decode_placement_rules(&bytes).unwrap();
-        assert_eq!(rules, back);
+    fn tag_of(uid: TagUid) -> Option<TagId> {
+        Some(TagId::new(u32::from(uid.0[0])))
     }
-
-    // ----- B+ tree region round-trip -----
-
-    use mimisbrunnr_storage::FileBlockDevice;
-    use tempfile::TempDir;
 
     fn fresh_device() -> (TempDir, FileBlockDevice) {
         let dir = TempDir::new().unwrap();
-        let path = dir.path().join("placement_rules.bin");
-        let dev = FileBlockDevice::open(&path, 1 << 20).unwrap();
+        let dev = FileBlockDevice::open(&dir.path().join("placement_rules.bin"), 1 << 20).unwrap();
         (dir, dev)
     }
 
-    fn sample_rules() -> Vec<PlacementRule> {
+    fn uid_bytes(tag: u8) -> Vec<u8> {
+        let mut bytes = vec![0x50];
+        bytes.extend([tag; 16]);
+        bytes
+    }
+
+    fn has_tag(tag: u8) -> Vec<u8> {
+        [vec![0x83, 0x00], uid_bytes(tag), vec![0xf4]].concat()
+    }
+
+    fn every_kind() -> Vec<(PlacementRule, Vec<u8>)> {
+        let params = ChunkParams { algo: ChunkingAlgo::FastCDC, min_size: 1, avg_size: 2, max_size: 3 };
         vec![
-            PlacementRule::Pin {
-                query: Query::HasTag(TagId::new(1)),
-                tier: StorageTier::Hot,
-            },
-            PlacementRule::AutoTier {
-                hot_threshold_days: 7,
-                warm_threshold_days: 30,
-                cold_after: 90,
-            },
-            PlacementRule::Chunk {
-                query: Query::HasTag(TagId::new(2)),
-                params: ChunkParams {
-                    algo: ChunkingAlgo::FastCDC,
-                    min_size: 16 * 1024,
-                    avg_size: 64 * 1024,
-                    max_size: 256 * 1024,
-                },
-            },
+            (
+                PlacementRule::Pin { query: Query::HasTag(TagId::new(1)), tier: StorageTier::Cold },
+                [vec![0x84, 0x01, 0x00], has_tag(1), vec![0x02]].concat(),
+            ),
+            (
+                PlacementRule::Prefer { query: Query::HasTag(TagId::new(2)), tier: StorageTier::Hot, priority: 200 },
+                [vec![0x85, 0x01, 0x01], has_tag(2), vec![0x00, 0x18, 200]].concat(),
+            ),
+            (
+                PlacementRule::Replicate { query: Query::HasTag(TagId::new(3)), min_replicas: 2, across_disks: true },
+                [vec![0x85, 0x01, 0x02], has_tag(3), vec![0x02, 0xf5]].concat(),
+            ),
+            (
+                PlacementRule::Colocate { query: Query::HasTag(TagId::new(4)) },
+                [vec![0x83, 0x01, 0x03], has_tag(4)].concat(),
+            ),
+            (
+                PlacementRule::AutoTier { hot_threshold_days: 7, warm_threshold_days: 30, cold_after: 90 },
+                vec![0x85, 0x01, 0x04, 0x07, 0x18, 30, 0x18, 90],
+            ),
+            (
+                PlacementRule::Chunk { query: Query::HasTag(TagId::new(5)), params },
+                [vec![0x84, 0x01, 0x05], has_tag(5), vec![0x50], params.to_record().to_vec()].concat(),
+            ),
         ]
     }
 
     #[test]
-    fn placement_rules_region_round_trip_empty_returns_empty() {
-        let (_dir, dev) = fresh_device();
-        let rules = load_placement_rules_from_region(&dev, 0).unwrap();
-        assert!(rules.is_empty());
-    }
-
-    #[test]
-    fn placement_rules_region_round_trip_preserves_rules() {
-        let (_dir, dev) = fresh_device();
-        let rules = sample_rules();
-        flush_placement_rules_to_region(&rules, &dev, 0).unwrap();
-        let back = load_placement_rules_from_region(&dev, 0).unwrap();
-        assert_eq!(rules, back);
-    }
-
-    #[test]
-    fn placement_rules_region_round_trip_single_rule() {
-        let (_dir, dev) = fresh_device();
-        let rules = vec![PlacementRule::Pin {
-            query: Query::HasTag(TagId::new(42)),
-            tier: StorageTier::Cold,
-        }];
-        flush_placement_rules_to_region(&rules, &dev, 0).unwrap();
-        let back = load_placement_rules_from_region(&dev, 0).unwrap();
-        assert_eq!(rules, back);
-    }
-
-    #[test]
-    fn placement_rules_region_overwrite_replaces_state() {
-        let (_dir, dev) = fresh_device();
-        let first = sample_rules();
-        flush_placement_rules_to_region(&first, &dev, 0).unwrap();
-
-        let second = vec![PlacementRule::Pin {
-            query: Query::HasTag(TagId::new(99)),
-            tier: StorageTier::Hot,
-        }];
-        flush_placement_rules_to_region(&second, &dev, 0).unwrap();
-        let back = load_placement_rules_from_region(&dev, 0).unwrap();
-        assert_eq!(back.len(), 1);
-        assert_eq!(back, second);
-    }
-
-    #[test]
-    fn placement_rules_region_kind_mismatch_errors() {
-        let (_dir, dev) = fresh_device();
-        let params = RegionParams {
-            kind: BtreeKind::Ontology,
-            ..region_params()
+    fn every_rule_kind_has_fixed_bytes_and_round_trips() {
+        for (rule, expected) in every_kind() {
+            assert_eq!(encode_rule(&rule, &uid_of).unwrap(), expected, "{rule:?}");
+            assert_eq!(decode_rule(&expected, &tag_of).unwrap(), rule);
+        }
+        let attr = PlacementRule::Colocate {
+            query: Query::HasAttr { key: TagId::new(9), op: mimisbrunnr_types::CmpOp::Eq, value: Value::Text("x".into()) },
         };
-        let mut region = Region::create_in_place(&dev, 0, params, &[]).unwrap();
-        region
-            .append_entries(&dev, 0, &[(0u32, RunEntry::Value(b"not rules"))])
-            .unwrap();
-        let err = load_placement_rules_from_region(&dev, 0).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                PoolError::Storage(mimisbrunnr_storage::StorageError::RegionKindMismatch {
-                    expected,
-                    actual,
-                }) if expected == BtreeKind::PlacementRules as u16
-                    && actual == BtreeKind::Ontology as u16
-            ),
-            "unexpected error: {err:?}"
-        );
+        assert_eq!(decode_rule(&encode_rule(&attr, &uid_of).unwrap(), &tag_of).unwrap(), attr);
     }
 
     #[test]
-    fn placement_rules_region_undecodable_value_errors() {
+    fn malformed_records_are_defined_errors() {
+        let (_, mut pin) = every_kind().remove(0);
+        pin[1] = 0x02; // schema version 2
+        assert!(matches!(
+            decode_rule(&pin, &tag_of),
+            Err(PoolError::Record(TypesError::RecordVersionTooNew { found: 2, supported: 1 }))
+        ));
+        let (_, mut pin) = every_kind().remove(0);
+        *pin.last_mut().unwrap() = 0x04; // tier 4
+        assert!(matches!(decode_rule(&pin, &tag_of), Err(PoolError::InvalidPlacementRule("tier"))));
+        let (_, mut replicate) = every_kind().remove(2);
+        let at = replicate.len() - 2;
+        replicate[at] = 0x00; // min_replicas 0
+        assert!(matches!(decode_rule(&replicate, &tag_of), Err(PoolError::InvalidPlacementRule("min_replicas"))));
+        assert!(matches!(decode_rule(&[0x82, 0x01, 0x18, 0x80], &tag_of), Err(PoolError::UnsupportedPlacementRule(0x80))));
+        assert!(matches!(
+            decode_rule(&[0x82, 0x01, 0x06], &tag_of),
+            Err(PoolError::Record(TypesError::UnknownVariant { index: 6, .. }))
+        ));
+        // AutoTier with a missing field.
+        assert!(matches!(
+            decode_rule(&[0x83, 0x01, 0x04, 0x07], &tag_of),
+            Err(PoolError::InvalidPlacementRule("missing field"))
+        ));
+    }
+
+    #[test]
+    fn adding_one_rule_appends_one_record_and_removals_survive_reopen() {
         let (_dir, dev) = fresh_device();
-        let mut region = Region::create_in_place(&dev, 0, region_params(), &[]).unwrap();
-        region
-            .append_entries(&dev, 0, &[(0u32, RunEntry::Value(&[0xff, 0xff]))])
-            .unwrap();
-        let err = load_placement_rules_from_region(&dev, 0).unwrap_err();
-        assert!(matches!(err, PoolError::CborDecode(_)), "unexpected error: {err:?}");
+        assert!(PlacementRuleSet::load_from_region(&dev, 0, &tag_of).unwrap().is_empty());
+        let mut set = PlacementRuleSet::default();
+        let ids: Vec<u64> = every_kind().into_iter().map(|(rule, _)| set.add(rule)).collect();
+        assert_eq!(ids, [1, 2, 3, 4, 5, 6]);
+        assert_eq!(set.flush_to_region(&dev, 0, &uid_of).unwrap(), 6);
+        assert_eq!(set.flush_to_region(&dev, 0, &uid_of).unwrap(), 0);
+
+        let mut reopened = PlacementRuleSet::load_from_region(&dev, 0, &tag_of).unwrap();
+        let rules: Vec<PlacementRule> = reopened.iter().map(|(_, rule)| rule.clone()).collect();
+        assert_eq!(rules, every_kind().into_iter().map(|(rule, _)| rule).collect::<Vec<_>>());
+        let added = reopened.add(PlacementRule::Colocate { query: Query::HasTag(TagId::new(7)) });
+        assert_eq!(added, 7);
+        assert_eq!(reopened.flush_to_region(&dev, 0, &uid_of).unwrap(), 1);
+
+        // Removing the newest rule whites it out; its id is not handed out
+        // again in this session.
+        reopened.remove(added).unwrap();
+        assert_eq!(reopened.flush_to_region(&dev, 0, &uid_of).unwrap(), 1);
+        assert_eq!(reopened.add(PlacementRule::Colocate { query: Query::HasTag(TagId::new(8)) }), 8);
+        let back = PlacementRuleSet::load_from_region(&dev, 0, &tag_of).unwrap();
+        assert_eq!(back.len(), 6);
+    }
+
+    #[test]
+    fn a_region_of_another_kind_is_refused() {
+        let (_dir, dev) = fresh_device();
+        let params = RegionParams { kind: BtreeKind::Ontology, ..region_params() };
+        let mut region = Region::create_in_place(&dev, 0, params, &[]).unwrap();
+        region.append_entries(&dev, 0, &[((1u64, 0u32), RunEntry::Value(b"not rules"))]).unwrap();
+        assert!(matches!(
+            PlacementRuleSet::load_from_region(&dev, 0, &tag_of),
+            Err(PoolError::Storage(StorageError::RegionKindMismatch { .. }))
+        ));
     }
 }

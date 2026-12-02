@@ -122,8 +122,10 @@ pub(crate) const TAG_BITMAP_AREA_PAGES: usize = 1024;
 pub(crate) const FORWARD_OVERFLOW_AREA_OFFSET: u64 = 8 * 1024 * 1024;
 /// Number of 256 KiB slots in the forward-overflow area.
 pub(crate) const FORWARD_OVERFLOW_AREA_REGIONS: usize = 32;
+/// The placement-rules region (POOL-DESIGN§1.3), after the forward-overflow
+/// area. TODO(ENGINE3): a region the root list names, not a fixed slot.
+pub(crate) const PLACEMENT_RULES_REGION_OFFSET: u64 = 16 * 1024 * 1024;
 /// 256 KiB region size — matches `Superblock.btree_node_size_log2 = 18`.
-#[allow(dead_code)] // referenced in size assertions / future dynamic layout work.
 pub(crate) const REGION_SIZE: u64 = 256 * 1024;
 
 /// The primary disk's addressing: its id and `Superblock.bucket_size_log2`,
@@ -175,13 +177,14 @@ fn seed_root_pointer(
     root.ontology_root = root_ref_for(addressing, zone_offset, ONTOLOGY_REGION_OFFSET)?;
     root.subscriptions_root = root_ref_for(addressing, zone_offset, SUBSCRIPTIONS_REGION_OFFSET)?;
     root.backpointer_root = root_ref_for(addressing, zone_offset, BACKPOINTER_TABLE_REGION_OFFSET)?;
-    // disks_overflow / placement_rules / cluster_peers / reconcile_*
+    root.placement_rules_root = root_ref_for(addressing, zone_offset, PLACEMENT_RULES_REGION_OFFSET)?;
+    // disks_overflow / cluster_peers / reconcile_*
     // / value_spill / *_history / snapshot_chain stay BlockRef::ZERO
     // until later phases populate them.
     Ok(())
 }
 use mimisbrunnr_ontology::{InstallResult, OntologyModule, OntologyState};
-use mimisbrunnr_pool::{DiskConfigEntry, PoolConfig, PoolManager, PoolStatus};
+use mimisbrunnr_pool::{DiskConfigEntry, PlacementRuleSet, PoolConfig, PoolManager, PoolStatus};
 use mimisbrunnr_storage::{
     BlockDevice, BlockRef, BucketAllocTable, DiskAddressing, FileBlockDevice, FreespaceLru,
     Superblock,
@@ -389,6 +392,7 @@ impl DiskEngine {
 
         // 2. Replay WAL entries past the last applied LSN.
         de.replay_wal()?;
+        de.load_placement_rules()?;
         Ok(de)
     }
 
@@ -478,6 +482,7 @@ impl DiskEngine {
         // Replay WAL entries past last_applied_lsn — purely in-memory; the
         // WAL is read-only so no on-disk side effects occur.
         de.replay_wal()?;
+        de.load_placement_rules()?;
         Ok(de)
     }
 
@@ -510,9 +515,10 @@ impl DiskEngine {
         // the zone needs space for both.
         let forward_overflow_area_end = FORWARD_OVERFLOW_AREA_OFFSET
             + (FORWARD_OVERFLOW_AREA_REGIONS as u64) * 256 * 1024;
-        if zone_length < forward_overflow_area_end {
+        debug_assert_eq!(forward_overflow_area_end, PLACEMENT_RULES_REGION_OFFSET);
+        if zone_length < PLACEMENT_RULES_REGION_OFFSET + REGION_SIZE {
             return Err(EngineError::NotImplemented(
-                "index zone too small for the fixed-offset layout (needs ≥ 16 MiB for directory regions + tag bitmap area + forward overflow area)",
+                "index zone too small for the fixed-offset layout (needs ≥ 16.25 MiB for directory regions, tag bitmap area, forward overflow area and placement rules)",
             ));
         }
 
@@ -578,6 +584,14 @@ impl DiskEngine {
             .backpointer_table
             .flush_to_region(dev, block_ref_offset(active.backpointer_root, addressing)?)
             .map_err(EngineError::from)?;
+        // Placement rules name tags by uid (QUERY-DESIGN§1.2). The slot is
+        // fixed, so a pool whose root predates it still gets the same offset.
+        let ontology = &self.engine.ontology;
+        self.pool.placement_rules_mut().flush_to_region(
+            dev,
+            zone_offset + PLACEMENT_RULES_REGION_OFFSET,
+            &|tag| ontology.uids.get(&tag).copied(),
+        )?;
         // Bucket alloc + freespace LRU. Pool-scoped until ALLOCATION4 /
         // ALLOCATION5 split them per disk (ALLOCATION-DESIGN§1.2).
         self.engine
@@ -642,7 +656,55 @@ impl DiskEngine {
             self.blobs = blob.blobs.clone();
             apply_index_blob(&mut self.engine, blob);
         }
+        self.load_placement_rules()
+    }
+
+    /// Load the placement rules the active root names, resolving their
+    /// queries' tag uids through the ontology; a root without the slot
+    /// leaves the rule set empty.
+    fn load_placement_rules(&mut self) -> Result<(), EngineError> {
+        let root = self.superblock.active_root_pointer().placement_rules_root;
+        if root.is_null() {
+            return Ok(());
+        }
+        let offset = block_ref_offset(root, primary_addressing(&self.superblock))?;
+        let ontology = &self.engine.ontology;
+        *self.pool.placement_rules_mut() = PlacementRuleSet::load_from_region(
+            self.primary_device.as_ref(),
+            offset,
+            &|uid| ontology.tags_by_uid.get(&uid).copied(),
+        )?;
         Ok(())
+    }
+
+    /// Add a placement rule and commit it with a checkpoint
+    /// (POOL-DESIGN§1.3, "Administrative changes commit by checkpoint");
+    /// returns its rule id.
+    pub fn add_placement_rule(&mut self, rule: mimisbrunnr_types::PlacementRule) -> Result<u64, EngineError> {
+        if self.read_only {
+            return Err(EngineError::ReadOnly);
+        }
+        let id = self.pool.add_placement_rule(rule);
+        if let Err(error) = self.commit() {
+            self.pool.placement_rules_mut().remove(id);
+            return Err(error);
+        }
+        Ok(id)
+    }
+
+    /// Remove a placement rule and commit with a checkpoint.
+    pub fn remove_placement_rule(
+        &mut self,
+        id: u64,
+    ) -> Result<Option<mimisbrunnr_types::PlacementRule>, EngineError> {
+        if self.read_only {
+            return Err(EngineError::ReadOnly);
+        }
+        let removed = self.pool.placement_rules_mut().remove(id);
+        if removed.is_some() {
+            self.commit()?;
+        }
+        Ok(removed)
     }
 
     /// Replay every journal entry after the committed root's LSN (JOURNAL-DESIGN§1.5) and past

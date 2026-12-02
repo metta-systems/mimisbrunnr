@@ -16,7 +16,7 @@ use mimisbrunnr_storage::{
     region::{Region, RegionParams, RunEntry},
 };
 use mimisbrunnr_types::{
-    ChunkParams, ChunkingAlgo, CompressionAlgo, ModuleId, StoragePolicy, TagDefinition,
+    ChunkParams, CompressionAlgo, ModuleId, StoragePolicy, TagDefinition,
     TagId, TagRelation, TagSemantics, TagUid, ValueType,
 };
 
@@ -1105,15 +1105,7 @@ fn storage_record(tag_name: &str, policy: &StoragePolicy) -> Result<StoragePolic
         return Err(OntologyError::EncryptionPolicy(tag_name.to_owned()));
     }
     Ok(StoragePolicyRecord {
-        chunking: policy.chunking.map(|params| {
-            // ChunkParamsRecord (INDEX-DESIGN§4.3): algo, flags, padding, three u32 sizes.
-            let mut image = [0u8; 16];
-            image[0] = params.algo as u8;
-            image[4..8].copy_from_slice(&params.min_size.to_le_bytes());
-            image[8..12].copy_from_slice(&params.avg_size.to_le_bytes());
-            image[12..16].copy_from_slice(&params.max_size.to_le_bytes());
-            image
-        }),
+        chunking: policy.chunking.map(|params| params.to_record()),
         deduplication: None,
         compression: policy.compression.map(|algo| match algo {
             CompressionAlgo::None => CompressionRecord::None,
@@ -1124,18 +1116,9 @@ fn storage_record(tag_name: &str, policy: &StoragePolicy) -> Result<StoragePolic
 }
 
 fn storage_policy(record: &StoragePolicyRecord) -> Result<StoragePolicy, OntologyError> {
-    let size = |image: &[u8; 16], at: usize| u32::from_le_bytes(image[at..at + 4].try_into().expect("4 bytes"));
     let chunking = record
         .chunking
-        .map(|image| {
-            let algo = match image[0] {
-                0 => ChunkingAlgo::None,
-                1 => ChunkingAlgo::FixedSize,
-                2 => ChunkingAlgo::FastCDC,
-                _ => return Err(OntologyError::Unsupported("chunking algorithm")),
-            };
-            Ok(ChunkParams { algo, min_size: size(&image, 4), avg_size: size(&image, 8), max_size: size(&image, 12) })
-        })
+        .map(|image| ChunkParams::from_record(&image).ok_or(OntologyError::Unsupported("chunking algorithm")))
         .transpose()?;
     let compression = record
         .compression

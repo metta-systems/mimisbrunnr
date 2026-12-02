@@ -2194,7 +2194,6 @@ name = "mimisbrunnr-pool"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
- "ciborium",
  "log",
  "mimisbrunnr-storage",
  "mimisbrunnr-types",

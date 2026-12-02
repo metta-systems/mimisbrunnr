@@ -46,6 +46,25 @@ pub struct ChunkParams {
     pub max_size: u32,
 }
 
+impl ChunkParams {
+    /// The 16-byte `ChunkParamsRecord` image (INDEX-DESIGN§4.3): algo, a
+    /// zero flags byte, two padding bytes, then the three sizes little-endian.
+    pub fn to_record(&self) -> [u8; 16] {
+        let mut image = [0u8; 16];
+        image[0] = self.algo as u8;
+        image[4..8].copy_from_slice(&self.min_size.to_le_bytes());
+        image[8..12].copy_from_slice(&self.avg_size.to_le_bytes());
+        image[12..16].copy_from_slice(&self.max_size.to_le_bytes());
+        image
+    }
+
+    /// Read a `ChunkParamsRecord` image; `None` for an unassigned algorithm.
+    pub fn from_record(image: &[u8; 16]) -> Option<Self> {
+        let size = |at: usize| u32::from_le_bytes([image[at], image[at + 1], image[at + 2], image[at + 3]]);
+        Some(Self { algo: ChunkingAlgo::from_u8(image[0])?, min_size: size(4), avg_size: size(8), max_size: size(12) })
+    }
+}
+
 impl Default for ChunkParams {
     fn default() -> Self {
         // Match SPECIFICATION-DESIGN§8.4 defaults for FastCDC.

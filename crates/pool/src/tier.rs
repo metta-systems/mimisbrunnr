@@ -6,8 +6,8 @@
 //! - Format / validate per-disk [`Superblock`]s.
 //! - Read / write the primary disk's [`PoolStateRoot`] (the on-disk
 //!   authority for inline disk descriptors).
-//! - The in-memory placement-rule list (persisted as CBOR until the
-//!   `BtreeKind::PlacementRules` B+ tree lands).
+//! - The placement rules, persisted by the engine checkpoint
+//!   (POOL-DESIGN§1.3).
 //!
 //! The full placement-rule evaluator and rebalancing/drain machinery from
 //! SPECIFICATION-DESIGN§8.4 are tagged as TODO for later phases — this module gives the
@@ -27,6 +27,7 @@ use crate::{
     config::{DiskConfigEntry, PoolConfig},
     disk::{DISK_PATH_INLINE_LEN, DiskDescriptorOnDisk},
     error::PoolError,
+    placement::PlacementRuleSet,
     pool::{POOL_STATE_ROOT_INLINE_DISKS, PoolStateRoot},
 };
 
@@ -107,7 +108,7 @@ pub struct PoolStatus {
 pub struct PoolManager {
     config: PoolConfig,
     disks: BTreeMap<DiskId, DiskRuntime>,
-    placement_rules: Vec<PlacementRule>,
+    placement_rules: PlacementRuleSet,
 }
 
 impl PoolManager {
@@ -167,7 +168,7 @@ impl PoolManager {
         let mut mgr = Self {
             config,
             disks,
-            placement_rules: Vec::new(),
+            placement_rules: PlacementRuleSet::default(),
         };
         mgr.write_pool_state_root()?;
         Ok(mgr)
@@ -210,7 +211,7 @@ impl PoolManager {
         let mut mgr = Self {
             config,
             disks,
-            placement_rules: Vec::new(),
+            placement_rules: PlacementRuleSet::default(),
         };
         mgr.apply_pool_state_root(&psr)?;
         Ok(mgr)
@@ -387,15 +388,19 @@ impl PoolManager {
         }
     }
 
-    /// All registered placement rules.
-    pub fn placement_rules(&self) -> &[PlacementRule] {
+    /// All registered placement rules, by rule id.
+    pub fn placement_rules(&self) -> &PlacementRuleSet {
         &self.placement_rules
     }
 
-    /// Append a placement rule.
-    pub fn add_placement_rule(&mut self, rule: PlacementRule) -> Result<(), PoolError> {
-        self.placement_rules.push(rule);
-        Ok(())
+    /// The rule set, for persistence by the engine checkpoint.
+    pub fn placement_rules_mut(&mut self) -> &mut PlacementRuleSet {
+        &mut self.placement_rules
+    }
+
+    /// Add a placement rule; returns its rule id.
+    pub fn add_placement_rule(&mut self, rule: PlacementRule) -> u64 {
+        self.placement_rules.add(rule)
     }
 
     /// Pool's TOML-serialisable config view.
@@ -680,14 +685,9 @@ mod tests {
             query: mimisbrunnr_types::Query::HasTag(mimisbrunnr_types::TagId::new(7)),
             tier: StorageTier::Hot,
         };
-        mgr.add_placement_rule(rule.clone()).unwrap();
-        assert_eq!(mgr.placement_rules().len(), 1);
-
-        // Encode + decode via crate::placement helpers — proves CBOR
-        // shape stays stable across save/restore.
-        let bytes = crate::placement::encode_placement_rules(mgr.placement_rules()).unwrap();
-        let back = crate::placement::decode_placement_rules(&bytes).unwrap();
-        assert_eq!(back, vec![rule]);
+        let id = mgr.add_placement_rule(rule.clone());
+        assert_eq!(id, 1);
+        assert_eq!(mgr.placement_rules().iter().collect::<Vec<_>>(), vec![(1, &rule)]);
     }
 
     #[test]

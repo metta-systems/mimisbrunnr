@@ -507,6 +507,31 @@ fn a_crash_after_an_install_and_before_the_checkpoint_replays_records_and_postin
 }
 
 #[test]
+fn placement_rules_commit_with_a_checkpoint_and_survive_reopen() {
+    use mimisbrunnr_types::{PlacementRule, Query, StorageTier};
+    let tmp = TempDir::new().unwrap();
+    let (cfg, cfg_path) = small_pool(&tmp);
+
+    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let (car, vehicle) = install_car_vehicle(&mut de.engine);
+    let pin = PlacementRule::Pin { query: Query::HasTag(car), tier: StorageTier::Cold };
+    let colocate = PlacementRule::Colocate { query: Query::Not(Box::new(Query::HasTag(vehicle))) };
+    let pin_id = de.add_placement_rule(pin.clone()).unwrap();
+    let colocate_id = de.add_placement_rule(colocate.clone()).unwrap();
+    drop(de); // each add committed its own checkpoint
+
+    let mut de = DiskEngine::open(&cfg_path).unwrap();
+    let rules: Vec<_> = de.pool.placement_rules().iter().map(|(id, rule)| (id, rule.clone())).collect();
+    assert_eq!(rules, vec![(pin_id, pin.clone()), (colocate_id, colocate)]);
+
+    de.remove_placement_rule(colocate_id).unwrap().unwrap();
+    drop(de);
+    let de = DiskEngine::open(&cfg_path).unwrap();
+    let rules: Vec<_> = de.pool.placement_rules().iter().map(|(id, rule)| (id, rule.clone())).collect();
+    assert_eq!(rules, vec![(pin_id, pin)]);
+}
+
+#[test]
 fn a_module_removal_before_a_crash_replays_as_deletes() {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);

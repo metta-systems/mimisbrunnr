@@ -34,7 +34,7 @@ Steps 1–6 replace the prototype's shortcuts with the specified binary formats 
 
 Independent of each other unless an order is given.
 
-- **Encodings** (FORMAT-DESIGN§1.6): [SUBSCRIPTION7](subscriptions-implementation-plan.md) (after ENGINE7) and [POOL5](pool-implementation-plan.md) (native placement-rules tree).
+- **Encodings** (FORMAT-DESIGN§1.6): [SUBSCRIPTION7](subscriptions-implementation-plan.md) (after ENGINE7).
 - [METADATA3](metadata-implementation-plan.md) — packed-key backpointer table.
 
 ### 2. Term index

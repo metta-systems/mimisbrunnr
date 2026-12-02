@@ -26,8 +26,8 @@ pub use {
     disk::{DISK_DESCRIPTOR_ON_DISK_SIZE, DISK_PATH_INLINE_LEN, DiskDescriptorOnDisk},
     error::PoolError,
     placement::{
-        PLACEMENT_RULES_REGION_SIZE, decode_placement_rules, encode_placement_rules,
-        flush_placement_rules_to_region, load_placement_rules_from_region,
+        PLACEMENT_RULE_RECORD_VERSION, PLACEMENT_RULES_REGION_SIZE, PlacementRuleSet, decode_rule,
+        encode_rule,
     },
     pool::{
         DISKS_OVERFLOW_REGION_SIZE, POOL_STATE_ROOT_INLINE_DISKS, POOL_STATE_ROOT_SIZE,

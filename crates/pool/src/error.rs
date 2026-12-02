@@ -23,6 +23,18 @@ pub enum PoolError {
     #[error("CBOR decode error: {0}")]
     CborDecode(String),
 
+    /// A positional record failed to encode or decode.
+    #[error("record: {0}")]
+    Record(#[from] mimisbrunnr_types::TypesError),
+
+    /// A placement rule with a field outside its range.
+    #[error("invalid placement rule: {0}")]
+    InvalidPlacementRule(&'static str),
+
+    /// A placement-rule kind the pool cannot hold in memory yet.
+    #[error("placement rule kind {0:#04x} is not supported yet")]
+    UnsupportedPlacementRule(u64),
+
     #[error("disk path too long: {len} bytes (max {max})")]
     DiskPathTooLong { len: usize, max: usize },
 
