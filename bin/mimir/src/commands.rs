@@ -179,7 +179,7 @@ pub fn run_info<W: Write>(
     )?;
 
     // Snapshot assertions for this oid.
-    let assertions: Vec<_> = engine.engine.forward_index.assertions_of(oid).to_vec();
+    let assertions = engine.engine.assertions_of(oid);
     for (a, origin) in assertions {
         match a {
             Assertion::Tag(t) => {

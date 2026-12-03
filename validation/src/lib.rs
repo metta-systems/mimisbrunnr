@@ -108,7 +108,7 @@ pub const MAGIC_RUN_INDEX:      u32 = u32::from_le_bytes(*b"BIDX");
 pub const MAGIC_PAGE_RUN_INDEX: u32 = u32::from_le_bytes(*b"BPGS");
 pub const MAGIC_JOURNAL_SET:    u32 = u32::from_le_bytes(*b"JRNL");
 
-// BtreeNodeHeader.flags (BTREE-DESIGN§1.1; bit 0 unassigned)
+// RegionNodeHeader.flags (BTREE-DESIGN§1.1; bit 0 unassigned)
 pub const BTREE_NODE_FLAG_HEAD_OF_CHAIN: u8 = 1 << 1;  // first region of a positional chain
 
 // FieldFormat.flags (BTREE-DESIGN§1.6)
@@ -128,19 +128,16 @@ pub const OBJECT_FLAG_CHUNKED:      u8 = 1 << 1;
 pub const LOCATION_FLAG_CHUNKED:     u8 = 1 << 0;
 pub const LOCATION_FLAG_REMOTE_ONLY: u8 = 1 << 1;
 
-// LeafEntry.header (INDEX-DESIGN§2.1)
-pub const LEAF_ENTRY_SPILL_FLAG: u16 = 1 << 15;
-pub const LEAF_ENTRY_TOTAL_MASK: u16 = 0x7FFF;
-const _: () = assert!(LEAF_ENTRY_SPILL_FLAG | LEAF_ENTRY_TOTAL_MASK == 0xFFFF);
-const _: () = assert!(LEAF_ENTRY_SPILL_FLAG & LEAF_ENTRY_TOTAL_MASK == 0);
+// ForwardHead.flags (INDEX-DESIGN§2.1)
+pub const FORWARD_FLAG_OVERFLOW: u8 = 1 << 0;
+pub const FORWARD_FLAG_WHITEOUT: u8 = 1 << 7;
+pub const ANNOTATION_FLAG_OUT_OF_LINE: u8 = 1 << 0;
 
 // SNAPSHOTS-DESIGN§1.3 — whiteout (snapshot tombstone) sentinel encodings, per leaf shape.
 // The snapshot-aware leaves don't share a common discriminator slot; the
 // whiteout encoding is per leaf shape.
 //
-//   Forward (INDEX-DESIGN§2.1):  LeafEntry.header == LEAF_ENTRY_SPILL_FLAG  (spill bit set,
-//                    total = 0). Real spills imply total > 8, so total = 0 in
-//                    spill mode is the unambiguous tombstone.
+//   Forward (INDEX-DESIGN§2.1):  ForwardHead.flags has FORWARD_FLAG_WHITEOUT.
 //   Range (INDEX-DESIGN§4.2):    leaf BlockRef value zeroed (disk_id = sector = bucket_no =
 //                    generation = 0) — never a valid bitmap pointer.
 //   Postings (INDEX-DESIGN§3.2): ContainerHead.kind == CONTAINER_WHITEOUT, no payload.
@@ -149,12 +146,9 @@ const _: () = assert!(LEAF_ENTRY_SPILL_FLAG & LEAF_ENTRY_TOTAL_MASK == 0);
 //   ObjectHistory, LocationHistory (SNAPSHOTS-DESIGN§1.2): a 1-byte discriminator precedes
 //                    the shadowed record; 0xFF == KEY_TYPE_WHITEOUT means
 //                    whiteout, otherwise the record follows.
-pub const FORWARD_WHITEOUT_HEADER:  u16 = LEAF_ENTRY_SPILL_FLAG;            // total = 0, spill set
 pub const CBOR_NULL_BYTE:           u8  = 0xF6;                             // ONTOLOGY-DESIGN§1, SUBSCRIPTIONS-DESIGN§1
 pub const KEY_TYPE_WHITEOUT:        u8  = 0xFF;                             // SNAPSHOTS-DESIGN§1.2 history sidecars
-// Forward whiteout: header has the spill bit set with total = 0.
-const _: () = assert!(FORWARD_WHITEOUT_HEADER & LEAF_ENTRY_TOTAL_MASK == 0);
-const _: () = assert!(FORWARD_WHITEOUT_HEADER & LEAF_ENTRY_SPILL_FLAG != 0);
+const _: () = assert!(FORWARD_FLAG_WHITEOUT & FORWARD_FLAG_OVERFLOW == 0);
 
 // SnapshotNode.flags
 pub const SNAPSHOT_FLAG_LEAF:    u8 = 1 << 0;
@@ -202,7 +196,7 @@ const _: () = assert!(node_ptr_size(2) == 32);
 const _: () = assert!(node_ptr_size(MAX_METADATA_REPLICAS) == 64);
 
 // =====================================================================
-// FORMAT-DESIGN§1.3 BlockPreamble — 8 B (shared by BlockHeader and BtreeNodeHeader)
+// FORMAT-DESIGN§1.3 BlockPreamble — 8 B (legacy BlockHeader)
 // =====================================================================
 #[repr(C)]
 pub struct BlockPreamble {
@@ -337,26 +331,8 @@ pub const RUN_BLOCK_FLAG_VALUE:    u16 = 1 << 0;
 pub const RUN_ENTRY_FLAG_WHITEOUT: u8 = 1 << 0;
 pub const RUN_ENTRY_FLAG_LARGE:    u8 = 1 << 1;
 
-// =====================================================================
-// Legacy region header, still used by the forward-overflow chain (TODO(INDEX14)).
-// =====================================================================
-#[repr(C)]
-pub struct BtreeNodeHeader {
-    pub pre: BlockPreamble,
-    pub seq: u64,
-    pub last_persisted_lsn: u64,
-    pub region_size_log2: u8,
-    pub level: u8,
-    pub sorted_run_count: u8,
-    pub flags: u8,
-    pub payload_used: u32,
-    pub min_key: [u8; 16],
-    pub max_key: [u8; 16],
-}
-const _: () = assert!(size_of::<BtreeNodeHeader>() == 64);
-// First 8 bytes of each header structure are the shared BlockPreamble:
+// First 8 bytes of a legacy block header are the shared BlockPreamble:
 const _: () = assert!(std::mem::offset_of!(BlockHeader, pre) == 0);
-const _: () = assert!(std::mem::offset_of!(BtreeNodeHeader, pre) == 0);
 
 
 // =====================================================================
@@ -704,17 +680,36 @@ pub const OWNER_KIND_PACKED_BLOCK: u8 = 2;
 pub const OWNER_KIND_STAGING: u8 = 3;
 
 // =====================================================================
-// INDEX-DESIGN§2.1 PackedAssertion — 16 B
+// INDEX-DESIGN§2.1 ForwardHead — 32 B; INDEX-DESIGN§2.2 overflow kind header — 24 B
 // =====================================================================
 #[repr(C)]
-pub struct PackedAssertion {
-    pub kind: u8,
-    pub origin: u8,
-    pub _pad: u16,
-    pub a: u32,
-    pub b: u64,
+pub struct ForwardHead {
+    pub tag_count: u16,                         //  [0..2]
+    pub other_count: u16,                       //  [2..4]
+    pub tag_width: u8,                          //  [4..5]  1, 2 or 4
+    pub other_width: u8,                        //  [5..6]  1, 2, 4 or 8
+    pub flags: u8,                              //  [6..7]  FORWARD_FLAG_*
+    pub _pad0: u8,                              //  [7..8]
+    pub tag_base: u32,                          //  [8..12]
+    pub order_count: u16,                       // [12..14]
+    pub annotation_count: u16,                  // [14..16]
+    pub other_base: u64,                        // [16..24]
+    pub modified_ns: i64,                       // [24..32]
 }
-const _: () = assert!(size_of::<PackedAssertion>() == 16);
+const _: () = assert!(size_of::<ForwardHead>() == 32);
+const _: () = assert!(std::mem::offset_of!(ForwardHead, tag_base) == 8);
+const _: () = assert!(std::mem::offset_of!(ForwardHead, other_base) == 16);
+const _: () = assert!(std::mem::offset_of!(ForwardHead, modified_ns) == 24);
+// The INDEX-DESIGN§2.1 example: 12 tags as u16 offsets, 3 attributes as u16 offsets padded.
+const _: () = assert!(size_of::<ForwardHead>() + 12 * 2 + (3 * 2usize).next_multiple_of(8) == 64);
+
+#[repr(C)]
+pub struct ForwardOverflowHeader {
+    pub bytes_used: u32,                        //  [0..4]
+    pub _pad: u32,                              //  [4..8]
+    pub previous: BlockRef,                     //  [8..24]  zero in the first region
+}
+const _: () = assert!(size_of::<ForwardOverflowHeader>() == 24);
 
 // =====================================================================
 // INDEX-DESIGN§3.2 ContainerHead — 8 B, then an 8-aligned payload
@@ -874,7 +869,7 @@ const _: () = assert!(CHUNKING_ALGO_FAST_CDC + 1 == CHUNKING_ALGO_COUNT);
 // chained (non-head) regions. Pin both shapes.
 pub const CHUNK_LIST_HEAD_PAYLOAD: usize =
     REGION
-        - size_of::<BtreeNodeHeader>()
+        - size_of::<RegionNodeHeader>()
         - size_of::<ChunkParamsRecord>()
         - size_of::<BlockRef>();             // trailing chain ref
 pub const CHUNK_LIST_HEAD_ENTRIES: usize =
@@ -1120,22 +1115,17 @@ pub const WAL_LABEL_MAX_BYTES:      usize = 256;
 pub const WAL_OWNER_KEY_BYTES:      usize = 16;
 
 // =====================================================================
-// INDEX-DESIGN§2.2 ForwardOverflow region: positional PackedAssertion array minus
-// trailing-chain BlockRef. Region capacity claim: 16 379 entries.
+// INDEX-DESIGN§2.2 ForwardOverflow region: its logical pages hold array bytes.
 // =====================================================================
-pub const FORWARD_OVERFLOW_PAYLOAD: usize =
-    REGION - size_of::<BtreeNodeHeader>() - size_of::<BlockRef>();
-pub const FORWARD_OVERFLOW_ENTRIES: usize =
-    FORWARD_OVERFLOW_PAYLOAD / size_of::<PackedAssertion>();
-const _: () = assert!(FORWARD_OVERFLOW_PAYLOAD == 262_064);
-const _: () = assert!(FORWARD_OVERFLOW_ENTRIES == 16_379);
+pub const FORWARD_OVERFLOW_PAYLOAD: usize = 48 * 4096;
+const _: () = assert!(FORWARD_OVERFLOW_PAYLOAD == 196_608);
 
 // =====================================================================
 // INDEX-DESIGN§4.3 ChunkList region: positional ChunkListEntry array minus
 // trailing-chain BlockRef. Region capacity claim: 6 551 entries.
 // =====================================================================
 pub const CHUNK_LIST_PAYLOAD: usize =
-    REGION - size_of::<BtreeNodeHeader>() - size_of::<BlockRef>();
+    REGION - size_of::<RegionNodeHeader>() - size_of::<BlockRef>();
 pub const CHUNK_LIST_ENTRIES: usize =
     CHUNK_LIST_PAYLOAD / size_of::<ChunkListEntry>();
 const _: () = assert!(CHUNK_LIST_PAYLOAD == 262_064);

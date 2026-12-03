@@ -413,7 +413,7 @@ fn collect_objects(engine: &DiskEngine) -> Vec<ObjectSnapshot> {
         let mut direct_tags = Vec::new();
         let mut materialized_tags = Vec::new();
         let mut attrs = Vec::new();
-        for (assertion, origin) in engine.engine.forward_index.assertions_of(oid) {
+        for (assertion, origin) in &engine.engine.assertions_of(oid) {
             match assertion {
                 Assertion::Tag(t) => match origin {
                     mimisbrunnr::types::TagOrigin::Direct => direct_tags.push(t.raw()),

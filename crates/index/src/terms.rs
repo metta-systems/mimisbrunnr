@@ -113,6 +113,13 @@ impl DictKey {
         }
     }
 
+    /// A relation term: the target's id big-endian in the value's first 8 bytes.
+    fn relation(predicate: TagId, target: ObjectId, term_id: u64) -> Self {
+        let mut value = NormalisedValue::default();
+        value.0[..8].copy_from_slice(&target.to_u64().to_be_bytes());
+        Self { kind: TERM_KIND_RELATION, key: predicate.raw(), parent: 0, value, term_id, snapshot: 0 }
+    }
+
     fn attr(key: TagId, value: NormalisedValue, term_id: u64) -> Self {
         Self { kind: TERM_KIND_ATTR, key: key.raw(), parent: 0, value, term_id, snapshot: 0 }
     }
@@ -206,11 +213,21 @@ struct AttrTerm {
     value: Value,
 }
 
-/// The term dictionary, term table and postings of tag and attribute terms.
+/// A relation term's identity: its predicate and target.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct RelationTerm {
+    predicate: TagId,
+    target: ObjectId,
+}
+
+/// The term dictionary, term table and postings of tag, attribute and
+/// relation terms.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TermIndex {
     dictionary: BTreeMap<DictKey, TermPostings>,
     table: BTreeMap<u64, AttrTerm>,
+    /// Relation terms of the term table.
+    relations: BTreeMap<u64, RelationTerm>,
     next_term_id: u64,
     /// The postings tree as last written or read.
     postings_tree: PersistedPostings,
@@ -228,6 +245,7 @@ impl TermIndex {
         Self {
             dictionary: BTreeMap::new(),
             table: BTreeMap::new(),
+            relations: BTreeMap::new(),
             next_term_id: FIRST_ALLOCATED_TERM_ID,
             postings_tree: PersistedPostings::default(),
         }
@@ -243,9 +261,33 @@ impl TermIndex {
         self.next_term_id = next_term_id.max(FIRST_ALLOCATED_TERM_ID);
     }
 
-    /// Number of attribute terms.
+    /// Number of attribute and relation terms.
     pub fn term_count(&self) -> usize {
-        self.table.len()
+        self.table.len() + self.relations.len()
+    }
+
+    /// The `TermId` of the relation `(predicate, target)`, if interned.
+    pub fn relation_term_id(&self, predicate: TagId, target: ObjectId) -> Option<u64> {
+        let start = DictKey::relation(predicate, target, 0);
+        let end = DictKey::relation(predicate, target, u64::MAX);
+        self.dictionary.range(start..=end).map(|(dict_key, _)| dict_key.term_id).next()
+    }
+
+    /// The `TermId` of the relation `(predicate, target)`, allocating one on first sight.
+    pub fn intern_relation(&mut self, predicate: TagId, target: ObjectId) -> u64 {
+        if let Some(term_id) = self.relation_term_id(predicate, target) {
+            return term_id;
+        }
+        let term_id = self.next_term_id;
+        self.next_term_id += 1;
+        self.dictionary.insert(DictKey::relation(predicate, target, term_id), TermPostings::default());
+        self.relations.insert(term_id, RelationTerm { predicate, target });
+        term_id
+    }
+
+    /// The predicate and target of relation term `term_id`.
+    pub fn relation(&self, term_id: u64) -> Option<(TagId, ObjectId)> {
+        self.relations.get(&term_id).map(|term| (term.predicate, term.target))
     }
 
     /// The `TermId` of `(key, value)`, if interned.
@@ -289,12 +331,25 @@ impl TermIndex {
     }
 
     fn postings_mut(&mut self, term_id: u64) -> Option<&mut TermPostings> {
-        let term = self.table.get(&term_id)?;
-        let (normalised, _) = NormalisedValue::of(&term.value);
-        self.dictionary.get_mut(&DictKey::attr(term.key, normalised, term_id))
+        let dict_key = match (self.table.get(&term_id), self.relations.get(&term_id)) {
+            (Some(term), _) => DictKey::attr(term.key, NormalisedValue::of(&term.value).0, term_id),
+            (None, Some(term)) => DictKey::relation(term.predicate, term.target, term_id),
+            (None, None) => return None,
+        };
+        self.dictionary.get_mut(&dict_key)
     }
 
-    /// Add `object` to the postings of attribute term `term_id`. Returns whether it was new.
+    /// The objects asserting attribute or relation term `term_id`, as full ids.
+    pub fn term_objects(&self, term_id: u64) -> Option<&RoaringTreemap> {
+        let dict_key = match (self.table.get(&term_id), self.relations.get(&term_id)) {
+            (Some(term), _) => DictKey::attr(term.key, NormalisedValue::of(&term.value).0, term_id),
+            (None, Some(term)) => DictKey::relation(term.predicate, term.target, term_id),
+            (None, None) => return None,
+        };
+        self.dictionary.get(&dict_key).map(|postings| &postings.objects)
+    }
+
+    /// Add `object` to the postings of attribute or relation term `term_id`. Returns whether it was new.
     pub fn add_posting(&mut self, term_id: u64, object: ObjectId) -> Result<bool, IndexError> {
         Ok(self.postings_mut(term_id).ok_or(IndexError::UnknownTerm(term_id))?.add(object))
     }
@@ -449,11 +504,11 @@ impl TermIndex {
         let mut containers = BTreeMap::new();
         for (dict_key, term_postings) in &self.dictionary {
             let exact = match dict_key.kind {
-                TERM_KIND_TAG => true,
-                _ => {
+                TERM_KIND_ATTR => {
                     let term = self.table.get(&dict_key.term_id).ok_or(IndexError::UnknownTerm(dict_key.term_id))?;
                     NormalisedValue::of(&term.value).1
                 }
+                _ => true,
             };
             dictionary_values.push((*dict_key, encode_dict_entry(exact, term_postings)));
             if !term_postings.inline {
@@ -468,10 +523,14 @@ impl TermIndex {
         let mut region = Region::create_in_place(device, dictionary_offset, region_params(BtreeKind::TermDictionary), &[])?;
         region.append_entries(device, 0, &entries)?;
 
-        let mut table_values = Vec::with_capacity(self.table.len());
+        let mut table_values = Vec::with_capacity(self.term_count());
         for (term_id, term) in &self.table {
             table_values.push((*term_id, encode_term_record(term)?));
         }
+        for (term_id, term) in &self.relations {
+            table_values.push((*term_id, encode_relation_record(term)));
+        }
+        table_values.sort_by_key(|(term_id, _)| *term_id);
         let entries: Vec<(u64, RunEntry<'_>)> =
             table_values.iter().map(|(key, bytes)| (*key, RunEntry::Value(bytes))).collect();
         let mut region = Region::create_in_place(device, table_offset, region_params(BtreeKind::TermTable), &[])?;
@@ -498,7 +557,10 @@ impl TermIndex {
             if term_id >= index.next_term_id {
                 return Err(IndexError::TermIdAboveCounter { term_id, next_term_id: index.next_term_id });
             }
-            index.table.insert(term_id, decode_term_record(&bytes)?);
+            match decode_term_record(&bytes)? {
+                StoredTerm::Attr(term) => index.table.insert(term_id, term).map(|_| ()),
+                StoredTerm::Relation(term) => index.relations.insert(term_id, term).map(|_| ()),
+            };
         }
         index.postings_tree = PersistedPostings::load(device, postings)?;
         let mut tree_held: BTreeMap<u64, RoaringTreemap> = BTreeMap::new();
@@ -510,6 +572,9 @@ impl TermIndex {
         for (dict_key, bytes) in dictionary.entries::<D, DictKey>(device)? {
             let known = match dict_key.kind {
                 TERM_KIND_TAG => dict_key.term_id == u64::from(dict_key.key),
+                TERM_KIND_RELATION => index.relations.get(&dict_key.term_id).is_some_and(|term| {
+                    DictKey::relation(term.predicate, term.target, dict_key.term_id) == dict_key
+                }),
                 _ => index.table.contains_key(&dict_key.term_id),
             };
             if !known {
@@ -603,17 +668,37 @@ fn encode_term_record(term: &AttrTerm) -> Result<Vec<u8>, IndexError> {
     Ok(bytes)
 }
 
-fn decode_term_record(bytes: &[u8]) -> Result<AttrTerm, IndexError> {
+/// The head, then the relation's target.
+fn encode_relation_record(term: &RelationTerm) -> Vec<u8> {
+    let head = TermRecordHead { kind: TERM_KIND_RELATION, flags: 0, _pad: 0, key: term.predicate.raw() };
+    let mut bytes = bytemuck::bytes_of(&head).to_vec();
+    bytes.extend_from_slice(&term.target.to_u64().to_le_bytes());
+    bytes
+}
+
+/// A decoded term table record.
+enum StoredTerm {
+    Attr(AttrTerm),
+    Relation(RelationTerm),
+}
+
+fn decode_term_record(bytes: &[u8]) -> Result<StoredTerm, IndexError> {
     if bytes.len() < TERM_RECORD_HEAD_SIZE {
         return Err(IndexError::BufferTooSmall { need: TERM_RECORD_HEAD_SIZE, have: bytes.len() });
     }
     let head: TermRecordHead = bytemuck::pod_read_unaligned(&bytes[..TERM_RECORD_HEAD_SIZE]);
-    if head.kind != TERM_KIND_ATTR || head.flags != 0 {
-        return Err(IndexError::CorruptTermRecord("not an inline attribute term"));
+    let body = &bytes[TERM_RECORD_HEAD_SIZE..];
+    match (head.kind, head.flags) {
+        (TERM_KIND_ATTR, 0) => {
+            let value = Value::decode(&mut CborReader::new(body))?;
+            Ok(StoredTerm::Attr(AttrTerm { key: TagId::new(head.key), value }))
+        }
+        (TERM_KIND_RELATION, 0) if body.len() == 8 => Ok(StoredTerm::Relation(RelationTerm {
+            predicate: TagId::new(head.key),
+            target: ObjectId::from_u64(u64::from_le_bytes(body.try_into().expect("8 bytes"))),
+        })),
+        _ => Err(IndexError::CorruptTermRecord("not an inline attribute or relation term")),
     }
-    let mut reader = CborReader::new(&bytes[TERM_RECORD_HEAD_SIZE..]);
-    let value = Value::decode(&mut reader)?;
-    Ok(AttrTerm { key: TagId::new(head.key), value })
 }
 
 #[cfg(test)]
@@ -810,10 +895,17 @@ mod tests {
             index.add_tag_member(TagId::new(3), ObjectId::from_parts(1, (1 << 33) + local));
         }
         index.add_tag_member(TagId::new(4), object(5));
+        let target = ObjectId::from_parts(1, 77);
+        let relation = index.intern_relation(TagId::new(11), target);
+        assert_eq!(index.intern_relation(TagId::new(11), target), relation);
+        index.add_posting(relation, object(2)).unwrap();
         index.flush_to_regions(&device, 0, TABLE_OFFSET, area()).unwrap();
 
         let back = load(&device, index.next_term_id()).unwrap();
         assert_eq!(back, index);
+        assert_eq!(back.relation(relation), Some((TagId::new(11), target)));
+        assert_eq!(back.relation_term_id(TagId::new(11), target), Some(relation));
+        assert!(back.term_objects(relation).unwrap().contains(object(2).to_u64()));
         assert_eq!(back.tags().collect::<Vec<_>>(), [TagId::new(3), TagId::new(4)]);
         assert!(back.tag_contains(TagId::new(3), ObjectId::from_parts(1, (1 << 33) + 8)));
     }

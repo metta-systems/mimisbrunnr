@@ -117,7 +117,7 @@ pub fn replay_wal_op(
     // Ontology records replayed so far take effect before an entry that may
     // name their tags.
     if !matches!(op, WalOp::OntologyPut(_) | WalOp::OntologyDelete(_)) {
-        engine.ontology.settle()?;
+        engine.settle_ontology()?;
     }
     match op {
         WalOp::OntologyPut(p) => engine.ontology.replay_put(p.record_kind, p.a, p.b, p.record),

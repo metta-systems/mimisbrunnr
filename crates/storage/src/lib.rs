@@ -20,7 +20,6 @@ mod allocator;
 mod block;
 mod block_device;
 mod btree;
-mod btree_node;
 mod checksum;
 mod error;
 mod file_device;
@@ -54,7 +53,7 @@ pub use {
     checksum::{Checksum64, checksum64},
     block_device::BlockDevice,
     btree::{LoadedNode, tree_lookup},
-    btree_node::{BTREE_NODE_FLAG_HEAD_OF_CHAIN, BtreeNodeHeader},
+    region::{BTREE_NODE_FLAG_HEAD_OF_CHAIN, BtreeNodeHeader},
     journal_pin::JournalPin,
     error::StorageError,
     file_device::FileBlockDevice,

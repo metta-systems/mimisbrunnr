@@ -105,7 +105,7 @@ fn add_tag_materialises_ontology_implications() {
     let (car, vehicle) = install_car_vehicle(&mut e);
     let oid = e.create_object();
     e.add_tag(oid, car).unwrap();
-    let asserts = e.forward_index.assertions_of(oid).to_vec();
+    let asserts = e.assertions_of(oid).to_vec();
 
     // Both `car` (Direct) and `vehicle` (Materialized) appear.
     let direct: Vec<_> = asserts
@@ -139,7 +139,7 @@ fn remove_tag_reverses_materialisation_when_unique_source() {
     e.add_tag(oid, car).unwrap();
     assert!(e.terms.tag_contains(vehicle, oid));
     e.remove_tag(oid, car).unwrap();
-    let asserts = e.forward_index.assertions_of(oid).to_vec();
+    let asserts = e.assertions_of(oid).to_vec();
     assert!(asserts.is_empty(), "expected empty assertions, got {asserts:?}");
     assert!(!e.terms.tag_contains(car, oid));
     assert!(!e.terms.tag_contains(vehicle, oid));
@@ -166,11 +166,69 @@ fn remove_tag_keeps_materialised_when_another_direct_implies_it() {
     e.add_tag(oid, car).unwrap();
     e.add_tag(oid, truck).unwrap();
     assert!(e.terms.tag_contains(vehicle, oid));
+    let mut direct = vec![car, truck];
+    direct.sort();
+    assert_eq!(e.forward_index.direct_tags(oid), direct, "implied tags are not stored");
     e.remove_tag(oid, car).unwrap();
     // truck still implies vehicle.
     assert!(e.terms.tag_contains(vehicle, oid));
     assert!(e.terms.tag_contains(truck, oid));
     assert!(!e.terms.tag_contains(car, oid));
+    // Removing a tag the object has only by implication changes nothing.
+    e.remove_tag(oid, vehicle).unwrap();
+    assert!(e.terms.tag_contains(vehicle, oid));
+}
+
+#[test]
+fn deleting_an_object_removes_it_from_exactly_the_postings_of_its_closure() {
+    let mut e = Engine::new(1);
+    let (car, vehicle) = install_car_vehicle(&mut e);
+    let year = e.register_tag("year");
+    let made_by = e.register_tag("made_by");
+    let doomed = e.create_object();
+    let other = e.create_object();
+    let maker = e.create_object();
+    e.add_tag(doomed, car).unwrap();
+    e.set_attr(doomed, year, Value::Int(2020)).unwrap();
+    e.add_relation(doomed, made_by, maker).unwrap();
+    e.add_tag(other, vehicle).unwrap();
+    e.set_attr(other, year, Value::Int(2020)).unwrap();
+    let relation = e.terms.relation_term_id(made_by, maker).unwrap();
+    assert!(e.terms.term_objects(relation).unwrap().contains(doomed.to_u64()));
+
+    e.delete_object(doomed).unwrap();
+    assert!(!e.terms.tag_contains(car, doomed));
+    assert!(!e.terms.tag_contains(vehicle, doomed));
+    assert_eq!(e.terms.lookup(year, &Value::Int(2020)).iter().collect::<Vec<_>>(), [other.local_seq() as u32]);
+    assert!(e.terms.term_objects(relation).unwrap().is_empty());
+    assert!(e.terms.tag_contains(vehicle, other), "other objects keep their postings");
+    assert!(e.forward_index.entry(doomed).is_none());
+}
+
+#[test]
+fn implied_postings_and_direct_forward_entries_survive_reopen_and_replay() {
+    let tmp = TempDir::new().unwrap();
+    let (cfg, cfg_path) = small_pool(&tmp);
+    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let (car, vehicle) = install_car_vehicle(&mut de.engine);
+    let made_by = de.engine.register_tag("made_by");
+    let committed = de.create_object(SYNC).unwrap();
+    let maker = de.create_object(SYNC).unwrap();
+    de.add_tag(committed, car, SYNC).unwrap();
+    de.add_relation(committed, made_by, maker, SYNC).unwrap();
+    de.commit().unwrap();
+    let journaled = de.create_object(SYNC).unwrap();
+    de.add_tag(journaled, car, SYNC).unwrap();
+    drop(de);
+
+    let de = DiskEngine::open(&cfg_path).unwrap();
+    for oid in [committed, journaled] {
+        assert!(de.engine.terms.tag_contains(vehicle, oid), "{oid:?} implied by car");
+        assert_eq!(de.engine.forward_index.direct_tags(oid), [car]);
+    }
+    let relation = de.engine.terms.relation_term_id(made_by, maker).unwrap();
+    assert!(de.engine.forward_index.entry(committed).unwrap().terms.contains(&relation));
+    assert_eq!(de.engine.query(&Query::Related { predicate: made_by, target: maker }).unwrap().len(), 1);
 }
 
 #[test]
@@ -197,7 +255,7 @@ fn remove_attr_by_term_scrubs_indices() {
     let term_id = e.terms.term_id_of(key, &v).unwrap();
     e.remove_attr(oid, term_id).unwrap();
     assert_eq!(e.terms.lookup(key, &v).len(), 0);
-    assert!(e.forward_index.assertions_of(oid).is_empty());
+    assert!(e.assertions_of(oid).is_empty());
 }
 
 #[test]
@@ -264,7 +322,7 @@ fn add_relation_records_forward_assertion() {
     let src = e.create_object();
     let dst = e.create_object();
     e.add_relation(src, pred, dst).unwrap();
-    let asserts = e.forward_index.assertions_of(src).to_vec();
+    let asserts = e.assertions_of(src).to_vec();
     assert!(asserts.iter().any(|(a, _)| matches!(
         a,
         Assertion::Relation { predicate: p, target: t } if *p == pred && *t == dst
@@ -279,7 +337,7 @@ fn remove_relation_drops_assertion() {
     let dst = e.create_object();
     e.add_relation(src, pred, dst).unwrap();
     e.remove_relation(src, pred, dst).unwrap();
-    let asserts = e.forward_index.assertions_of(src).to_vec();
+    let asserts = e.assertions_of(src).to_vec();
     assert!(!asserts.iter().any(|(a, _)| matches!(a, Assertion::Relation { .. })));
 }
 
@@ -779,7 +837,7 @@ fn disk_engine_persists_attr_through_round_trip() {
     let bm = de2.engine.terms.lookup(key2, &Value::Int(2024));
     assert_eq!(bm.len(), 1);
     // The forward entry reads its value back through the term table.
-    let asserts = de2.engine.forward_index.assertions_of(oid);
+    let asserts = de2.engine.assertions_of(oid);
     assert_eq!(asserts[0].0, Assertion::Attr { key: key2, value: Value::Int(2024) });
 }
 
@@ -989,7 +1047,7 @@ fn recovery_after_10_000_journal_commits_across_buckets_reproduces_the_state() {
     let seen = de.engine.resolve_tag_name("seen").unwrap();
     for (&oid, &is_tagged) in objects.iter().zip(&tagged) {
         assert_eq!(de.engine.terms.tag_contains(seen, oid), is_tagged, "{oid:?}");
-        assert_eq!(de.engine.forward_index.assertions_of(oid).len(), is_tagged as usize, "{oid:?}");
+        assert_eq!(de.engine.assertions_of(oid).len(), is_tagged as usize, "{oid:?}");
     }
 }
 
@@ -1020,8 +1078,8 @@ fn r1b2_forward_tag_range_persist_across_commit_drop_open() {
     let de2 = DiskEngine::open(&cfg_path).unwrap();
     // Forward index round-trip.
     assert_eq!(de2.engine.forward_index.object_count(), pre_forward);
-    assert_eq!(de2.engine.forward_index.assertions_of(oid1).len(), 2);
-    assert_eq!(de2.engine.forward_index.assertions_of(oid2).len(), 2);
+    assert_eq!(de2.engine.assertions_of(oid1).len(), 2);
+    assert_eq!(de2.engine.assertions_of(oid2).len(), 2);
 
     // Tag index round-trip.
     assert_eq!(de2.engine.terms.tag_count(), pre_tags);
@@ -1064,7 +1122,7 @@ fn all_five_migrated_indices_round_trip_together() {
     // Chunk.
     assert_eq!(de2.engine.chunk_index.chunk_count(), 1);
     // Forward.
-    let asserts = de2.engine.forward_index.assertions_of(oid);
+    let asserts = de2.engine.assertions_of(oid);
     assert!(asserts.iter().any(|(a, _)| matches!(a, Assertion::Tag(_))));
     assert!(
         asserts
@@ -1286,7 +1344,7 @@ fn all_ten_migrated_structures_round_trip_together() {
     // ObjectTable.
     assert!(de2.engine.object_table.get(oid.to_u64()).is_some());
     // ForwardIndex.
-    let asserts = de2.engine.forward_index.assertions_of(oid);
+    let asserts = de2.engine.assertions_of(oid);
     assert!(asserts.iter().any(|(a, _)| matches!(a, Assertion::Tag(_))));
     assert!(
         asserts
@@ -1464,7 +1522,7 @@ fn all_twelve_migrated_structures_round_trip_together() {
     let de2 = DiskEngine::open(&cfg_path).unwrap();
     assert_eq!(de2.engine.chunk_index.chunk_count(), 1);
     assert!(de2.engine.object_table.get(oid.to_u64()).is_some());
-    let asserts = de2.engine.forward_index.assertions_of(oid);
+    let asserts = de2.engine.assertions_of(oid);
     assert!(asserts.iter().any(|(a, _)| matches!(a, Assertion::Tag(_))));
     let red2 = de2.engine.resolve_tag_name("red").unwrap();
     assert!(de2.engine.terms.tag_contains(red2, oid));

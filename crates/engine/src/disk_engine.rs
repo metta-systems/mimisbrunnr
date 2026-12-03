@@ -561,7 +561,6 @@ impl DiskEngine {
                 block_ref_offset(active.forward_index_root, addressing)?,
                 zone_offset + FORWARD_OVERFLOW_AREA_OFFSET,
                 FORWARD_OVERFLOW_AREA_REGIONS,
-                &self.engine.terms,
             )
             .map_err(EngineError::from)?;
         self.engine
@@ -728,8 +727,7 @@ impl DiskEngine {
                 continue;
             }
         }
-        self.engine.ontology.settle()?;
-        self.engine.subscriptions.refresh_ontology_links(&self.engine.ontology);
+        self.engine.settle_ontology()?;
         Ok(())
     }
 
@@ -1028,6 +1026,7 @@ impl DiskEngine {
             .and_then(|result| self.journal_ontology(durability).map(|()| result));
         if result.is_err() {
             self.engine.ontology = before;
+            self.engine.refresh_closures();
             self.engine.subscriptions.refresh_ontology_links(&self.engine.ontology);
         }
         result
@@ -1138,7 +1137,7 @@ fn load_all_regions<D: BlockDevice>(
     engine.forward_index = if root.forward_index_root.is_null() {
         ForwardIndex::default()
     } else {
-        ForwardIndex::load_from_region(device, addressing, offset(root.forward_index_root)?, &engine.terms)?
+        ForwardIndex::load_from_region(device, addressing, offset(root.forward_index_root)?)?
     };
     engine.object_table = if root.object_table_root.is_null() {
         ObjectTable::default()
@@ -1155,6 +1154,7 @@ fn load_all_regions<D: BlockDevice>(
     } else {
         OntologyState::load_from_region(device, offset(root.ontology_root)?)?
     };
+    engine.refresh_closures();
     engine.subscriptions = if root.subscriptions_root.is_null() {
         SubscriptionEngine::default()
     } else {

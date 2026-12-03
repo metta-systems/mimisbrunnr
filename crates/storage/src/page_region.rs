@@ -132,6 +132,24 @@ impl PageRegion {
         })
     }
 
+    /// Zero the region at `offset`, then [`Self::create`].
+    ///
+    /// shortcut: a region is written once and replaced by a fresh one
+    /// (BTREE-DESIGN§1.1); chains kept in fixed areas rewrite in place until
+    /// ENGINE3 places them in allocated regions (TODO(ENGINE3)). Zeroing first
+    /// keeps page runs of the previous contents from being read as this region's.
+    pub fn create_in_place<D: BlockDevice>(
+        device: &D,
+        offset: u64,
+        params: RegionParams,
+        logical_pages: u16,
+        head_of_chain: bool,
+        kind_header: &[u8],
+    ) -> Result<Self, StorageError> {
+        device.write_at(offset, &vec![0u8; 1 << params.region_size_log2])?;
+        Self::create(device, offset, params, logical_pages, head_of_chain, kind_header)
+    }
+
     /// Load the positional region at `offset`, which must belong to `kind`.
     /// Loading stops at the first block that is not the next valid page run
     /// of this region; the newest run is dropped if any of its pages fails

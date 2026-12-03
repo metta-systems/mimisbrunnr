@@ -12,6 +12,7 @@
 
 #![forbid(unsafe_code)]
 
+mod closure;
 mod error;
 mod implication_dag;
 mod materializer;
@@ -19,6 +20,7 @@ mod module;
 pub mod records;
 mod state;
 
+pub use closure::ClosureTables;
 pub use error::{OntologyError, StorageAxis};
 pub use implication_dag::ImplicationDag;
 pub use materializer::Materializer;

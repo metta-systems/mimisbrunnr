@@ -1,597 +1,213 @@
-//! Forward index — `oid → [(Assertion, TagOrigin)]`.
+//! Forward index (INDEX-DESIGN§2): each object's **direct** terms by `TermId`.
 //!
-//! - On-disk wire structs: [`PackedAssertion`] (16 B), [`LeafEntry`]
-//!   (variable length: inline assertions or spill-ref). INDEX-DESIGN§2.1.
-//! - In-memory mirror: [`ForwardIndex`] (per ENGINE-DESIGN§2:
-//!   `HashMap<u64, Vec<(Assertion, TagOrigin)>>`).
-//!
-//! [`ForwardIndex`] derives `Serialize`/`Deserialize` directly; callers
-//! reach for `ciborium::ser::into_writer` / `ciborium::de::from_reader`.
-//!
-//! ## Persistence — native packed leaf + ForwardOverflow spill
-//!
-//! On disk the index occupies one 256 KiB BTREE-DESIGN§1 [`Region`] of
-//! [`BtreeKind::Forward`], keyed by [`ForwardIndexKey`] `(oid, snapshot)`.
-//! Each value is the INDEX-DESIGN§2.1 `LeafEntry` byte image minus the key
-//! bytes (a 2 B `header` plus either the inline `[PackedAssertion; total]`
-//! body or a 16 B `BlockRef` spill ref), so values vary in length.
-//!
-//! Objects whose assertion count exceeds [`LEAF_ENTRY_INLINE_SPILL_THRESHOLD`]
-//! (8) flush to a chain of [`ForwardOverflowRegion`] blocks within a fixed
-//! offset *overflow area* whose extent is supplied by the engine. Each
-//! region holds up to 16 379 `PackedAssertion`s and chains via a trailing
-//! `BlockRef` slot.
-//!
-//! Per SNAPSHOTS-DESIGN§1.2 the on-disk key is `(oid, snapshot)`; snapshots are
-//! deferred to SNAPSHOT2 so every key carries `snapshot = 0` today. The field is
-//! on-disk now so SNAPSHOT2 won't need a layout break.
+//! Keyed `(oid, snapshot)`; each value is a [`ForwardHead`] followed by the
+//! tag terms (`< 2³²`) and the other terms as frame-of-reference arrays. An
+//! entry whose arrays exceed 4 KiB keeps them in a backward-linked chain of
+//! `ForwardOverflow` positional regions (INDEX-DESIGN§2.2). Implied tags are
+//! never stored: they are the closure of the direct tags (INDEX-DESIGN§2.4).
+//! Every key carries `snapshot = 0` until SNAPSHOT2.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use {
     bytemuck::{Pod, Zeroable},
     mimisbrunnr_storage::{
-        BlobRef, BlockDevice, BlockRef, BtreeKind, BtreeNodeHeader, DiskAddressing, StorageError,
+        BlockDevice, BlockRef, BtreeKind, DiskAddressing, NodePtr, StorageError,
+        page_region::{PageRegion, zeroed_page},
         region::{FieldKind, Region, RegionKey, RegionParams, RunEntry},
     },
-    mimisbrunnr_types::{Assertion, ObjectId, TagId, TagOrigin},
-    serde::{Deserialize, Serialize},
+    mimisbrunnr_types::{ObjectId, TagId},
     static_assertions::const_assert_eq,
 };
 
-use crate::{error::IndexError, terms::TermIndex};
+use crate::error::IndexError;
 
-/// 256 KiB region size in bytes (matches the spec's 18-bit
-/// `region_size_log2`). Engine code sizes the on-disk slot from this.
-#[allow(dead_code)] // not yet consumed by the engine layout.
-pub const FORWARD_INDEX_REGION_SIZE: u64 = 256 * 1024;
-const REGION_SIZE_LOG2: u8 = 18;
+/// Size of [`ForwardHead`].
+pub const FORWARD_HEAD_SIZE: usize = 32;
+/// The arrays live in a `ForwardOverflow` chain.
+pub const FORWARD_FLAG_OVERFLOW: u8 = 1 << 0;
+/// Snapshot whiteout (SNAPSHOTS-DESIGN§1.3).
+pub const FORWARD_FLAG_WHITEOUT: u8 = 1 << 7;
+/// An annotation's value lives out of line.
+pub const ANNOTATION_FLAG_OUT_OF_LINE: u8 = 1 << 0;
+/// Arrays longer than this go to an overflow chain.
+pub const FORWARD_INLINE_MAX: usize = 4096;
 
-// ---------- PackedAssertion ----------
-
-/// `PackedAssertion::kind = Tag` discriminant.
-pub const PACKED_ASSERTION_KIND_TAG: u8 = 0;
-/// `PackedAssertion::kind = Attr` discriminant.
-pub const PACKED_ASSERTION_KIND_ATTR: u8 = 1;
-/// `PackedAssertion::kind = Relation` discriminant.
-pub const PACKED_ASSERTION_KIND_RELATION: u8 = 2;
-
-/// `PackedAssertion::origin = Direct` discriminant.
-pub const PACKED_ASSERTION_ORIGIN_DIRECT: u8 = 0;
-/// `PackedAssertion::origin = Materialized` discriminant.
-pub const PACKED_ASSERTION_ORIGIN_MATERIALIZED: u8 = 1;
-
-/// Size in bytes of [`PackedAssertion`] — 1 + 1 + 2 + 4 + 8 = 16 B.
-pub const PACKED_ASSERTION_SIZE: usize = 16;
-
-/// On-disk packed assertion. INDEX-DESIGN§2.1.
-///
-/// Layout (16 bytes, naturally aligned within a `LeafEntry`):
-///
-/// ```text
-/// [0..1]   kind   (Tag=0, Attr=1, Relation=2)
-/// [1..2]   origin (Direct=0, Materialized=1)
-/// [2..4]   _pad
-/// [4..8]   a — tag id (Tag/Attr) or predicate (Relation)
-/// [8..16]  b — term id (Attr), target oid (Relation), 0 (Tag)
-/// ```
+/// Head of a forward entry (INDEX-DESIGN§2.1).
 #[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable, Debug, PartialEq, Eq)]
-pub struct PackedAssertion {
-    pub kind: u8,   // [0..1]
-    pub origin: u8, // [1..2]
-    pub _pad: u16,  // [2..4]
-    pub a: u32,     // [4..8]
-    pub b: u64,     // [8..16]
+#[derive(Clone, Copy, Pod, Zeroable, Debug, Default, PartialEq, Eq)]
+pub struct ForwardHead {
+    pub tag_count: u16,        //  [0..2]
+    pub other_count: u16,      //  [2..4]
+    pub tag_width: u8,         //  [4..5]
+    pub other_width: u8,       //  [5..6]
+    pub flags: u8,             //  [6..7]
+    pub _pad0: u8,             //  [7..8]
+    pub tag_base: u32,         //  [8..12]
+    pub order_count: u16,      // [12..14]
+    pub annotation_count: u16, // [14..16]
+    pub other_base: u64,       // [16..24]
+    pub modified_ns: i64,      // [24..32]
 }
 
-const_assert_eq!(core::mem::size_of::<PackedAssertion>(), PACKED_ASSERTION_SIZE);
-// computed: 1 (kind) + 1 (origin) + 2 (_pad) + 4 (a) + 8 (b) = 16
+const_assert_eq!(core::mem::size_of::<ForwardHead>(), FORWARD_HEAD_SIZE);
+const_assert_eq!(core::mem::offset_of!(ForwardHead, tag_base), 8);
+const_assert_eq!(core::mem::offset_of!(ForwardHead, order_count), 12);
+const_assert_eq!(core::mem::offset_of!(ForwardHead, other_base), 16);
+const_assert_eq!(core::mem::offset_of!(ForwardHead, modified_ns), 24);
 
-impl PackedAssertion {
-    /// Build a `PackedAssertion` from the in-memory (`Assertion`, `TagOrigin`)
-    /// pair. `term_id` is the attribute's term (INDEX-DESIGN§1.2) for `Attr`
-    /// entries; for `Tag` and `Relation` it is ignored.
-    pub fn from_logical(
-        assertion: &Assertion,
-        origin: TagOrigin,
-        term_id: u64,
-    ) -> Self {
-        let origin_byte = match origin {
-            TagOrigin::Direct => PACKED_ASSERTION_ORIGIN_DIRECT,
-            TagOrigin::Materialized => PACKED_ASSERTION_ORIGIN_MATERIALIZED,
-        };
-        match assertion {
-            Assertion::Tag(t) => Self {
-                kind: PACKED_ASSERTION_KIND_TAG,
-                origin: origin_byte,
-                _pad: 0,
-                a: t.raw(),
-                b: 0,
-            },
-            Assertion::Attr { key, .. } => Self {
-                kind: PACKED_ASSERTION_KIND_ATTR,
-                origin: origin_byte,
-                _pad: 0,
-                a: key.raw(),
-                b: term_id,
-            },
-            Assertion::Relation { predicate, target } => Self {
-                kind: PACKED_ASSERTION_KIND_RELATION,
-                origin: origin_byte,
-                _pad: 0,
-                a: predicate.raw(),
-                b: target.to_u64(),
-            },
-        }
-    }
+/// Size of [`ForwardOverflowHeader`].
+pub const FORWARD_OVERFLOW_HEADER_SIZE: usize = 24;
 
-    /// Decode the `kind` byte to a logical [`Assertion`] variant skeleton.
-    /// For `Attr` and `Relation` the caller must reattach the full 64-bit
-    /// value (`Value` for `Attr`, `ObjectId` for `Relation`); see
-    /// [`PackedAssertion::to_logical`] for a convenience that accepts those.
-    pub fn origin(&self) -> Result<TagOrigin, IndexError> {
-        let raw = self.origin;
-        match raw {
-            PACKED_ASSERTION_ORIGIN_DIRECT => Ok(TagOrigin::Direct),
-            PACKED_ASSERTION_ORIGIN_MATERIALIZED => Ok(TagOrigin::Materialized),
-            other => Err(IndexError::InvalidAssertionOrigin(other)),
-        }
-    }
-
-    /// Convert back to the logical pair. The full `Relation` target is
-    /// recovered from `b`; an `Attr`'s value is its term's (`b`) in `terms`.
-    pub fn to_logical(&self, terms: &TermIndex) -> Result<(Assertion, TagOrigin), IndexError> {
-        let origin = self.origin()?;
-        let kind = self.kind;
-        let a = self.a;
-        let b = self.b;
-        let assertion = match kind {
-            PACKED_ASSERTION_KIND_TAG => Assertion::Tag(TagId::new(a)),
-            PACKED_ASSERTION_KIND_ATTR => {
-                let (key, value) = terms.term(b).ok_or(IndexError::UnknownTerm(b))?;
-                if key.raw() != a {
-                    return Err(IndexError::CorruptTermRecord("forward entry key differs from its term's"));
-                }
-                Assertion::Attr { key, value: value.clone() }
-            }
-            PACKED_ASSERTION_KIND_RELATION => Assertion::Relation {
-                predicate: TagId::new(a),
-                target: ObjectId::from_u64(b),
-            },
-            other => return Err(IndexError::InvalidAssertionKind(other)),
-        };
-        Ok((assertion, origin))
-    }
+/// Kind header of a `ForwardOverflow` region (INDEX-DESIGN§2.2).
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable, Debug, Default, PartialEq, Eq)]
+pub struct ForwardOverflowHeader {
+    pub bytes_used: u32,     //  [0..4]   array bytes this region holds
+    pub _pad: u32,           //  [4..8]
+    pub previous: BlockRef,  //  [8..24]  the previous region; zero in the first
 }
 
-// ---------- LeafEntry header bitfield ----------
+const_assert_eq!(core::mem::size_of::<ForwardOverflowHeader>(), FORWARD_OVERFLOW_HEADER_SIZE);
 
-/// `LeafEntry.header` flag: body is `spill_ref: BlockRef`. INDEX-DESIGN§2.1.
-pub const LEAF_ENTRY_SPILL_FLAG: u16 = 1 << 15;
-/// `LeafEntry.header` mask for the assertion-count bits (low 15 bits).
-pub const LEAF_ENTRY_TOTAL_MASK: u16 = 0x7FFF;
-/// INDEX-DESIGN§2.2: objects with more than this many assertions spill to a
-/// `ForwardOverflow` region.
-pub const LEAF_ENTRY_INLINE_SPILL_THRESHOLD: usize = 8;
-
-// ---------- LeafEntry ----------
-
-/// Body of a [`LeafEntry`]: either an inline list of [`PackedAssertion`]s or
-/// a [`BlobRef`] into a `ForwardOverflow` chain.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LeafEntryBody {
-    /// Inline assertions (count ≤ 32 K, but typically ≤
-    /// [`LEAF_ENTRY_INLINE_SPILL_THRESHOLD`] before spilling).
-    Inline(Vec<PackedAssertion>),
-    /// Spill: a `BlockRef`-shaped reference (we use [`BlobRef`] here since
-    /// the storage crate's `BlockRef` has the same 16-byte shape and the
-    /// engine treats both as opaque pointers in this phase).
-    Spill {
-        /// Total assertion count across the spill chain.
-        total: u16,
-        spill_ref: BlobRef,
-    },
+/// One object's direct terms and when they last changed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ForwardEntry {
+    /// Direct tag terms.
+    pub tags: BTreeSet<TagId>,
+    /// Direct attribute and relation terms.
+    pub terms: BTreeSet<u64>,
+    /// Last change to the direct terms.
+    pub modified_ns: i64,
 }
 
-/// Logical / on-disk view of a forward-index leaf entry. The disk
-/// encoding is a sort key (`oid`, `snapshot`) followed by a 16-bit `header`
-/// and a body whose shape branches on `LEAF_ENTRY_SPILL_FLAG`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LeafEntry {
-    /// Object id sort key.
-    pub oid: u64,
-    /// Snapshot id (SNAPSHOTS-DESIGN§1.2 — packs to ~0 bits when one snapshot
-    /// dominates).
-    pub snapshot: u32,
-    /// The leaf entry body — inline assertions or a spill ref.
-    pub body: LeafEntryBody,
-}
-
-impl LeafEntry {
-    /// Build an inline leaf entry. Returns
-    /// [`IndexError::AssertionCountOverflow`] when the count exceeds
-    /// [`LEAF_ENTRY_TOTAL_MASK`] (32 767).
-    pub fn inline(
-        oid: u64,
-        snapshot: u32,
-        assertions: Vec<PackedAssertion>,
-    ) -> Result<Self, IndexError> {
-        if assertions.len() > LEAF_ENTRY_TOTAL_MASK as usize {
-            return Err(IndexError::AssertionCountOverflow {
-                count: assertions.len(),
-            });
-        }
-        Ok(Self {
-            oid,
-            snapshot,
-            body: LeafEntryBody::Inline(assertions),
-        })
-    }
-
-    /// Build a spilled leaf entry (header has `LEAF_ENTRY_SPILL_FLAG` set,
-    /// body is a `BlobRef`).
-    pub fn spill(
-        oid: u64,
-        snapshot: u32,
-        total: u16,
-        spill_ref: BlobRef,
-    ) -> Result<Self, IndexError> {
-        if (total & LEAF_ENTRY_SPILL_FLAG) != 0 {
-            return Err(IndexError::AssertionCountOverflow {
-                count: total as usize,
-            });
-        }
-        Ok(Self {
-            oid,
-            snapshot,
-            body: LeafEntryBody::Spill { total, spill_ref },
-        })
-    }
-
-    /// Total assertion count carried by this entry. INDEX-DESIGN§2.1: a single
-    /// masked read regardless of spill state.
-    pub fn total(&self) -> u16 {
-        match &self.body {
-            LeafEntryBody::Inline(v) => v.len() as u16,
-            LeafEntryBody::Spill { total, .. } => *total,
-        }
-    }
-
-    /// `true` if this entry's body is a spill ref.
-    pub fn is_spill(&self) -> bool {
-        matches!(self.body, LeafEntryBody::Spill { .. })
-    }
-
-    /// Compute the on-disk serialised size for this entry (excluding any
-    /// per-leaf framing — sort-run keys, padding, etc.).
-    pub fn serialised_size(&self) -> usize {
-        // 8 (oid) + 4 (snapshot) + 2 (header) + body
-        let body_size = match &self.body {
-            LeafEntryBody::Inline(v) => v.len() * PACKED_ASSERTION_SIZE,
-            // 16-byte BlobRef
-            LeafEntryBody::Spill { .. } => core::mem::size_of::<BlobRef>(),
-        };
-        8 + 4 + 2 + body_size
-    }
-
-    /// Serialise to bytes. Layout:
-    ///
-    /// ```text
-    /// [0..8]   oid (LE)
-    /// [8..12]  snapshot (LE)
-    /// [12..14] header (LE)  — bit 15 = spill flag, bits 0..14 = total
-    /// [14..]   inline [PackedAssertion; total]   *or*  BlobRef (16 B)
-    /// ```
-    pub fn serialise(&self) -> Vec<u8> {
-        let total = self.total();
-        let mut header = total & LEAF_ENTRY_TOTAL_MASK;
-        if self.is_spill() {
-            header |= LEAF_ENTRY_SPILL_FLAG;
-        }
-
-        let mut out = Vec::with_capacity(self.serialised_size());
-        out.extend_from_slice(&self.oid.to_le_bytes());
-        out.extend_from_slice(&self.snapshot.to_le_bytes());
-        out.extend_from_slice(&header.to_le_bytes());
-
-        match &self.body {
-            LeafEntryBody::Inline(asserts) => {
-                for pa in asserts {
-                    out.extend_from_slice(bytemuck::bytes_of(pa));
-                }
-            }
-            LeafEntryBody::Spill { spill_ref, .. } => {
-                out.extend_from_slice(bytemuck::bytes_of(spill_ref));
-            }
-        }
-        out
-    }
-
-    /// Parse from bytes. Returns the entry and the number of bytes consumed.
-    pub fn parse(bytes: &[u8]) -> Result<(Self, usize), IndexError> {
-        if bytes.len() < 14 {
-            return Err(IndexError::BufferTooSmall {
-                need: 14,
-                have: bytes.len(),
-            });
-        }
-        let oid = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
-        let snapshot = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-        let header = u16::from_le_bytes(bytes[12..14].try_into().unwrap());
-        let total = header & LEAF_ENTRY_TOTAL_MASK;
-        let is_spill = (header & LEAF_ENTRY_SPILL_FLAG) != 0;
-
-        if is_spill {
-            let blob_size = core::mem::size_of::<BlobRef>();
-            if bytes.len() < 14 + blob_size {
-                return Err(IndexError::BufferTooSmall {
-                    need: 14 + blob_size,
-                    have: bytes.len(),
-                });
-            }
-            // TODO(INDEX14): the legacy leaf entry puts its structs at offset 14; copied out.
-            let spill_ref: BlobRef = bytemuck::pod_read_unaligned(&bytes[14..14 + blob_size]);
-            Ok((
-                Self {
-                    oid,
-                    snapshot,
-                    body: LeafEntryBody::Spill { total, spill_ref },
-                },
-                14 + blob_size,
-            ))
-        } else {
-            let need_body = (total as usize) * PACKED_ASSERTION_SIZE;
-            if bytes.len() < 14 + need_body {
-                return Err(IndexError::BufferTooSmall {
-                    need: 14 + need_body,
-                    have: bytes.len(),
-                });
-            }
-            let mut asserts = Vec::with_capacity(total as usize);
-            for i in 0..(total as usize) {
-                let off = 14 + i * PACKED_ASSERTION_SIZE;
-                // TODO(INDEX14): misaligned legacy leaf entry; copied out.
-                let pa: PackedAssertion =
-                    bytemuck::pod_read_unaligned(&bytes[off..off + PACKED_ASSERTION_SIZE]);
-                asserts.push(pa);
-            }
-            Ok((
-                Self {
-                    oid,
-                    snapshot,
-                    body: LeafEntryBody::Inline(asserts),
-                },
-                14 + need_body,
-            ))
-        }
-    }
-}
-
-// ---------- ForwardIndex (in-memory mirror) ----------
-
-/// In-memory mirror of the forward index (ENGINE-DESIGN§2).
-///
-/// Public surface mirrors SPECIFICATION-DESIGN§5.5 (`direct_tags`, `materialized_tags`,
-/// `assertions_of`, …). The struct derives `Serialize`/`Deserialize` directly
-/// — callers reach for `ciborium::ser::into_writer` / `ciborium::de::from_reader`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// The forward index of every object with direct terms.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ForwardIndex {
-    /// Keyed by raw `ObjectId` (`oid.to_u64()`); per ENGINE-DESIGN§2 the in-memory
-    /// shape is `HashMap<u64, SmallVec<[(Assertion, TagOrigin); 8]>>`. We use
-    /// `Vec` since `smallvec` is not in the workspace deps yet.
-    entries: HashMap<u64, Vec<(Assertion, TagOrigin)>>,
+    entries: BTreeMap<u64, ForwardEntry>,
 }
 
 impl ForwardIndex {
-    /// New empty forward index.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Append an assertion for `oid`.
-    pub fn add_assertion(&mut self, oid: ObjectId, assertion: Assertion, origin: TagOrigin) {
-        self.entries
-            .entry(oid.to_u64())
-            .or_default()
-            .push((assertion, origin));
-    }
-
-    /// Remove an assertion (first occurrence). Returns `true` if removed.
-    pub fn remove_assertion(&mut self, oid: ObjectId, assertion: &Assertion) -> bool {
-        if let Some(v) = self.entries.get_mut(&oid.to_u64())
-            && let Some(pos) = v.iter().position(|(a, _)| a == assertion)
-        {
-            v.swap_remove(pos);
-            if v.is_empty() {
-                self.entries.remove(&oid.to_u64());
-            }
-            return true;
-        }
-        false
-    }
-
-    /// Borrow all assertions for `oid` (empty slice if absent).
-    pub fn assertions_of(&self, oid: ObjectId) -> &[(Assertion, TagOrigin)] {
-        self.entries
-            .get(&oid.to_u64())
-            .map(|v| v.as_slice())
-            .unwrap_or(&[])
-    }
-
-    /// Direct-tagged tags only.
-    pub fn direct_tags(&self, oid: ObjectId) -> Vec<TagId> {
-        self.assertions_of(oid)
-            .iter()
-            .filter(|(_, o)| *o == TagOrigin::Direct)
-            .filter_map(|(a, _)| match a {
-                Assertion::Tag(t) => Some(*t),
-                _ => None,
-            })
-            .collect()
-    }
-
-    /// Materialized tags only.
-    pub fn materialized_tags(&self, oid: ObjectId) -> Vec<TagId> {
-        self.assertions_of(oid)
-            .iter()
-            .filter(|(_, o)| *o == TagOrigin::Materialized)
-            .filter_map(|(a, _)| match a {
-                Assertion::Tag(t) => Some(*t),
-                _ => None,
-            })
-            .collect()
-    }
-
-    /// Drop all assertions for `oid`. Returns the removed entries.
-    pub fn remove_object(&mut self, oid: ObjectId) -> Vec<(Assertion, TagOrigin)> {
-        self.entries.remove(&oid.to_u64()).unwrap_or_default()
-    }
-
-    /// `true` if `oid` has more than [`LEAF_ENTRY_INLINE_SPILL_THRESHOLD`]
-    /// assertions and would spill on disk per INDEX-DESIGN§2.2.
-    pub fn would_spill(&self, oid: ObjectId) -> bool {
-        self.entries
-            .get(&oid.to_u64())
-            .is_some_and(|v| v.len() > LEAF_ENTRY_INLINE_SPILL_THRESHOLD)
-    }
-
-    /// Number of objects in the index.
+    /// Objects with an entry.
     pub fn object_count(&self) -> usize {
         self.entries.len()
     }
 
-    /// Iterate every (oid, assertions) pair currently in the index. The
-    /// iteration order matches the underlying `HashMap` (i.e. unspecified)
-    /// but every present object is yielded exactly once.
-    pub fn iter(&self) -> impl Iterator<Item = (ObjectId, &[(Assertion, TagOrigin)])> {
-        self.entries
-            .iter()
-            .map(|(raw, v)| (ObjectId::from_u64(*raw), v.as_slice()))
+    /// `oid`'s direct terms.
+    pub fn entry(&self, oid: ObjectId) -> Option<&ForwardEntry> {
+        self.entries.get(&oid.to_u64())
     }
 
-    // ----------------------------------------------------------------
-    // BTREE-DESIGN§1 B+ tree persistence (packed-codec native leaf +
-    // chained ForwardOverflow regions per INDEX-DESIGN§2.2).
-    // ----------------------------------------------------------------
+    /// Every object's entry, ascending by id.
+    pub fn iter(&self) -> impl Iterator<Item = (ObjectId, &ForwardEntry)> {
+        self.entries.iter().map(|(raw, entry)| (ObjectId::from_u64(*raw), entry))
+    }
 
-    /// Write the in-memory state to disk under this layout:
-    ///
-    /// - `dir_offset` is the byte offset of the BTREE-DESIGN§1 directory region.
-    /// - `overflow_area_offset` is the byte offset of slot 0 of the
-    ///   forward-overflow region area. Spilled per-object assertion lists
-    ///   are written into this area as 256 KiB
-    ///   [`ForwardOverflowRegion`] blocks chained via a trailing
-    ///   `next_page: BlockRef` slot.
-    /// - `overflow_area_cap_regions` is the maximum number of overflow
-    ///   regions permitted; flush errors with
-    ///   [`IndexError::OverflowAreaExhausted`] if a chain would overflow it.
-    ///
-    /// - `addressing` names `device`'s disk and bucket size, so each
-    ///   overflow region's byte offset becomes a bucket-relative `BlockRef`.
-    ///
-    /// - `terms` gives each attribute value's `TermId`.
-    ///
-    /// Returns the count of overflow regions written so callers can
-    /// record the live extent (and for tests).
+    /// `oid`'s direct tags, ascending.
+    pub fn direct_tags(&self, oid: ObjectId) -> Vec<TagId> {
+        self.entry(oid).map(|entry| entry.tags.iter().copied().collect()).unwrap_or_default()
+    }
+
+    /// Add direct tag `tag`. Returns whether it was new.
+    pub fn add_tag(&mut self, oid: ObjectId, tag: TagId, modified_ns: i64) -> bool {
+        let entry = self.entries.entry(oid.to_u64()).or_default();
+        let added = entry.tags.insert(tag);
+        if added {
+            entry.modified_ns = modified_ns;
+        }
+        added
+    }
+
+    /// Remove direct tag `tag`. Returns whether it was there.
+    pub fn remove_tag(&mut self, oid: ObjectId, tag: TagId, modified_ns: i64) -> bool {
+        self.entries.get_mut(&oid.to_u64()).is_some_and(|entry| {
+            let removed = entry.tags.remove(&tag);
+            if removed {
+                entry.modified_ns = modified_ns;
+            }
+            removed
+        })
+    }
+
+    /// Add direct attribute or relation term `term_id`. Returns whether it was new.
+    pub fn add_term(&mut self, oid: ObjectId, term_id: u64, modified_ns: i64) -> bool {
+        let entry = self.entries.entry(oid.to_u64()).or_default();
+        let added = entry.terms.insert(term_id);
+        if added {
+            entry.modified_ns = modified_ns;
+        }
+        added
+    }
+
+    /// Remove direct attribute or relation term `term_id`. Returns whether it was there.
+    pub fn remove_term(&mut self, oid: ObjectId, term_id: u64, modified_ns: i64) -> bool {
+        self.entries.get_mut(&oid.to_u64()).is_some_and(|entry| {
+            let removed = entry.terms.remove(&term_id);
+            if removed {
+                entry.modified_ns = modified_ns;
+            }
+            removed
+        })
+    }
+
+    /// Drop `oid`'s entry, returning it.
+    pub fn remove_object(&mut self, oid: ObjectId) -> Option<ForwardEntry> {
+        self.entries.remove(&oid.to_u64())
+    }
+
+    // ---------- Persistence ----------
+
+    /// Write every entry as the region at `dir_offset`, replacing what was
+    /// there; entries over [`FORWARD_INLINE_MAX`] fill overflow chains in the
+    /// `overflow_area_regions` regions from `overflow_area_offset`
+    /// (TODO(ENGINE3): allocated regions). Returns the overflow regions written.
     pub fn flush_to_region<D: BlockDevice>(
         &self,
         device: &D,
         addressing: DiskAddressing,
         dir_offset: u64,
         overflow_area_offset: u64,
-        overflow_area_cap_regions: usize,
-        terms: &TermIndex,
+        overflow_area_regions: usize,
     ) -> Result<usize, IndexError> {
-        // 1. Sort by oid so the run is ascending.
-        let mut sorted: Vec<(u64, &Vec<(Assertion, TagOrigin)>)> =
-            self.entries.iter().map(|(k, v)| (*k, v)).collect();
-        sorted.sort_by_key(|e| e.0);
-
-        let mut leaves: Vec<(ForwardIndexKey, Vec<u8>)> = Vec::with_capacity(sorted.len());
-        let mut next_region_slot: usize = 0;
-
-        // 2. For each (oid, asserts), pack assertions, then either write
-        //    the inline body or spill to an overflow chain.
-        for (oid, asserts) in sorted {
-            let packed = asserts
-                .iter()
-                .map(|(assertion, origin)| {
-                    let term_id = match assertion {
-                        Assertion::Attr { key, value } => {
-                            terms.term_id_of(*key, value).ok_or(IndexError::UninternedValue(*key))?
-                        }
-                        _ => 0,
-                    };
-                    Ok(PackedAssertion::from_logical(assertion, *origin, term_id))
-                })
-                .collect::<Result<Vec<_>, IndexError>>()?;
-
-            if packed.len() > LEAF_ENTRY_TOTAL_MASK as usize {
-                return Err(IndexError::AssertionCountOverflow { count: packed.len() });
-            }
-
-            if packed.len() <= LEAF_ENTRY_INLINE_SPILL_THRESHOLD {
-                // Inline body: 2 B header + 16 B × total assertions.
-                let header = (packed.len() as u16) & LEAF_ENTRY_TOTAL_MASK;
-                let mut tail =
-                    Vec::with_capacity(2 + packed.len() * PACKED_ASSERTION_SIZE);
-                tail.extend_from_slice(&header.to_le_bytes());
-                for pa in &packed {
-                    tail.extend_from_slice(bytemuck::bytes_of(pa));
-                }
-                leaves.push((ForwardIndexKey { oid, snapshot: 0 }, tail));
-            } else {
-                // Spill: write overflow chain, embed head BlockRef in the
-                // leaf entry.
-                let head_ref = write_overflow_chain(
+        let mut next_slot = 0;
+        let mut values = Vec::with_capacity(self.entries.len());
+        for (oid, entry) in &self.entries {
+            let (mut head, arrays) = encode_arrays(entry)?;
+            let mut value = Vec::new();
+            if arrays.len() > FORWARD_INLINE_MAX {
+                head.flags |= FORWARD_FLAG_OVERFLOW;
+                let newest = write_overflow_chain(
                     device,
                     addressing,
                     overflow_area_offset,
-                    overflow_area_cap_regions,
-                    &mut next_region_slot,
-                    &packed,
+                    overflow_area_regions,
+                    &mut next_slot,
+                    &arrays,
                 )?;
-                let header =
-                    ((packed.len() as u16) & LEAF_ENTRY_TOTAL_MASK) | LEAF_ENTRY_SPILL_FLAG;
-                let mut tail = Vec::with_capacity(2 + core::mem::size_of::<BlockRef>());
-                tail.extend_from_slice(&header.to_le_bytes());
-                tail.extend_from_slice(bytemuck::bytes_of(&head_ref));
-                leaves.push((ForwardIndexKey { oid, snapshot: 0 }, tail));
+                value.extend_from_slice(bytemuck::bytes_of(&head));
+                value.extend_from_slice(&newest.to_bytes());
+            } else {
+                value.extend_from_slice(bytemuck::bytes_of(&head));
+                value.extend_from_slice(&arrays);
             }
+            values.push((ForwardIndexKey { oid: *oid, snapshot: 0 }, value));
         }
-
-        // 3. Write the directory region: one run of leaf value tails.
-        let entries: Vec<(ForwardIndexKey, RunEntry<'_>)> = leaves
-            .iter()
-            .map(|(key, tail)| (*key, RunEntry::Value(tail)))
-            .collect();
-        let params = RegionParams {
-            kind: BtreeKind::Forward,
-            level: 0,
-            region_size_log2: REGION_SIZE_LOG2,
-            node_seq: 0,
-            created_lsn: 0,
-        };
-        let mut region = Region::create_in_place(device, dir_offset, params, &[])?;
-        region.append_entries(device, 0, &entries)?;
-
-        Ok(next_region_slot)
+        let run: Vec<(ForwardIndexKey, RunEntry<'_>)> =
+            values.iter().map(|(key, value)| (*key, RunEntry::Value(value))).collect();
+        let mut region = Region::create_in_place(device, dir_offset, region_params(BtreeKind::Forward), &[])?;
+        region.append_entries(device, 0, &run)?;
+        Ok(next_slot)
     }
 
-    /// Read the in-memory state from disk. Reads the directory at
-    /// `dir_offset` and, for each leaf entry whose `header` carries
-    /// [`LEAF_ENTRY_SPILL_FLAG`], walks the [`ForwardOverflowRegion`]
-    /// chain rooted at the embedded `BlockRef`.
-    ///
-    /// An all-zero directory region is treated as "empty index" and
-    /// returns [`Self::default`]. `addressing` turns each chain link's
-    /// `BlockRef` back into a byte offset on `device`.
+    /// Read what [`Self::flush_to_region`] wrote; a never-written region is empty.
     pub fn load_from_region<D: BlockDevice>(
         device: &D,
         addressing: DiskAddressing,
         dir_offset: u64,
-        terms: &TermIndex,
     ) -> Result<Self, IndexError> {
         let mut probe = [0u8; 8];
         device.read_at(dir_offset, &mut probe)?;
@@ -599,220 +215,192 @@ impl ForwardIndex {
             return Ok(Self::default());
         }
         let region = Region::open(device, dir_offset, BtreeKind::Forward)?;
-
-        let mut entries: HashMap<u64, Vec<(Assertion, TagOrigin)>> = HashMap::new();
+        let mut entries = BTreeMap::new();
         for (key, value) in region.entries::<D, ForwardIndexKey>(device)? {
-            let bytes: &[u8] = &value;
-            if bytes.len() < 2 {
-                return Err(IndexError::BufferTooSmall {
-                    need: 2,
-                    have: bytes.len(),
-                });
+            if value.len() < FORWARD_HEAD_SIZE {
+                return Err(IndexError::BufferTooSmall { need: FORWARD_HEAD_SIZE, have: value.len() });
             }
-            let header = u16::from_le_bytes([bytes[0], bytes[1]]);
-            let total = (header & LEAF_ENTRY_TOTAL_MASK) as usize;
-            let is_spill = (header & LEAF_ENTRY_SPILL_FLAG) != 0;
-            let body = &bytes[2..];
-
-            let packed: Vec<PackedAssertion> = if is_spill {
-                let need = core::mem::size_of::<BlockRef>();
-                if body.len() < need {
-                    return Err(IndexError::BufferTooSmall { need, have: body.len() });
-                }
-                // TODO(INDEX14): the legacy value puts its structs after a u16 header; copied out.
-                let head_ref: BlockRef = bytemuck::pod_read_unaligned(&body[..need]);
-                read_overflow_chain(device, addressing, head_ref, total)?
+            let head: ForwardHead = bytemuck::pod_read_unaligned(&value[..FORWARD_HEAD_SIZE]);
+            let body = &value[FORWARD_HEAD_SIZE..];
+            let arrays = if head.flags & FORWARD_FLAG_OVERFLOW != 0 {
+                read_overflow_chain(device, addressing, &NodePtr::decode(body, 1)?)?
             } else {
-                let need = total * PACKED_ASSERTION_SIZE;
-                if body.len() < need {
-                    return Err(IndexError::BufferTooSmall { need, have: body.len() });
-                }
-                (0..total)
-                    .map(|i| {
-                        let off = i * PACKED_ASSERTION_SIZE;
-                        // TODO(INDEX14): misaligned legacy value body; copied out.
-                        bytemuck::pod_read_unaligned::<PackedAssertion>(
-                            &body[off..off + PACKED_ASSERTION_SIZE],
-                        )
-                    })
-                    .collect()
+                body.to_vec()
             };
-
-            let assertions: Result<Vec<_>, IndexError> =
-                packed.iter().map(|pa| pa.to_logical(terms)).collect();
-            entries.insert(key.oid, assertions?);
+            entries.insert(key.oid, decode_arrays(&head, &arrays)?);
         }
         Ok(Self { entries })
     }
 }
 
-// ---------- ForwardOverflowRegion + chain helpers ----------
+/// The smallest of `widths` (bytes) whose offsets hold `span`.
+fn width_for(span: u64, widths: &[u8]) -> u8 {
+    widths.iter().copied().find(|&width| width == 8 || span < 1 << (8 * u32::from(width))).unwrap_or(8)
+}
 
-/// Per INDEX-DESIGN§2.2: number of `PackedAssertion`s a single overflow region
-/// can hold. With `PackedAssertion = 16 B` and the trailing `next_page`
-/// BlockRef occupying the last 16 B of a 256 KiB region, the body fits
-/// `(262 144 − 64 − 16) / 16 = 16 379` entries.
-pub const FORWARD_OVERFLOW_REGION_CAPACITY: usize = 16_379;
+/// Append `offsets` as `width`-byte little-endian integers, zero-padded to 8 bytes.
+fn push_offsets(out: &mut Vec<u8>, offsets: impl Iterator<Item = u64>, width: u8) {
+    let start = out.len();
+    offsets.for_each(|offset| out.extend_from_slice(&offset.to_le_bytes()[..usize::from(width)]));
+    let used = out.len() - start;
+    out.resize(start + used.next_multiple_of(8), 0);
+}
 
-/// 256 KiB region size.
-pub const FORWARD_OVERFLOW_REGION_SIZE: usize = 256 * 1024;
-/// Byte offset of the trailing `next_page: BlockRef` slot.
-const FORWARD_OVERFLOW_NEXT_PAGE_OFFSET: usize =
-    FORWARD_OVERFLOW_REGION_SIZE - core::mem::size_of::<BlockRef>();
-/// Byte offset of the first `PackedAssertion` entry (right after the 64-B
-/// `BtreeNodeHeader`).
-const FORWARD_OVERFLOW_ENTRIES_OFFSET: usize = 64;
+/// The head (without `flags`) and the arrays of `entry`.
+fn encode_arrays(entry: &ForwardEntry) -> Result<(ForwardHead, Vec<u8>), IndexError> {
+    let tags: Vec<u64> = entry.tags.iter().map(|tag| u64::from(tag.raw())).collect();
+    let terms: Vec<u64> = entry.terms.iter().copied().collect();
+    if tags.len() > usize::from(u16::MAX) || terms.len() > usize::from(u16::MAX) {
+        return Err(IndexError::AssertionCountOverflow { count: tags.len().max(terms.len()) });
+    }
+    let tag_base = tags.first().copied().unwrap_or(0);
+    let other_base = terms.first().copied().unwrap_or(0);
+    let tag_width = width_for(tags.last().map_or(0, |last| last - tag_base), &[1, 2, 4]);
+    let other_width = width_for(terms.last().map_or(0, |last| last - other_base), &[1, 2, 4, 8]);
+    let head = ForwardHead {
+        tag_count: tags.len() as u16,
+        other_count: terms.len() as u16,
+        tag_width,
+        other_width,
+        tag_base: tag_base as u32,
+        other_base,
+        modified_ns: entry.modified_ns,
+        ..ForwardHead::default()
+    };
+    let mut arrays = Vec::new();
+    push_offsets(&mut arrays, tags.iter().map(|tag| tag - tag_base), tag_width);
+    push_offsets(&mut arrays, terms.iter().map(|term| term - other_base), other_width);
+    Ok((head, arrays))
+}
 
-const_assert_eq!(
-    FORWARD_OVERFLOW_REGION_CAPACITY * PACKED_ASSERTION_SIZE
-        + FORWARD_OVERFLOW_ENTRIES_OFFSET
-        + core::mem::size_of::<BlockRef>(),
-    FORWARD_OVERFLOW_REGION_SIZE
-);
+fn decode_arrays(head: &ForwardHead, arrays: &[u8]) -> Result<ForwardEntry, IndexError> {
+    let corrupt = IndexError::CorruptForwardEntry;
+    if ![1, 2, 4].contains(&head.tag_width) || ![1, 2, 4, 8].contains(&head.other_width) {
+        return Err(corrupt("offset width not allowed"));
+    }
+    if head.order_count != 0 || head.annotation_count != 0 {
+        // TODO(INDEX15): order slots. Annotation slots come with relation annotations.
+        return Err(corrupt("order or annotation slots this build does not read"));
+    }
+    let tag_bytes = (usize::from(head.tag_count) * usize::from(head.tag_width)).next_multiple_of(8);
+    let other_bytes = (usize::from(head.other_count) * usize::from(head.other_width)).next_multiple_of(8);
+    if arrays.len() != tag_bytes + other_bytes {
+        return Err(corrupt("array length disagrees with the counts"));
+    }
+    let read = |bytes: &[u8], index: usize, width: u8| {
+        let width = usize::from(width);
+        let mut word = [0u8; 8];
+        word[..width].copy_from_slice(&bytes[index * width..(index + 1) * width]);
+        u64::from_le_bytes(word)
+    };
+    let mut tags = BTreeSet::new();
+    for index in 0..usize::from(head.tag_count) {
+        let tag = u64::from(head.tag_base) + read(arrays, index, head.tag_width);
+        let tag = u32::try_from(tag).map_err(|_| corrupt("tag term at or above 2³²"))?;
+        tags.insert(TagId::new(tag));
+    }
+    let mut terms = BTreeSet::new();
+    for index in 0..usize::from(head.other_count) {
+        let term = head.other_base.checked_add(read(&arrays[tag_bytes..], index, head.other_width));
+        terms.insert(term.ok_or(corrupt("term id overflows"))?);
+    }
+    if tags.len() != usize::from(head.tag_count) || terms.len() != usize::from(head.other_count) {
+        return Err(corrupt("offsets repeat"));
+    }
+    Ok(ForwardEntry { tags, terms, modified_ns: head.modified_ns })
+}
 
-/// Split `packed` into up to
-/// [`FORWARD_OVERFLOW_REGION_CAPACITY`]-sized chunks, write each as a
-/// [`BtreeKind::ForwardOverflow`] region in the overflow area, and chain
-/// them via the trailing `next_page` slot. Returns the head region's
-/// `BlockRef`.
+const REGION_SIZE_LOG2: u8 = 18;
+const REGION_SIZE: u64 = 1 << REGION_SIZE_LOG2;
+const PAGE_BYTES: usize = mimisbrunnr_storage::BLOCK_SIZE;
+
+fn region_params(kind: BtreeKind) -> RegionParams {
+    RegionParams { kind, level: 0, region_size_log2: REGION_SIZE_LOG2, node_seq: 0, created_lsn: 0 }
+}
+
+/// Write `arrays` as a chain of overflow regions in successive area slots,
+/// oldest first; returns the pointer to the newest.
 fn write_overflow_chain<D: BlockDevice>(
     device: &D,
     addressing: DiskAddressing,
     area_offset: u64,
-    cap_regions: usize,
+    area_regions: usize,
     next_slot: &mut usize,
-    packed: &[PackedAssertion],
-) -> Result<BlockRef, IndexError> {
-    debug_assert!(!packed.is_empty());
-    let chunks: Vec<&[PackedAssertion]> =
-        packed.chunks(FORWARD_OVERFLOW_REGION_CAPACITY).collect();
-
-    let needed_end = *next_slot + chunks.len();
-    if needed_end > cap_regions {
-        return Err(IndexError::OverflowAreaExhausted {
-            needed: needed_end,
-            cap: cap_regions,
-        });
+    arrays: &[u8],
+) -> Result<NodePtr, IndexError> {
+    let logical_pages = PageRegion::default_logical_pages(REGION_SIZE_LOG2);
+    let region_bytes = usize::from(logical_pages) * PAGE_BYTES;
+    let mut previous = BlockRef::default();
+    for (index, chunk) in arrays.chunks(region_bytes).enumerate() {
+        if *next_slot >= area_regions {
+            return Err(IndexError::OverflowAreaExhausted { needed: *next_slot + 1, cap: area_regions });
+        }
+        let offset = area_offset + *next_slot as u64 * REGION_SIZE;
+        *next_slot += 1;
+        let header = ForwardOverflowHeader { bytes_used: chunk.len() as u32, _pad: 0, previous };
+        let mut region = PageRegion::create_in_place(
+            device,
+            offset,
+            region_params(BtreeKind::ForwardOverflow),
+            logical_pages,
+            index == 0,
+            bytemuck::bytes_of(&header),
+        )?;
+        let pages: Vec<(u16, mimisbrunnr_storage::page_region::Page)> = chunk
+            .chunks(PAGE_BYTES)
+            .enumerate()
+            .map(|(page_no, bytes)| {
+                let mut page = zeroed_page();
+                bytemuck::cast_slice_mut::<u64, u8>(&mut page[..])[..bytes.len()].copy_from_slice(bytes);
+                (page_no as u16, page)
+            })
+            .collect();
+        let refs: Vec<(u16, &mimisbrunnr_storage::page_region::Page)> =
+            pages.iter().map(|(page_no, page)| (*page_no, page)).collect();
+        region.write_pages(device, 0, &refs)?;
+        previous = BlockRef::from_byte_offset(addressing.disk_id, offset, addressing.bucket_size_log2, 1)?;
     }
-
-    let first_slot = *next_slot;
-    let assigned: Vec<usize> = (first_slot..first_slot + chunks.len()).collect();
-    *next_slot = first_slot + chunks.len();
-
-    // Write tail-first so each region knows its successor's BlockRef.
-    let mut next_link = BlockRef::zeroed();
-    for (chunk_idx, &chunk) in chunks.iter().enumerate().rev() {
-        let slot = assigned[chunk_idx];
-        let byte_offset = area_offset + (slot as u64) * FORWARD_OVERFLOW_REGION_SIZE as u64;
-        write_overflow_region(device, byte_offset, chunk, next_link)?;
-        next_link = block_ref_at(addressing, byte_offset)?;
-    }
-
-    let head_offset = area_offset + (assigned[0] as u64) * FORWARD_OVERFLOW_REGION_SIZE as u64;
-    block_ref_at(addressing, head_offset)
+    Ok(NodePtr::new(&[previous])?)
 }
 
-fn write_overflow_region<D: BlockDevice>(
-    device: &D,
-    byte_offset: u64,
-    entries: &[PackedAssertion],
-    next_page: BlockRef,
-) -> Result<(), IndexError> {
-    debug_assert!(entries.len() <= FORWARD_OVERFLOW_REGION_CAPACITY);
-    let mut buf = vec![0u8; FORWARD_OVERFLOW_REGION_SIZE];
-
-    // Header (64 B): kind = ForwardOverflow, payload_used = len * 16,
-    // positional (sorted_run_count = 0).
-    let mut header =
-        BtreeNodeHeader::new(BtreeKind::ForwardOverflow, 1, 0, REGION_SIZE_LOG2);
-    header.payload_used = (entries.len() * PACKED_ASSERTION_SIZE) as u32;
-    buf[..core::mem::size_of::<BtreeNodeHeader>()].copy_from_slice(header.as_bytes());
-
-    // Entries.
-    for (i, pa) in entries.iter().enumerate() {
-        let off = FORWARD_OVERFLOW_ENTRIES_OFFSET + i * PACKED_ASSERTION_SIZE;
-        buf[off..off + PACKED_ASSERTION_SIZE].copy_from_slice(bytemuck::bytes_of(pa));
-    }
-
-    // Trailing next_page link.
-    buf[FORWARD_OVERFLOW_NEXT_PAGE_OFFSET..]
-        .copy_from_slice(bytemuck::bytes_of(&next_page));
-
-    device.write_at(byte_offset, &buf)?;
-    Ok(())
-}
-
-/// Walk a `ForwardOverflow` chain rooted at `head`, concatenating each
-/// region's live `PackedAssertion` slice. The chain must yield exactly
-/// `expected_total` entries — fewer means truncation, more means the leaf
-/// entry's `total` slot drifted from the chain's `payload_used` sum.
+/// The arrays of the chain whose newest region `newest` names.
 fn read_overflow_chain<D: BlockDevice>(
     device: &D,
     addressing: DiskAddressing,
-    head: BlockRef,
-    expected_total: usize,
-) -> Result<Vec<PackedAssertion>, IndexError> {
-    let mut out: Vec<PackedAssertion> = Vec::with_capacity(expected_total);
-    let mut cur = head;
-    let mut guard = 0usize;
-    while !cur.is_null() {
-        guard += 1;
-        if guard > expected_total / FORWARD_OVERFLOW_REGION_CAPACITY + 2 {
-            return Err(IndexError::CorruptOverflowChain("chain exceeds expected length"));
+    newest: &NodePtr,
+) -> Result<Vec<u8>, IndexError> {
+    let mut chunks = Vec::new();
+    let mut next = Some(newest.copies()[0]);
+    while let Some(block_ref) = next {
+        if chunks.len() > 1 << 16 {
+            return Err(IndexError::CorruptOverflowChain("chain does not end"));
         }
-        let offset = addressing.block_offset(&cur)?;
-        let words = mimisbrunnr_storage::read_aligned(device, offset, FORWARD_OVERFLOW_REGION_SIZE)?;
-        let buf: &[u8] = bytemuck::cast_slice(&words);
-
-        let header = BtreeNodeHeader::parse(buf)?;
-        let header_kind = header.pre.kind;
-        if header_kind != BtreeKind::ForwardOverflow as u16 {
-            return Err(IndexError::CorruptOverflowChain(
-                "non-ForwardOverflow region in chain",
-            ));
+        let region = PageRegion::open(device, block_ref.byte_offset(addressing.bucket_size_log2), BtreeKind::ForwardOverflow)?;
+        if region.kind_header().len() != FORWARD_OVERFLOW_HEADER_SIZE {
+            return Err(IndexError::CorruptOverflowChain("kind header size"));
         }
-        let payload_used = header.payload_used as usize;
-        if !payload_used.is_multiple_of(PACKED_ASSERTION_SIZE) {
-            return Err(IndexError::CorruptOverflowChain(
-                "payload_used not a multiple of PackedAssertion size",
-            ));
+        let header: ForwardOverflowHeader = bytemuck::pod_read_unaligned(region.kind_header());
+        let bytes_used = header.bytes_used as usize;
+        if bytes_used > usize::from(region.logical_pages()) * PAGE_BYTES {
+            return Err(IndexError::CorruptOverflowChain("bytes_used beyond the region's pages"));
         }
-        let live_count = payload_used / PACKED_ASSERTION_SIZE;
-        if live_count > FORWARD_OVERFLOW_REGION_CAPACITY {
-            return Err(IndexError::CorruptOverflowChain(
-                "payload_used exceeds region capacity",
-            ));
+        let mut chunk = Vec::with_capacity(bytes_used);
+        for page_no in 0..bytes_used.div_ceil(PAGE_BYTES) {
+            let page = region.read_page(device, page_no as u16)?;
+            let bytes: &[u8] = bytemuck::cast_slice(&page[..]);
+            chunk.extend_from_slice(&bytes[..(bytes_used - chunk.len()).min(PAGE_BYTES)]);
         }
-        out.extend_from_slice(mimisbrunnr_storage::view_slice::<PackedAssertion>(
-            &buf[FORWARD_OVERFLOW_ENTRIES_OFFSET..],
-            live_count,
-        )?);
-
-        // Read trailing next_page link.
-        cur = *mimisbrunnr_storage::view(&buf[FORWARD_OVERFLOW_NEXT_PAGE_OFFSET..])?;
+        chunks.push(chunk);
+        next = match (region.is_head_of_chain(), header.previous == BlockRef::default()) {
+            (true, true) => None,
+            (false, false) => Some(header.previous),
+            _ => return Err(IndexError::CorruptOverflowChain("head-of-chain flag disagrees with the link")),
+        };
     }
-    if out.len() != expected_total {
-        return Err(IndexError::CorruptOverflowChain(
-            "chain entry count != leaf entry total",
-        ));
-    }
-    Ok(out)
+    Ok(chunks.into_iter().rev().flatten().collect())
 }
 
-/// Construct a `BlockRef` pointing at the 4 KiB block whose byte offset
-/// is `byte_offset`. `generation = 1` is a placeholder until the regions
-/// live in allocated buckets (TODO(ENGINE3)).
-fn block_ref_at(addressing: DiskAddressing, byte_offset: u64) -> Result<BlockRef, IndexError> {
-    Ok(addressing.block_ref(byte_offset, 1)?)
-}
-
-// ---------- ForwardIndexKey (region key) ----------
-
-/// Region key for the forward index: `(oid, snapshot)` per SNAPSHOTS-DESIGN§1.2.
-///
-/// Snapshots are deferred to SNAPSHOT2 so every key written today carries
-/// `snapshot = 0`; the field is on-disk now so the layout doesn't break
-/// when SNAPSHOT2 lands.
+/// Forward index key: `(oid, snapshot)` (SNAPSHOTS-DESIGN§1.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ForwardIndexKey {
     pub oid: u64,
@@ -835,579 +423,105 @@ impl RegionKey for ForwardIndexKey {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use mimisbrunnr_types::{NodeId, Value};
-
-    fn oid(local: u64) -> ObjectId {
-        ObjectId::from_parts(0 as NodeId, local)
-    }
-
-    fn tag(id: u32) -> TagId {
-        TagId::new(id)
-    }
-
-    #[test]
-    fn packed_assertion_size_is_16() {
-        // computed: 1 (kind) + 1 (origin) + 2 (_pad) + 4 (a) + 8 (b) = 16
-        assert_eq!(core::mem::size_of::<PackedAssertion>(), 16);
-    }
-
-    #[test]
-    fn flag_constants_match_spec() {
-        assert_eq!(LEAF_ENTRY_SPILL_FLAG, 1 << 15);
-        assert_eq!(LEAF_ENTRY_TOTAL_MASK, 0x7FFF);
-        assert_eq!(LEAF_ENTRY_INLINE_SPILL_THRESHOLD, 8);
-    }
-
-    #[test]
-    fn packed_assertion_round_trip_tag() {
-        let a = Assertion::Tag(tag(42));
-        let pa = PackedAssertion::from_logical(&a, TagOrigin::Direct, 0);
-        assert_eq!(pa.kind, PACKED_ASSERTION_KIND_TAG);
-        assert_eq!(pa.a, 42);
-        let (back, origin) = pa.to_logical(&TermIndex::new()).unwrap();
-        assert_eq!(back, a);
-        assert_eq!(origin, TagOrigin::Direct);
-    }
-
-    #[test]
-    fn packed_assertion_round_trip_attr() {
-        let v = Value::Text("Aphex".into());
-        let terms = test_terms();
-        let term_id = terms.term_id_of(tag(7), &v).unwrap();
-        let a = Assertion::Attr {
-            key: tag(7),
-            value: v.clone(),
-        };
-        let pa = PackedAssertion::from_logical(&a, TagOrigin::Materialized, term_id);
-        assert_eq!(pa.kind, PACKED_ASSERTION_KIND_ATTR);
-        assert_eq!(pa.a, 7);
-        assert_eq!(pa.b, term_id);
-        assert!(matches!(pa.to_logical(&TermIndex::new()), Err(IndexError::UnknownTerm(id)) if id == term_id));
-        let (back, origin) = pa.to_logical(&terms).unwrap();
-        if let Assertion::Attr { key, value } = back {
-            assert_eq!(key, tag(7));
-            assert_eq!(value, v);
-        } else {
-            panic!("expected Attr");
-        }
-        assert_eq!(origin, TagOrigin::Materialized);
-    }
-
-    #[test]
-    fn packed_assertion_round_trip_relation() {
-        // Use a non-trivial 64-bit oid (top 16 bits = node id, low 48 =
-        // local) to confirm the full target round-trips through `b: u64`.
-        let target = ObjectId::from_u64(0xDEAD_BEEF_CAFE_BABE);
-        let a = Assertion::Relation {
-            predicate: tag(13),
-            target,
-        };
-        let pa = PackedAssertion::from_logical(&a, TagOrigin::Direct, 0);
-        assert_eq!(pa.kind, PACKED_ASSERTION_KIND_RELATION);
-        assert_eq!(pa.a, 13);
-        // Full 64-bit target oid preserved.
-        assert_eq!(pa.b, target.to_u64());
-        let (back, origin) = pa.to_logical(&TermIndex::new()).unwrap();
-        assert_eq!(back, a);
-        assert_eq!(origin, TagOrigin::Direct);
-    }
-
-    #[test]
-    fn packed_assertion_invalid_origin() {
-        let pa = PackedAssertion {
-            kind: PACKED_ASSERTION_KIND_TAG,
-            origin: 99,
-            _pad: 0,
-            a: 1,
-            b: 0,
-        };
-        assert!(matches!(
-            pa.origin(),
-            Err(IndexError::InvalidAssertionOrigin(99))
-        ));
-    }
-
-    fn build_packed_assertion_n(n: usize) -> Vec<PackedAssertion> {
-        (0..n)
-            .map(|i| PackedAssertion {
-                kind: PACKED_ASSERTION_KIND_TAG,
-                origin: PACKED_ASSERTION_ORIGIN_DIRECT,
-                _pad: 0,
-                a: i as u32,
-                b: 0,
-            })
-            .collect()
-    }
-
-    #[test]
-    fn leaf_entry_inline_round_trip_n1() {
-        let le = LeafEntry::inline(100, 1, build_packed_assertion_n(1)).unwrap();
-        let bytes = le.serialise();
-        assert_eq!(bytes.len(), le.serialised_size());
-        let (parsed, used) = LeafEntry::parse(&bytes).unwrap();
-        assert_eq!(used, bytes.len());
-        assert_eq!(parsed, le);
-        assert!(!parsed.is_spill());
-        assert_eq!(parsed.total(), 1);
-    }
-
-    #[test]
-    fn leaf_entry_inline_round_trip_n4() {
-        let le = LeafEntry::inline(101, 7, build_packed_assertion_n(4)).unwrap();
-        let bytes = le.serialise();
-        let (parsed, _) = LeafEntry::parse(&bytes).unwrap();
-        assert_eq!(parsed, le);
-        assert_eq!(parsed.total(), 4);
-    }
-
-    #[test]
-    fn leaf_entry_inline_round_trip_n8() {
-        let le = LeafEntry::inline(102, 0, build_packed_assertion_n(8)).unwrap();
-        let bytes = le.serialise();
-        let (parsed, _) = LeafEntry::parse(&bytes).unwrap();
-        assert_eq!(parsed, le);
-        assert_eq!(parsed.total(), 8);
-    }
-
-    #[test]
-    fn leaf_entry_spill_round_trip() {
-        let blob = BlobRef::new(1, 1234, 5, 4096);
-        let le = LeafEntry::spill(200, 0, 1234, blob).unwrap();
-        let bytes = le.serialise();
-        let (parsed, _) = LeafEntry::parse(&bytes).unwrap();
-        assert_eq!(parsed, le);
-        assert!(parsed.is_spill());
-        assert_eq!(parsed.total(), 1234);
-    }
-
-    #[test]
-    fn forward_index_add_and_query() {
-        let mut fi = ForwardIndex::new();
-        fi.add_assertion(oid(1), Assertion::Tag(tag(10)), TagOrigin::Direct);
-        fi.add_assertion(oid(1), Assertion::Tag(tag(20)), TagOrigin::Materialized);
-        assert_eq!(fi.assertions_of(oid(1)).len(), 2);
-        assert_eq!(fi.direct_tags(oid(1)), vec![tag(10)]);
-        assert_eq!(fi.materialized_tags(oid(1)), vec![tag(20)]);
-    }
-
-    #[test]
-    fn forward_index_would_spill_at_threshold_plus_one() {
-        // INDEX-DESIGN§2.2: spill kicks in for >8 assertions.
-        let mut fi = ForwardIndex::new();
-        for i in 0..LEAF_ENTRY_INLINE_SPILL_THRESHOLD as u32 {
-            fi.add_assertion(oid(1), Assertion::Tag(tag(i)), TagOrigin::Direct);
-        }
-        assert!(!fi.would_spill(oid(1)));
-        // 9th assertion crosses the threshold.
-        fi.add_assertion(oid(1), Assertion::Tag(tag(99)), TagOrigin::Direct);
-        assert!(fi.would_spill(oid(1)));
-    }
-
-    #[test]
-    fn forward_index_cbor_round_trip() {
-        let mut fi = ForwardIndex::new();
-        fi.add_assertion(oid(1), Assertion::Tag(tag(10)), TagOrigin::Direct);
-        fi.add_assertion(
-            oid(2),
-            Assertion::Attr {
-                key: tag(5),
-                value: Value::Int(42),
-            },
-            TagOrigin::Materialized,
-        );
-        // Direct ciborium round-trip — the helper layer was removed in R0.5.
-        let mut bytes = Vec::new();
-        ciborium::ser::into_writer(&fi, &mut bytes).unwrap();
-        let back: ForwardIndex = ciborium::de::from_reader(bytes.as_slice()).unwrap();
-        assert_eq!(back.assertions_of(oid(1)).len(), 1);
-        assert_eq!(back.assertions_of(oid(2)).len(), 1);
-    }
-
-    #[test]
-    fn forward_index_iter_yields_all_pairs() {
-        let mut fi = ForwardIndex::new();
-        fi.add_assertion(oid(1), Assertion::Tag(tag(10)), TagOrigin::Direct);
-        fi.add_assertion(oid(1), Assertion::Tag(tag(11)), TagOrigin::Direct);
-        fi.add_assertion(oid(2), Assertion::Tag(tag(20)), TagOrigin::Direct);
-        fi.add_assertion(oid(2), Assertion::Tag(tag(21)), TagOrigin::Materialized);
-        fi.add_assertion(oid(3), Assertion::Tag(tag(30)), TagOrigin::Direct);
-        fi.add_assertion(oid(3), Assertion::Tag(tag(31)), TagOrigin::Materialized);
-
-        let mut total_pairs = 0usize;
-        let mut seen_oids = std::collections::HashSet::new();
-        for (o, asserts) in fi.iter() {
-            seen_oids.insert(o.to_u64());
-            total_pairs += asserts.len();
-        }
-        assert_eq!(total_pairs, 6);
-        assert_eq!(seen_oids.len(), 3);
-        assert!(seen_oids.contains(&oid(1).to_u64()));
-        assert!(seen_oids.contains(&oid(2).to_u64()));
-        assert!(seen_oids.contains(&oid(3).to_u64()));
-    }
-
-    #[test]
-    fn forward_index_remove_assertion_and_object() {
-        let mut fi = ForwardIndex::new();
-        fi.add_assertion(oid(1), Assertion::Tag(tag(10)), TagOrigin::Direct);
-        fi.add_assertion(oid(1), Assertion::Tag(tag(20)), TagOrigin::Direct);
-        assert!(fi.remove_assertion(oid(1), &Assertion::Tag(tag(10))));
-        assert_eq!(fi.assertions_of(oid(1)).len(), 1);
-        let removed = fi.remove_object(oid(1));
-        assert_eq!(removed.len(), 1);
-        assert_eq!(fi.object_count(), 0);
-    }
-
-    // ----- B+ tree region round-trip (native path) -----
-
     use mimisbrunnr_storage::FileBlockDevice;
     use tempfile::TempDir;
 
-    // Test layout: directory at offset 0 (256 KiB BTREE-DESIGN§1 region); overflow
-    // area starts at 256 KiB with capacity for 8 regions (2 MiB worth).
-    // Device is 8 MiB, comfortably more than the layout needs.
-    const TEST_DIR_OFFSET: u64 = 0;
-    const TEST_OVERFLOW_AREA_OFFSET: u64 = 256 * 1024;
-    const TEST_OVERFLOW_AREA_REGIONS: usize = 8;
+    use super::*;
 
-    fn fresh_device() -> (TempDir, FileBlockDevice) {
+    const ADDRESSING: DiskAddressing = DiskAddressing { disk_id: 0, bucket_size_log2: 20 };
+    const DIR_OFFSET: u64 = 0;
+    const OVERFLOW_AREA: u64 = 1 << 20;
+
+    fn oid(local: u64) -> ObjectId {
+        ObjectId::from_parts(0, local)
+    }
+
+    fn device(dir: &TempDir) -> FileBlockDevice {
+        FileBlockDevice::open(&dir.path().join("forward.img"), 8 << 20).unwrap()
+    }
+
+    fn flush_and_load(index: &ForwardIndex) -> (usize, ForwardIndex) {
         let dir = TempDir::new().unwrap();
-        let path = dir.path().join("forward_index.bin");
-        // 8 MiB — directory (256 KiB) + overflow area (2 MiB) + margin.
-        let dev = FileBlockDevice::open(&path, 8 << 20).unwrap();
-        (dir, dev)
-    }
-
-    /// Disk 0 with 1 MiB buckets: the overflow regions are quarters of buckets.
-    const TEST_ADDRESSING: DiskAddressing = DiskAddressing {
-        disk_id: 0,
-        bucket_size_log2: 20,
-    };
-
-    /// Every attribute value the tests below assert, interned in a fixed order.
-    fn test_terms() -> TermIndex {
-        let mut terms = TermIndex::new();
-        terms.intern(tag(5), &Value::Int(42)).unwrap();
-        terms.intern(tag(7), &Value::Text("Aphex".into())).unwrap();
-        for i in 0u32..50 {
-            terms.intern(tag(i + 1000), &Value::Int(i64::from(i) * 7)).unwrap();
-        }
-        terms
-    }
-
-    fn flush(idx: &ForwardIndex, dev: &FileBlockDevice) -> Result<usize, IndexError> {
-        idx.flush_to_region(
-            dev,
-            TEST_ADDRESSING,
-            TEST_DIR_OFFSET,
-            TEST_OVERFLOW_AREA_OFFSET,
-            TEST_OVERFLOW_AREA_REGIONS,
-            &test_terms(),
-        )
-    }
-
-    fn load(dev: &FileBlockDevice) -> Result<ForwardIndex, IndexError> {
-        ForwardIndex::load_from_region(dev, TEST_ADDRESSING, TEST_DIR_OFFSET, &test_terms())
+        let device = device(&dir);
+        let regions = index.flush_to_region(&device, ADDRESSING, DIR_OFFSET, OVERFLOW_AREA, 4).unwrap();
+        (regions, ForwardIndex::load_from_region(&device, ADDRESSING, DIR_OFFSET).unwrap())
     }
 
     #[test]
-    fn an_attribute_value_without_a_term_fails_the_flush() {
-        let (_dir, dev) = fresh_device();
-        let mut fi = ForwardIndex::new();
-        fi.add_assertion(oid(1), Assertion::Attr { key: tag(5), value: Value::Int(43) }, TagOrigin::Direct);
-        assert!(matches!(flush(&fi, &dev), Err(IndexError::UninternedValue(key)) if key == tag(5)));
-    }
-
-    #[test]
-    fn forward_region_round_trip_empty_returns_default() {
-        let (_dir, dev) = fresh_device();
-        let idx = load(&dev).unwrap();
-        assert_eq!(idx.object_count(), 0);
-    }
-
-    #[test]
-    fn forward_region_round_trip_inline_only() {
-        let (_dir, dev) = fresh_device();
-        let mut fi = ForwardIndex::new();
-        fi.add_assertion(oid(1), Assertion::Tag(tag(10)), TagOrigin::Direct);
-        fi.add_assertion(oid(1), Assertion::Tag(tag(11)), TagOrigin::Materialized);
-        fi.add_assertion(
-            oid(2),
-            Assertion::Attr {
-                key: tag(7),
-                value: Value::Text("Aphex".into()),
-            },
-            TagOrigin::Direct,
-        );
-        fi.add_assertion(
-            oid(3),
-            Assertion::Relation {
-                predicate: tag(99),
-                target: oid(42),
-            },
-            TagOrigin::Direct,
-        );
-
-        let pages = flush(&fi, &dev).unwrap();
-        assert_eq!(pages, 0, "no spills for inline-only fixture");
-        let back = load(&dev).unwrap();
-
-        assert_eq!(back.object_count(), 3);
-        let a1 = back.assertions_of(oid(1));
-        assert_eq!(a1.len(), 2);
-        assert_eq!(back.direct_tags(oid(1)), vec![tag(10)]);
-        assert_eq!(back.materialized_tags(oid(1)), vec![tag(11)]);
-        let a2 = back.assertions_of(oid(2));
-        assert_eq!(a2.len(), 1);
-        assert_eq!(a2[0].0, Assertion::Attr { key: tag(7), value: Value::Text("Aphex".into()) });
-        let a3 = back.assertions_of(oid(3));
-        assert_eq!(a3.len(), 1);
-        // Relation target should round-trip exactly (b: u64 carries the
-        // full ObjectId).
-        if let Assertion::Relation { predicate, target } = &a3[0].0 {
-            assert_eq!(*predicate, tag(99));
-            assert_eq!(*target, oid(42));
-        } else {
-            panic!("expected Relation");
-        }
-    }
-
-    #[test]
-    fn forward_region_round_trip_single_object() {
-        // A single-entry run: one value, so the run stores it as a fixed
-        // value of that length.
-        let (_dir, dev) = fresh_device();
-        let mut fi = ForwardIndex::new();
-        fi.add_assertion(oid(7), Assertion::Tag(tag(700)), TagOrigin::Direct);
-        let pages = flush(&fi, &dev).unwrap();
-        assert_eq!(pages, 0);
-        let back = load(&dev).unwrap();
-        assert_eq!(back.object_count(), 1);
-        assert_eq!(back.direct_tags(oid(7)), vec![tag(700)]);
-    }
-
-    #[test]
-    fn forward_region_round_trip_with_spill() {
-        // 9 assertions for a single object → spills to one overflow region.
-        let (_dir, dev) = fresh_device();
-        let mut fi = ForwardIndex::new();
-        for i in 0u32..9 {
-            fi.add_assertion(oid(1), Assertion::Tag(tag(i)), TagOrigin::Direct);
-        }
-        let pages = flush(&fi, &dev).unwrap();
-        assert_eq!(pages, 1, "exactly one overflow region for 9 assertions");
-        let back = load(&dev).unwrap();
-        assert_eq!(back.assertions_of(oid(1)).len(), 9);
-        for i in 0u32..9 {
-            assert!(
-                back.assertions_of(oid(1))
-                    .iter()
-                    .any(|(a, _)| matches!(a, Assertion::Tag(t) if t.raw() == i)),
-                "tag {i} missing after spill round-trip",
-            );
-        }
-    }
-
-    #[test]
-    fn forward_region_round_trip_multi_region_chain() {
-        // Forces > FORWARD_OVERFLOW_REGION_CAPACITY assertions for one
-        // object so the overflow chain spans multiple regions.
-        let (_dir, dev) = fresh_device();
-        let mut fi = ForwardIndex::new();
-        let n = FORWARD_OVERFLOW_REGION_CAPACITY + 5;
-        for i in 0u64..n as u64 {
-            fi.add_assertion(
-                oid(1),
-                Assertion::Relation {
-                    predicate: tag(1),
-                    target: oid(i),
-                },
-                TagOrigin::Direct,
-            );
-        }
-        let pages = flush(&fi, &dev).unwrap();
-        assert_eq!(pages, 2, "two overflow regions for the chain");
-        let back = load(&dev).unwrap();
-        assert_eq!(back.assertions_of(oid(1)).len(), n);
-        // Spot-check first / last targets round-tripped via `b: u64`.
-        let asserts = back.assertions_of(oid(1));
-        let last_target = asserts.last().unwrap();
-        if let (Assertion::Relation { target, .. }, _) = last_target {
-            assert_eq!(target.to_u64(), oid(n as u64 - 1).to_u64());
-        } else {
-            panic!("expected Relation");
-        }
-    }
-
-    #[test]
-    fn forward_region_overwrite_replaces_state() {
-        let (_dir, dev) = fresh_device();
-        let mut first = ForwardIndex::new();
-        first.add_assertion(oid(1), Assertion::Tag(tag(10)), TagOrigin::Direct);
-        first.add_assertion(oid(2), Assertion::Tag(tag(20)), TagOrigin::Direct);
-        flush(&first, &dev).unwrap();
-
-        let mut second = ForwardIndex::new();
-        second.add_assertion(oid(9), Assertion::Tag(tag(900)), TagOrigin::Direct);
-        flush(&second, &dev).unwrap();
-
-        let back = load(&dev).unwrap();
-        assert_eq!(back.object_count(), 1);
-        assert_eq!(back.direct_tags(oid(9)), vec![tag(900)]);
-        assert!(back.assertions_of(oid(1)).is_empty());
-    }
-
-    #[test]
-    fn forward_region_kind_mismatch_detected() {
-        // Writing as Forward then opening as a different BtreeKind must
-        // fail, and loading a region of another kind must fail too.
-        let (_dir, dev) = fresh_device();
-        let mut fi = ForwardIndex::new();
-        fi.add_assertion(oid(1), Assertion::Tag(tag(10)), TagOrigin::Direct);
-        flush(&fi, &dev).unwrap();
-        let err = Region::open(&dev, TEST_DIR_OFFSET, BtreeKind::TermTable).err();
-        assert!(matches!(
-            err,
-            Some(StorageError::RegionKindMismatch { expected: 7, actual: 4 })
-        ));
-        mimisbrunnr_storage::FreespaceLru::new()
-            .flush_to_region(&dev, TEST_DIR_OFFSET)
-            .unwrap();
-        let err = load(&dev).err();
-        assert!(matches!(
-            err,
-            Some(IndexError::Storage(StorageError::RegionKindMismatch { expected: 4, actual: 13 }))
-        ));
-    }
-
-    #[test]
-    fn forward_region_round_trip_flushed_empty_index() {
-        let (_dir, dev) = fresh_device();
-        let pages = flush(&ForwardIndex::new(), &dev).unwrap();
-        assert_eq!(pages, 0);
-        let back = load(&dev).unwrap();
-        assert_eq!(back.object_count(), 0);
-    }
-
-    #[test]
-    fn forward_region_round_trip_50_objects() {
-        let (_dir, dev) = fresh_device();
-        let mut fi = ForwardIndex::new();
-        for i in 0u64..50 {
-            fi.add_assertion(oid(i), Assertion::Tag(tag(i as u32)), TagOrigin::Direct);
-            fi.add_assertion(
-                oid(i),
-                Assertion::Attr {
-                    key: tag(i as u32 + 1000),
-                    value: Value::Int(i as i64 * 7),
-                },
-                TagOrigin::Materialized,
-            );
-        }
-        flush(&fi, &dev).unwrap();
-        let back = load(&dev).unwrap();
-        assert_eq!(back.object_count(), 50);
-        for i in 0u64..50 {
-            assert_eq!(back.assertions_of(oid(i)).len(), 2);
-        }
-    }
-
-    #[test]
-    fn inline_threshold_boundary() {
-        // At exactly LEAF_ENTRY_INLINE_SPILL_THRESHOLD assertions we
-        // remain inline (no spill); at +1 we cross into spill territory.
-        let (_dir, dev) = fresh_device();
-        let mut fi = ForwardIndex::new();
-        for i in 0u32..LEAF_ENTRY_INLINE_SPILL_THRESHOLD as u32 {
-            fi.add_assertion(oid(1), Assertion::Tag(tag(i)), TagOrigin::Direct);
-        }
-        let pages = flush(&fi, &dev).unwrap();
-        assert_eq!(pages, 0, "exactly threshold → no spill");
-
-        let mut fi2 = ForwardIndex::new();
-        for i in 0u32..(LEAF_ENTRY_INLINE_SPILL_THRESHOLD + 1) as u32 {
-            fi2.add_assertion(oid(1), Assertion::Tag(tag(i)), TagOrigin::Direct);
-        }
-        let pages = flush(&fi2, &dev).unwrap();
-        assert_eq!(pages, 1, "threshold + 1 → spill to one region");
-    }
-
-    #[test]
-    fn on_disk_directory_stores_variable_value_tails() {
-        // Objects with different assertion counts give value tails of
-        // different lengths in one run; a spilled object's tail is the
-        // 2-byte header plus the 16-byte head BlockRef.
-        let (_dir, dev) = fresh_device();
-        let mut fi = ForwardIndex::new();
-        fi.add_assertion(oid(1), Assertion::Tag(tag(10)), TagOrigin::Direct);
-        for i in 0u32..3 {
-            fi.add_assertion(oid(2), Assertion::Tag(tag(i)), TagOrigin::Direct);
-        }
-        for i in 0u32..9 {
-            fi.add_assertion(oid(3), Assertion::Tag(tag(i)), TagOrigin::Direct);
-        }
-        flush(&fi, &dev).unwrap();
-
-        let region = Region::open(&dev, TEST_DIR_OFFSET, BtreeKind::Forward).unwrap();
-        assert_eq!(region.run_count(), 1);
-        let tail_len = |object: u64| {
-            let key = ForwardIndexKey { oid: oid(object).to_u64(), snapshot: 0 };
-            region.lookup(&dev, &key).unwrap().unwrap().as_bytes().len()
+    fn the_example_object_encodes_in_64_bytes() {
+        // 12 tags within a few thousand of each other, 3 attributes.
+        let entry = ForwardEntry {
+            tags: [17, 40, 41, 300, 512, 900, 1200, 1800, 2047, 2500, 3100, 3999].map(TagId::new).into(),
+            terms: [(1 << 32) + 5, (1 << 32) + 6, (1 << 32) + 4000].into(),
+            modified_ns: 1_700_000_000,
         };
-        assert_eq!(tail_len(1), 2 + PACKED_ASSERTION_SIZE);
-        assert_eq!(tail_len(2), 2 + 3 * PACKED_ASSERTION_SIZE);
-        assert_eq!(tail_len(3), 2 + core::mem::size_of::<BlockRef>());
-        let spilled = ForwardIndexKey { oid: oid(3).to_u64(), snapshot: 0 };
-        let tail = region.lookup(&dev, &spilled).unwrap().unwrap();
-        let header = u16::from_le_bytes([tail.as_bytes()[0], tail.as_bytes()[1]]);
-        assert_eq!(header, 9 | LEAF_ENTRY_SPILL_FLAG);
+        let (head, arrays) = encode_arrays(&entry).unwrap();
+        assert_eq!(FORWARD_HEAD_SIZE + arrays.len(), 64);
+        assert_eq!((head.tag_width, head.other_width), (2, 2));
+        assert_eq!(decode_arrays(&head, &arrays).unwrap(), entry);
     }
 
     #[test]
-    fn corrupt_chain_detected() {
-        use mimisbrunnr_storage::BlockDevice;
-        let (_dir, dev) = fresh_device();
-        let mut fi = ForwardIndex::new();
-        for i in 0u32..9 {
-            fi.add_assertion(oid(1), Assertion::Tag(tag(i)), TagOrigin::Direct);
-        }
-        flush(&fi, &dev).unwrap();
-
-        // Stomp the head overflow region's BtreeNodeHeader magic so the
-        // chain reader errors.
-        let zero = [0u8; 8];
-        dev.write_at(TEST_OVERFLOW_AREA_OFFSET, &zero).unwrap();
-        let err = load(&dev).unwrap_err();
-        assert!(matches!(
-            err,
-            IndexError::Storage(_)
-                | IndexError::CorruptOverflowChain(_)
-                | IndexError::BufferTooSmall { .. }
-        ));
+    fn the_head_has_fixed_bytes() {
+        let entry = ForwardEntry { tags: [TagId::new(7), TagId::new(9)].into(), terms: [(1 << 32) + 1].into(), modified_ns: 5 };
+        let (head, arrays) = encode_arrays(&entry).unwrap();
+        let mut expected = vec![2, 0, 1, 0, 1, 1, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(bytemuck::bytes_of(&head), expected.as_slice());
+        expected.clear();
+        expected.extend_from_slice(&[0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(arrays, expected);
     }
 
     #[test]
-    fn overflow_area_exhausted_errors() {
-        let (_dir, dev) = fresh_device();
-        let mut fi = ForwardIndex::new();
-        // Need TEST_OVERFLOW_AREA_REGIONS + 1 objects each carrying > 8
-        // assertions so each spills to its own region.
-        for o in 0u64..(TEST_OVERFLOW_AREA_REGIONS as u64 + 1) {
-            for i in 0u32..9 {
-                fi.add_assertion(oid(o), Assertion::Tag(tag(i)), TagOrigin::Direct);
-            }
+    fn entries_round_trip_and_a_3000_term_object_goes_through_overflow() {
+        let mut index = ForwardIndex::new();
+        index.add_tag(oid(1), TagId::new(3), 10);
+        index.add_term(oid(1), (1 << 32) + 9, 11);
+        index.add_tag(oid(2), TagId::new(u32::MAX), 12);
+        for term in 0..3_000u64 {
+            index.add_term(oid(3), (1 << 32) + term * 1_000_003, 13);
         }
-        let err = fi
-            .flush_to_region(
-                &dev,
-                TEST_ADDRESSING,
-                TEST_DIR_OFFSET,
-                TEST_OVERFLOW_AREA_OFFSET,
-                TEST_OVERFLOW_AREA_REGIONS,
-                &test_terms(),
-            )
-            .unwrap_err();
-        assert!(matches!(err, IndexError::OverflowAreaExhausted { .. }));
+        for tag in 0..100u32 {
+            index.add_tag(oid(3), TagId::new(tag * 40_000), 14);
+        }
+        let (regions, back) = flush_and_load(&index);
+        assert_eq!(regions, 1, "the 3 000-term object spills");
+        assert_eq!(back, index);
+    }
+
+    #[test]
+    fn an_overflow_spanning_two_regions_reads_back_in_order() {
+        let mut index = ForwardIndex::new();
+        // 30 000 terms × 8 bytes = 240 000 bytes, beyond one region's 196 608.
+        for term in 0..30_000u64 {
+            index.add_term(oid(1), (1 << 32) + term * (1 << 33), 1);
+        }
+        let (regions, back) = flush_and_load(&index);
+        assert_eq!(regions, 2);
+        assert_eq!(back, index);
+    }
+
+    #[test]
+    fn malformed_entries_are_defined_errors() {
+        let entry = ForwardEntry { tags: [TagId::new(1)].into(), ..ForwardEntry::default() };
+        let (mut head, arrays) = encode_arrays(&entry).unwrap();
+        head.tag_width = 3;
+        assert!(matches!(decode_arrays(&head, &arrays), Err(IndexError::CorruptForwardEntry(_))));
+        head.tag_width = 1;
+        head.tag_count = 2;
+        let doubled = [1u8, 1, 0, 0, 0, 0, 0, 0];
+        assert!(matches!(decode_arrays(&head, &doubled), Err(IndexError::CorruptForwardEntry("offsets repeat"))));
+        head.tag_count = 9;
+        assert!(matches!(decode_arrays(&head, &arrays), Err(IndexError::CorruptForwardEntry(_))));
+    }
+
+    #[test]
+    fn modified_ns_moves_only_on_a_change() {
+        let mut index = ForwardIndex::new();
+        assert!(index.add_tag(oid(1), TagId::new(1), 10));
+        assert!(!index.add_tag(oid(1), TagId::new(1), 20));
+        assert_eq!(index.entry(oid(1)).unwrap().modified_ns, 10);
+        assert!(index.remove_tag(oid(1), TagId::new(1), 30));
+        assert_eq!(index.entry(oid(1)).unwrap().modified_ns, 30);
     }
 }

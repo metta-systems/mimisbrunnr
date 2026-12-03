@@ -10,7 +10,7 @@ use mimisbrunnr_index::{ChunkIndex, ForwardIndex, TermIndex};
 use mimisbrunnr_meta::{
     BackpointerTable, LocationTable, OBJECT_RECORD_SIZE, ObjectRecord, ObjectTable,
 };
-use mimisbrunnr_ontology::{InstallResult, OntologyModule, OntologyState};
+use mimisbrunnr_ontology::{ClosureTables, InstallResult, OntologyModule, OntologyState};
 use mimisbrunnr_query::QueryExecutor;
 use mimisbrunnr_storage::{BucketAllocTable, FreespaceLru};
 use mimisbrunnr_transform::{TransformPipeline, TransformResult};
@@ -67,6 +67,9 @@ pub struct Engine {
     pub terms: TermIndex,
     pub chunk_index: ChunkIndex,
     pub ontology: OntologyState,
+    /// Closure tables of the ontology's rules (INDEX-DESIGN§2.4); derived,
+    /// rebuilt at mount and when the rules change.
+    pub closures: ClosureTables,
     pub subscriptions: SubscriptionEngine,
     pub unix_paths: PathProjection,
     pub oplog: OpLog,
@@ -106,6 +109,7 @@ impl Engine {
             terms: TermIndex::new(),
             chunk_index: ChunkIndex::new(),
             ontology: OntologyState::new(),
+            closures: ClosureTables::default(),
             subscriptions: SubscriptionEngine::new(),
             unix_paths: PathProjection::new(),
             oplog: OpLog::new(DEFAULT_OPLOG_CAPACITY),
@@ -176,64 +180,128 @@ impl Engine {
         Ok(())
     }
 
-    /// Drop `oid` from the postings of every tag and attribute term its
-    /// forward entry lists.
+    // ----------------------------------------------------------------------
+    // Direct terms and the postings they imply (INDEX-DESIGN§2.4).
+    // ----------------------------------------------------------------------
+
+    /// The tags `oid` has: its direct tags and everything they imply.
+    fn tag_closure(&self, oid: ObjectId) -> std::collections::BTreeSet<TagId> {
+        self.closures.closure(self.forward_index.direct_tags(oid))
+    }
+
+    /// Add direct tag `tag` and post the tags it newly brings. Returns
+    /// whether it was new.
+    fn apply_add_tag(&mut self, oid: ObjectId, tag: TagId, modified_ns: i64) -> bool {
+        let before = self.tag_closure(oid);
+        if !self.forward_index.add_tag(oid, tag, modified_ns) {
+            return false;
+        }
+        let gained: Vec<TagId> = self.tag_closure(oid).difference(&before).copied().collect();
+        for gained_tag in gained {
+            self.terms.add_tag_member(gained_tag, oid);
+        }
+        true
+    }
+
+    /// Remove direct tag `tag` and unpost the tags no remaining direct tag
+    /// implies. Returns whether it was direct.
+    fn apply_remove_tag(&mut self, oid: ObjectId, tag: TagId, modified_ns: i64) -> bool {
+        let before = self.tag_closure(oid);
+        if !self.forward_index.remove_tag(oid, tag, modified_ns) {
+            return false;
+        }
+        let lost: Vec<TagId> = before.difference(&self.tag_closure(oid)).copied().collect();
+        for lost_tag in lost {
+            self.terms.remove_tag_member(lost_tag, oid);
+        }
+        true
+    }
+
+    /// Add direct attribute or relation term `term_id` and its posting.
+    fn apply_add_term(&mut self, oid: ObjectId, term_id: u64, modified_ns: i64) -> Result<bool, EngineError> {
+        if !self.forward_index.add_term(oid, term_id, modified_ns) {
+            return Ok(false);
+        }
+        self.terms.add_posting(term_id, oid)?;
+        Ok(true)
+    }
+
+    /// Remove direct attribute or relation term `term_id` and its posting.
+    fn apply_remove_term(&mut self, oid: ObjectId, term_id: u64, modified_ns: i64) -> bool {
+        let removed = self.forward_index.remove_term(oid, term_id, modified_ns);
+        if removed {
+            self.terms.remove_posting(term_id, oid);
+        }
+        removed
+    }
+
+    /// Drop `oid` from the postings of every term of its closure.
     fn remove_postings(&mut self, oid: ObjectId) {
-        for (assertion, _origin) in self.forward_index.assertions_of(oid) {
-            match assertion {
-                Assertion::Tag(tag) => {
-                    self.terms.remove_tag_member(*tag, oid);
-                }
-                Assertion::Attr { key, value } => {
-                    if let Some(term_id) = self.terms.term_id_of(*key, value) {
-                        self.terms.remove_posting(term_id, oid);
-                    }
-                }
-                Assertion::Relation { .. } => {}
-            }
+        let tags = self.tag_closure(oid);
+        let terms: Vec<u64> = self.forward_index.entry(oid).map(|entry| entry.terms.iter().copied().collect()).unwrap_or_default();
+        for tag in tags {
+            self.terms.remove_tag_member(tag, oid);
+        }
+        for term_id in terms {
+            self.terms.remove_posting(term_id, oid);
         }
     }
 
-    /// Add a Direct tag and apply the ontology's implication closure as
-    /// Materialized tags.
+    /// Rebuild the closure tables from the ontology's rules.
+    pub fn refresh_closures(&mut self) {
+        self.closures = ClosureTables::build(&self.ontology.dag);
+    }
+
+    /// Settle replayed ontology records and, when that rebuilt the ontology,
+    /// what depends on it.
+    pub(crate) fn settle_ontology(&mut self) -> Result<(), EngineError> {
+        let epoch = self.ontology.rules_epoch;
+        self.ontology.settle()?;
+        if self.ontology.rules_epoch != epoch {
+            self.refresh_closures();
+            self.subscriptions.refresh_ontology_links(&self.ontology);
+        }
+        Ok(())
+    }
+
+    /// Everything `oid` asserts, for display: direct tags, the tags they
+    /// imply (`Materialized`), attributes and relations.
+    pub fn assertions_of(&self, oid: ObjectId) -> Vec<(Assertion, TagOrigin)> {
+        let Some(entry) = self.forward_index.entry(oid) else {
+            return Vec::new();
+        };
+        let mut assertions: Vec<(Assertion, TagOrigin)> = self
+            .tag_closure(oid)
+            .into_iter()
+            .map(|tag| {
+                let origin = if entry.tags.contains(&tag) { TagOrigin::Direct } else { TagOrigin::Materialized };
+                (Assertion::Tag(tag), origin)
+            })
+            .collect();
+        for term_id in &entry.terms {
+            if let Some((key, value)) = self.terms.term(*term_id) {
+                assertions.push((Assertion::Attr { key, value: value.clone() }, TagOrigin::Direct));
+            } else if let Some((predicate, target)) = self.terms.relation(*term_id) {
+                assertions.push((Assertion::Relation { predicate, target }, TagOrigin::Direct));
+            }
+        }
+        assertions
+    }
+
+    /// Add direct tag `tag`; the tags it implies are posted with it.
     pub fn add_tag(&mut self, oid: ObjectId, tag: TagId) -> Result<(), EngineError> {
         let raw = oid.to_u64();
         if self.object_table.get(raw).is_none() {
             return Err(EngineError::ObjectNotFound(oid));
         }
         let ts = self.clock.now();
-        let closure = self.ontology.materialise(&[tag]);
-        let closure_count = closure.len() as u16;
-
-        // Insert all closure tags. The original `tag` carries Direct; every
-        // other closure member is Materialized.
-        for closure_tag in &closure {
-            let origin = if *closure_tag == tag {
-                TagOrigin::Direct
-            } else {
-                TagOrigin::Materialized
-            };
-            // Forward index: skip duplicates (HasTag idempotent).
-            let already = self
-                .forward_index
-                .assertions_of(oid)
-                .iter()
-                .any(|(a, _)| matches!(a, Assertion::Tag(t) if *t == *closure_tag));
-            if !already {
-                self.forward_index
-                    .add_assertion(oid, Assertion::Tag(*closure_tag), origin);
-                self.terms.add_tag_member(*closure_tag, oid);
-            }
-        }
-        // Watch hook only for the Direct tag — materialised tags are
-        // recoverable from ontology + direct tag, so a separate hook would
-        // double-fire.
+        let added = self.apply_add_tag(oid, tag, ts.physical_ns);
+        // Watch hook only for the direct tag: implied tags follow from it.
         self.subscriptions
             .on_tag_added(oid, tag, 0, ts.physical_ns);
 
-        // ObjectRecord bookkeeping.
-        if let Some(rec) = self.object_table.get_mut(raw) {
-            rec.tag_count = rec.tag_count.saturating_add(closure_count);
+        if added && let Some(rec) = self.object_table.get_mut(raw) {
+            rec.tag_count = rec.tag_count.saturating_add(1);
             rec.modified_ns = ts.physical_ns;
         }
 
@@ -241,52 +309,17 @@ impl Engine {
         Ok(())
     }
 
-    /// Remove a tag. **Semantics**: removing a Direct tag also removes the
-    /// Materialized tags that this Direct tag *uniquely* sourced — i.e. any
-    /// implied tag that no other Direct tag still implies stays gone, others
-    /// stay. Removing a Materialized tag directly is allowed but only
-    /// removes that single edge (it may reappear after another `add_tag`).
+    /// Remove direct tag `tag`. Tags it implied stay while another direct tag
+    /// implies them; a tag the object has only by implication is not removed.
     pub fn remove_tag(&mut self, oid: ObjectId, tag: TagId) -> Result<(), EngineError> {
         let raw = oid.to_u64();
         if self.object_table.get(raw).is_none() {
             return Err(EngineError::ObjectNotFound(oid));
         }
         let ts = self.clock.now();
-
-        let was_direct = self
-            .forward_index
-            .assertions_of(oid)
-            .iter()
-            .any(|(a, o)| matches!(a, Assertion::Tag(t) if *t == tag) && *o == TagOrigin::Direct);
-
-        if self
-            .forward_index
-            .remove_assertion(oid, &Assertion::Tag(tag))
+        if self.apply_remove_tag(oid, tag, ts.physical_ns)
+            && let Some(rec) = self.object_table.get_mut(raw)
         {
-            self.terms.remove_tag_member(tag, oid);
-        }
-
-        if was_direct {
-            let surviving_direct: Vec<TagId> = self.forward_index.direct_tags(oid);
-            let mut still_implied = std::collections::BTreeSet::new();
-            for t in &surviving_direct {
-                for c in self.ontology.materialise(&[*t]) {
-                    still_implied.insert(c);
-                }
-            }
-            let materialized_now: Vec<TagId> = self.forward_index.materialized_tags(oid);
-            for m in materialized_now {
-                if !still_implied.contains(&m)
-                    && self
-                        .forward_index
-                        .remove_assertion(oid, &Assertion::Tag(m))
-                {
-                    self.terms.remove_tag_member(m, oid);
-                }
-            }
-        }
-
-        if let Some(rec) = self.object_table.get_mut(raw) {
             rec.tag_count = rec.tag_count.saturating_sub(1);
             rec.modified_ns = ts.physical_ns;
         }
@@ -297,8 +330,7 @@ impl Engine {
         Ok(())
     }
 
-    /// Set / overwrite an attribute. Updates kv-index and range-index, and
-    /// records a forward-index `Attr` assertion (Direct origin).
+    /// Add the attribute `(key, value)` as a direct term.
     pub fn set_attr(
         &mut self,
         oid: ObjectId,
@@ -311,17 +343,9 @@ impl Engine {
         }
         let ts = self.clock.now();
         let term_id = self.terms.intern(key, &value)?;
-        self.terms.add_posting(term_id, oid)?;
-        self.forward_index.add_assertion(
-            oid,
-            Assertion::Attr {
-                key,
-                value: value.clone(),
-            },
-            TagOrigin::Direct,
-        );
-
-        if let Some(rec) = self.object_table.get_mut(raw) {
+        if self.apply_add_term(oid, term_id, ts.physical_ns)?
+            && let Some(rec) = self.object_table.get_mut(raw)
+        {
             rec.attr_count = rec.attr_count.saturating_add(1);
             rec.modified_ns = ts.physical_ns;
         }
@@ -340,7 +364,10 @@ impl Engine {
             return Err(EngineError::ObjectNotFound(oid));
         }
         let ts = self.clock.now();
-        if self.drop_attr_term(oid, term_id)?
+        if self.terms.term(term_id).is_none() {
+            return Err(mimisbrunnr_index::IndexError::UnknownTerm(term_id).into());
+        }
+        if self.apply_remove_term(oid, term_id, ts.physical_ns)
             && let Some(rec) = self.object_table.get_mut(raw)
         {
             rec.attr_count = rec.attr_count.saturating_sub(1);
@@ -351,19 +378,6 @@ impl Engine {
             .on_content_changed(oid, 0, ts.physical_ns);
         self.oplog.record(OpKind::RemoveAttr { oid, term_id }, 0, ts);
         Ok(())
-    }
-
-    /// Remove `oid`'s assertion of attribute term `term_id` and its posting.
-    /// Returns whether the object asserted it.
-    fn drop_attr_term(&mut self, oid: ObjectId, term_id: u64) -> Result<bool, EngineError> {
-        let (key, value) = self
-            .terms
-            .term(term_id)
-            .ok_or(mimisbrunnr_index::IndexError::UnknownTerm(term_id))?;
-        let assertion = Assertion::Attr { key, value: value.clone() };
-        let removed = self.forward_index.remove_assertion(oid, &assertion);
-        self.terms.remove_posting(term_id, oid);
-        Ok(removed)
     }
 
     /// Add a `(predicate, target)` relation.
@@ -378,12 +392,10 @@ impl Engine {
             return Err(EngineError::ObjectNotFound(oid));
         }
         let ts = self.clock.now();
-        self.forward_index.add_assertion(
-            oid,
-            Assertion::Relation { predicate, target },
-            TagOrigin::Direct,
-        );
-        if let Some(rec) = self.object_table.get_mut(raw) {
+        let term_id = self.terms.intern_relation(predicate, target);
+        if self.apply_add_term(oid, term_id, ts.physical_ns)?
+            && let Some(rec) = self.object_table.get_mut(raw)
+        {
             rec.relation_count = rec.relation_count.saturating_add(1);
             rec.modified_ns = ts.physical_ns;
         }
@@ -412,8 +424,9 @@ impl Engine {
         }
         let ts = self.clock.now();
         let removed = self
-            .forward_index
-            .remove_assertion(oid, &Assertion::Relation { predicate, target });
+            .terms
+            .relation_term_id(predicate, target)
+            .is_some_and(|term_id| self.apply_remove_term(oid, term_id, ts.physical_ns));
         if removed
             && let Some(rec) = self.object_table.get_mut(raw)
         {
@@ -537,6 +550,9 @@ impl Engine {
         module: OntologyModule,
     ) -> Result<InstallResult, EngineError> {
         let res = self.ontology.install(module)?;
+        // TODO(ONTOLOGY6): rebuild only when `rules_epoch` advances, and post
+        // the derived terms of new rules for objects already tagged.
+        self.refresh_closures();
         self.subscriptions.refresh_ontology_links(&self.ontology);
         Ok(res)
     }
@@ -628,24 +644,9 @@ impl Engine {
             rec.set_state(ObjectState::Active);
             self.object_table.insert(rec);
         }
-        let closure = self.ontology.materialise(&[tag]);
-        for closure_tag in &closure {
-            let origin = if *closure_tag == tag {
-                TagOrigin::Direct
-            } else {
-                TagOrigin::Materialized
-            };
-            let already = self
-                .forward_index
-                .assertions_of(oid)
-                .iter()
-                .any(|(a, _)| matches!(a, Assertion::Tag(t) if *t == *closure_tag));
-            if !already {
-                self.forward_index
-                    .add_assertion(oid, Assertion::Tag(*closure_tag), origin);
-                self.terms.add_tag_member(*closure_tag, oid);
-            }
-        }
+        // shortcut: replay does not carry entry timestamps here, so a replayed
+        // change leaves `modified_ns` at 0 until the next live change.
+        self.apply_add_tag(oid, tag, 0);
         Ok(())
     }
 
@@ -658,36 +659,7 @@ impl Engine {
         if self.object_table.get(oid.to_u64()).is_none() {
             return Ok(());
         }
-        let was_direct = self
-            .forward_index
-            .assertions_of(oid)
-            .iter()
-            .any(|(a, o)| matches!(a, Assertion::Tag(t) if *t == tag) && *o == TagOrigin::Direct);
-        if self
-            .forward_index
-            .remove_assertion(oid, &Assertion::Tag(tag))
-        {
-            self.terms.remove_tag_member(tag, oid);
-        }
-        if was_direct {
-            let surviving_direct: Vec<TagId> = self.forward_index.direct_tags(oid);
-            let mut still_implied = std::collections::BTreeSet::new();
-            for t in &surviving_direct {
-                for c in self.ontology.materialise(&[*t]) {
-                    still_implied.insert(c);
-                }
-            }
-            let materialized_now: Vec<TagId> = self.forward_index.materialized_tags(oid);
-            for m in materialized_now {
-                if !still_implied.contains(&m)
-                    && self
-                        .forward_index
-                        .remove_assertion(oid, &Assertion::Tag(m))
-                {
-                    self.terms.remove_tag_member(m, oid);
-                }
-            }
-        }
+        self.apply_remove_tag(oid, tag, 0);
         Ok(())
     }
 
@@ -706,12 +678,7 @@ impl Engine {
         // Replay interns in LSN order from the checkpoint's counter, so the
         // value gets the `TermId` it had (INDEX-DESIGN§1.2).
         let term_id = self.terms.intern(key, &value)?;
-        self.terms.add_posting(term_id, oid)?;
-        self.forward_index.add_assertion(
-            oid,
-            Assertion::Attr { key, value },
-            TagOrigin::Direct,
-        );
+        self.apply_add_term(oid, term_id, 0)?;
         Ok(())
     }
 
@@ -721,7 +688,10 @@ impl Engine {
         term_id: u64,
         _lsn: u64,
     ) -> Result<(), EngineError> {
-        self.drop_attr_term(oid, term_id)?;
+        if self.terms.term(term_id).is_none() {
+            return Err(mimisbrunnr_index::IndexError::UnknownTerm(term_id).into());
+        }
+        self.apply_remove_term(oid, term_id, 0);
         Ok(())
     }
 
@@ -737,11 +707,8 @@ impl Engine {
             rec.set_state(ObjectState::Active);
             self.object_table.insert(rec);
         }
-        self.forward_index.add_assertion(
-            oid,
-            Assertion::Relation { predicate, target },
-            TagOrigin::Direct,
-        );
+        let term_id = self.terms.intern_relation(predicate, target);
+        self.apply_add_term(oid, term_id, 0)?;
         Ok(())
     }
 
@@ -752,8 +719,9 @@ impl Engine {
         target: ObjectId,
         _lsn: u64,
     ) -> Result<(), EngineError> {
-        self.forward_index
-            .remove_assertion(oid, &Assertion::Relation { predicate, target });
+        if let Some(term_id) = self.terms.relation_term_id(predicate, target) {
+            self.apply_remove_term(oid, term_id, 0);
+        }
         Ok(())
     }
 

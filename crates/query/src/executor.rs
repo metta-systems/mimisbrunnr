@@ -27,7 +27,7 @@ use {
     log::trace,
     mimisbrunnr_index::{ForwardIndex, TermIndex},
     mimisbrunnr_ontology::OntologyState,
-    mimisbrunnr_types::{Assertion, CmpOp, ObjectId, Query, TagId, Value},
+    mimisbrunnr_types::{CmpOp, ObjectId, Query, TagId, Value},
     roaring::RoaringBitmap,
 };
 
@@ -162,18 +162,14 @@ impl<'a> QueryExecutor<'a> {
     /// reverse relation index.
     fn eval_related(&self, predicate: TagId, target: ObjectId) -> RoaringBitmap {
         let mut acc = RoaringBitmap::new();
-        for (oid, assertions) in self.forward_index.iter() {
-            for (assertion, _origin) in assertions {
-                if let Assertion::Relation {
-                    predicate: p,
-                    target: t,
-                } = &assertion
-                    && *p == predicate
-                    && *t == target
-                    && let Some(local32) = oid_low32(oid.to_u64())
-                {
-                    acc.insert(local32);
-                }
+        let Some(term_id) = self.terms.relation_term_id(predicate, target) else {
+            return acc;
+        };
+        for (oid, entry) in self.forward_index.iter() {
+            if entry.terms.contains(&term_id)
+                && let Some(local32) = oid_low32(oid.to_u64())
+            {
+                acc.insert(local32);
             }
         }
         acc
@@ -265,14 +261,10 @@ impl<'a> QueryExecutor<'a> {
     /// `key = key`. Walks the forward index; cost is O(forward index size).
     fn objects_with_attr_key(&self, key: TagId) -> RoaringBitmap {
         let mut acc = RoaringBitmap::new();
-        for (oid, assertions) in self.forward_index.iter() {
-            for (assertion, _origin) in assertions {
-                if let Assertion::Attr { key: k, .. } = &assertion
-                    && *k == key
-                    && let Some(local32) = oid_low32(oid.to_u64())
-                {
-                    acc.insert(local32);
-                }
+        for (oid, entry) in self.forward_index.iter() {
+            let asserts_key = entry.terms.iter().any(|term_id| self.terms.term(*term_id).is_some_and(|(k, _)| k == key));
+            if asserts_key && let Some(local32) = oid_low32(oid.to_u64()) {
+                acc.insert(local32);
             }
         }
         acc
@@ -300,7 +292,7 @@ mod tests {
         super::*,
         mimisbrunnr_index::{ForwardIndex, TermIndex},
         mimisbrunnr_ontology::{OntologyModule, OntologyState},
-        mimisbrunnr_types::{ObjectId, TagId, TagOrigin, Value},
+        mimisbrunnr_types::{ObjectId, TagId, Value},
     };
 
     fn t(id: u32) -> TagId {
@@ -341,6 +333,12 @@ mod tests {
         fn set(&mut self, key: TagId, value: Value, local: u64) {
             let term_id = self.tag.0.intern(key, &value).unwrap();
             self.tag.0.add_posting(term_id, oid(local)).unwrap();
+            self.fwd.add_term(oid(local), term_id, 0);
+        }
+        fn relate(&mut self, local: u64, predicate: TagId, target: ObjectId) {
+            let term_id = self.tag.0.intern_relation(predicate, target);
+            self.tag.0.add_posting(term_id, oid(local)).unwrap();
+            self.fwd.add_term(oid(local), term_id, 0);
         }
     }
 
@@ -499,33 +497,7 @@ mod tests {
     fn has_attr_ne() {
         let mut f = Fixture::new();
         let key = t(10);
-        // forward index records `Attr { key, value }` for three objects:
-        // obj1=2024, obj2=2024, obj3=2023
-        f.fwd.add_assertion(
-            oid(1),
-            Assertion::Attr {
-                key,
-                value: Value::Int(2024),
-            },
-            TagOrigin::Direct,
-        );
-        f.fwd.add_assertion(
-            oid(2),
-            Assertion::Attr {
-                key,
-                value: Value::Int(2024),
-            },
-            TagOrigin::Direct,
-        );
-        f.fwd.add_assertion(
-            oid(3),
-            Assertion::Attr {
-                key,
-                value: Value::Int(2023),
-            },
-            TagOrigin::Direct,
-        );
-        // The term dictionary has matching state for the Eq part:
+        // obj1=2024, obj2=2024, obj3=2023, in postings and forward entries.
         f.set(key, Value::Int(2024), 1);
         f.set(key, Value::Int(2024), 2);
         f.set(key, Value::Int(2023), 3);
@@ -575,22 +547,8 @@ mod tests {
         let mut f = Fixture::new();
         let pred = t(7);
         let target = oid(900);
-        f.fwd.add_assertion(
-            oid(1),
-            Assertion::Relation {
-                predicate: pred,
-                target,
-            },
-            TagOrigin::Direct,
-        );
-        f.fwd.add_assertion(
-            oid(2),
-            Assertion::Relation {
-                predicate: pred,
-                target: oid(901), // different target
-            },
-            TagOrigin::Direct,
-        );
+        f.relate(1, pred, target);
+        f.relate(2, pred, oid(901)); // different target
         let q = Query::Related {
             predicate: pred,
             target,

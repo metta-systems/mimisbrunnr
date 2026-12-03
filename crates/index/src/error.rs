@@ -10,18 +10,9 @@ pub enum IndexError {
     #[error("buffer too small: need {need}, have {have}")]
     BufferTooSmall { need: usize, have: usize },
 
-    /// Inline assertion count exceeds the 15-bit ceiling
-    /// ([`crate::LEAF_ENTRY_TOTAL_MASK`]).
-    #[error("assertion count {count} exceeds 15-bit ceiling (32K)")]
+    /// A forward entry holds more tag or other terms than its `u16` counts.
+    #[error("{count} terms exceed a forward entry's 65 535")]
     AssertionCountOverflow { count: usize },
-
-    /// Unknown `PackedAssertion::kind` discriminant.
-    #[error("unknown packed-assertion kind: {0}")]
-    InvalidAssertionKind(u8),
-
-    /// Unknown `PackedAssertion::origin` discriminant.
-    #[error("unknown packed-assertion origin: {0}")]
-    InvalidAssertionOrigin(u8),
 
     /// Attempted operation on a tag that is not present in the index.
     #[error("tag not found")]
@@ -76,6 +67,10 @@ pub enum IndexError {
     /// A term table record is not one this build reads.
     #[error("corrupt term record: {0}")]
     CorruptTermRecord(&'static str),
+
+    /// A forward entry is malformed (INDEX-DESIGN§2.1).
+    #[error("corrupt forward entry: {0}")]
+    CorruptForwardEntry(&'static str),
 
     /// A postings container is malformed (INDEX-DESIGN§3.2).
     #[error("corrupt postings container: {0}")]

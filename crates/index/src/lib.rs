@@ -10,7 +10,7 @@
 //!
 //! Public surface:
 //!
-//! - On-disk wire structs (`PackedAssertion`, `LeafEntry`,
+//! - On-disk wire structs (`ForwardHead`, `ForwardOverflowHeader`,
 //!   `DictEntry`, `TermRecordHead`, `ContainerHead`, `ChunkParamsRecord`,
 //!   `ChunkListEntry`, `ChunkIndexLeafEntry`).
 //! - `NormalisedValue` — order-preserving 16-byte encoding of `Value`.
@@ -45,11 +45,9 @@ pub use {
     error::IndexError,
     faceted::{FacetCount, FacetedExplorer},
     forward_index::{
-        ForwardIndex, ForwardIndexKey, LEAF_ENTRY_INLINE_SPILL_THRESHOLD,
-        LEAF_ENTRY_SPILL_FLAG, LEAF_ENTRY_TOTAL_MASK, LeafEntry, LeafEntryBody,
-        PACKED_ASSERTION_SIZE, PACKED_ASSERTION_KIND_ATTR, PACKED_ASSERTION_KIND_RELATION,
-        PACKED_ASSERTION_KIND_TAG, PACKED_ASSERTION_ORIGIN_DIRECT,
-        PACKED_ASSERTION_ORIGIN_MATERIALIZED, PackedAssertion,
+        ANNOTATION_FLAG_OUT_OF_LINE, FORWARD_FLAG_OVERFLOW, FORWARD_FLAG_WHITEOUT, FORWARD_HEAD_SIZE,
+        FORWARD_INLINE_MAX, FORWARD_OVERFLOW_HEADER_SIZE, ForwardEntry, ForwardHead, ForwardIndex,
+        ForwardIndexKey, ForwardOverflowHeader,
     },
     normalised_value::{NORMALISED_VALUE_LEN, NormalisedValue},
     postings::{
