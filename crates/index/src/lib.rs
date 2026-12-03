@@ -29,6 +29,7 @@ mod chunk_list;
 mod error;
 mod faceted;
 mod forward_index;
+mod live_tree;
 mod normalised_value;
 mod postings;
 mod sequences;

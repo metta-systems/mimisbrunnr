@@ -512,9 +512,10 @@ impl DiskEngine {
 
     /// Save the engine's index state to the index zone:
     ///
-    /// 1. Flush the migrated indices ([`ChunkIndex`], [`TermIndex`],
-    ///    [`ForwardIndex`], [`TagIndex`]) to their
-    ///    dedicated 256 KiB BTREE-DESIGN§1 B+ tree regions at fixed slot offsets.
+    /// 1. Flush the trees to their dedicated 256 KiB BTREE-DESIGN§1 regions at
+    ///    fixed slot offsets: the index trees ([`ChunkIndex`], [`TermIndex`],
+    ///    [`ForwardIndex`], [`SequenceIndex`]) append one run of their changed
+    ///    entries each; the others are rewritten whole.
     /// 2. Write the remaining indices as a length-prefixed CBOR blob at
     ///    [`LEGACY_CBOR_BLOB_OFFSET`] within the zone.
     pub fn save_index_state(&mut self) -> Result<(), EngineError> {
@@ -734,8 +735,10 @@ impl DiskEngine {
             {
                 continue;
             }
+            self.engine.note_journaled(lsn);
         }
         self.engine.settle_ontology()?;
+        self.wal.set_pins(self.engine.journal_pins());
         Ok(())
     }
 
@@ -753,8 +756,9 @@ impl DiskEngine {
         // Everything the trees are about to hold is durable in the journal first.
         self.journal_ontology(Durability::Sync)?;
         self.wal.flush(self.primary_device.as_ref())?;
-        // 1. Save index state.
+        // 1. Save index state; the flushed trees' pins clear.
         self.save_index_state()?;
+        self.wal.set_pins(self.engine.journal_pins());
 
         // 2. Build a fresh root pointer carrying the LSN we're about to
         //    checkpoint at. Slots for trees that don't exist yet stay
@@ -1144,6 +1148,8 @@ impl DiskEngine {
         self.journal_ontology(durability)?;
         let wal_op = project_op(op);
         let lsns = self.wal.append_batch(self.primary_device.as_ref(), &[wal_op], self.engine.clock.now(), durability)?;
+        self.engine.note_journaled(lsns[0]);
+        self.wal.set_pins(self.engine.journal_pins());
         Ok(lsns[0])
     }
 }

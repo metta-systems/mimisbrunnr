@@ -184,32 +184,30 @@ pub struct PersistedPostings {
 }
 
 impl PersistedPostings {
-    /// Write `containers` (every non-inline term's) as the tree. When the
-    /// tree is already there, each changed container and each removed one's
-    /// whiteout is appended to the leaf that routes it and nothing else is
-    /// written; when a leaf has no room, or the area moved, the tree is
-    /// rebuilt. Returns the number of entries written.
+    /// Apply `changes` — a container's new image, `None` for a removed one —
+    /// to the tree. When the tree is already there, each container that
+    /// differs from its image and each removed one's whiteout is appended to
+    /// the leaf that routes it and nothing else is written; when a leaf has
+    /// no room, or the area moved, the tree is rebuilt from every image.
+    /// Returns the number of entries written.
     pub fn flush<D: BlockDevice>(
         &mut self,
         device: &D,
         area: PostingsArea,
-        containers: BTreeMap<PostingsKey, Vec<u8>>,
+        changes: BTreeMap<PostingsKey, Option<Vec<u8>>>,
     ) -> Result<usize, IndexError> {
-        if !self.leaves.is_empty() && self.leaves.iter().all(|(_, offset)| in_area(area, *offset)) {
-            // By leaf: each changed container, `None` for a removed one.
-            let mut changes: BTreeMap<usize, Vec<LeafChange<'_>>> = BTreeMap::new();
-            for (key, image) in &containers {
-                if self.images.get(key) != Some(image) {
-                    changes.entry(self.leaf_for(key)).or_default().push((*key, Some(image)));
-                }
+        let changes: Vec<(PostingsKey, Option<Vec<u8>>)> =
+            changes.into_iter().filter(|(key, image)| self.images.get(key) != image.as_ref()).collect();
+        let built = !self.leaves.is_empty() && self.leaves.iter().all(|(_, offset)| in_area(area, *offset));
+        let mut written = 0;
+        let mut full = false;
+        if built {
+            // By leaf, in key order.
+            let mut by_leaf: BTreeMap<usize, Vec<LeafChange<'_>>> = BTreeMap::new();
+            for (key, image) in &changes {
+                by_leaf.entry(self.leaf_for(key)).or_default().push((*key, image.as_deref()));
             }
-            for key in self.images.keys().filter(|key| !containers.contains_key(*key)) {
-                changes.entry(self.leaf_for(key)).or_default().push((*key, None));
-            }
-            let mut written = 0;
-            let mut full = false;
-            for (leaf, mut entries) in changes {
-                entries.sort_by_key(|(key, _)| *key);
+            for (leaf, entries) in by_leaf {
                 let run: Vec<(PostingsKey, RunEntry<'_>)> =
                     entries.iter().map(|(key, image)| (*key, image.map_or(RunEntry::Whiteout, RunEntry::Value))).collect();
                 let mut region = Region::open(device, self.leaves[leaf].1, BtreeKind::Postings)?;
@@ -222,12 +220,26 @@ impl PersistedPostings {
                     Err(error) => return Err(error.into()),
                 }
             }
-            if !full {
-                self.images = containers;
-                return Ok(written);
-            }
         }
-        self.rebuild(device, area, containers)
+        let rebuild = !built || full;
+        for (key, image) in changes {
+            match image {
+                Some(image) => self.images.insert(key, image),
+                None => self.images.remove(&key),
+            };
+        }
+        if rebuild {
+            let images = std::mem::take(&mut self.images);
+            return self.rebuild(device, area, images);
+        }
+        Ok(written)
+    }
+
+    /// The keys of `term_id`'s containers as last written or read.
+    pub fn keys_of(&self, term_id: u64) -> Vec<PostingsKey> {
+        let start = PostingsKey { term_id, high: 0, snapshot: 0 };
+        let end = PostingsKey { term_id, high: u64::MAX, snapshot: u32::MAX };
+        self.images.range(start..=end).map(|(key, _)| *key).collect()
     }
 
     /// The leaf whose separator is the largest not above `key`.
@@ -392,8 +404,13 @@ mod tests {
         FileBlockDevice::open(&dir.path().join("postings.img"), 8 << 20).unwrap()
     }
 
-    fn containers(term_id: u64, objects: &RoaringTreemap) -> BTreeMap<PostingsKey, Vec<u8>> {
-        containers_of(objects).into_iter().map(|(high, image)| (PostingsKey { term_id, high, snapshot: 0 }, image)).collect()
+    /// `term_id`'s containers over `objects`, with whiteouts for the ones `tree` holds and they lack.
+    fn containers(tree: &PersistedPostings, term_id: u64, objects: &RoaringTreemap) -> BTreeMap<PostingsKey, Option<Vec<u8>>> {
+        let mut changes: BTreeMap<PostingsKey, Option<Vec<u8>>> = tree.keys_of(term_id).into_iter().map(|key| (key, None)).collect();
+        for (high, image) in containers_of(objects) {
+            changes.insert(PostingsKey { term_id, high, snapshot: 0 }, Some(image));
+        }
+        changes
     }
 
     /// 20 000 scattered ids, half of them from node 1 with local ids above 2³².
@@ -412,9 +429,9 @@ mod tests {
         let device = device(&dir);
         let objects = scattered();
         let mut tree = PersistedPostings::default();
-        let written = tree.flush(&device, area(), containers(1 << 32, &objects)).unwrap();
+        let written = tree.flush(&device, area(), containers(&tree, 1 << 32, &objects)).unwrap();
         assert!(tree.leaves.len() > 1, "spans several leaves");
-        assert_eq!(written, containers(1 << 32, &objects).len());
+        assert_eq!(written, containers_of(&objects).len());
 
         let loaded = PersistedPostings::load(&device, area()).unwrap();
         assert_eq!(loaded, tree);
@@ -439,12 +456,12 @@ mod tests {
         let device = device(&dir);
         let mut objects = scattered();
         let mut tree = PersistedPostings::default();
-        tree.flush(&device, area(), containers(7, &objects)).unwrap();
+        tree.flush(&device, area(), containers(&tree, 7, &objects)).unwrap();
         objects.insert(123_456_789);
-        assert_eq!(tree.flush(&device, area(), containers(7, &objects)).unwrap(), 1);
+        assert_eq!(tree.flush(&device, area(), containers(&tree, 7, &objects)).unwrap(), 1);
         objects.remove(123_456_789);
-        assert_eq!(tree.flush(&device, area(), containers(7, &objects)).unwrap(), 1, "a whiteout or a rewrite");
-        assert_eq!(tree.flush(&device, area(), containers(7, &objects)).unwrap(), 0);
+        assert_eq!(tree.flush(&device, area(), containers(&tree, 7, &objects)).unwrap(), 1, "a whiteout or a rewrite");
+        assert_eq!(tree.flush(&device, area(), containers(&tree, 7, &objects)).unwrap(), 0);
         assert_eq!(PersistedPostings::load(&device, area()).unwrap(), tree);
     }
 }

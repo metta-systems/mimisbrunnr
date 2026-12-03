@@ -26,13 +26,13 @@ use std::collections::HashMap;
 use {
     bytemuck::{Pod, Zeroable},
     mimisbrunnr_storage::{
-        BlobRef, BlockDevice, BtreeKind, StorageError,
-        region::{FieldKind, Region, RegionKey, RegionParams, RunEntry},
+        BlobRef, BlockDevice, BtreeKind, JournalPin, StorageError,
+        region::{FieldKind, Region, RegionKey, RegionParams},
     },
     static_assertions::const_assert_eq,
 };
 
-use crate::error::IndexError;
+use crate::{error::IndexError, live_tree::LiveTree};
 
 /// 256 KiB region size in bytes (matches the spec's 18-bit
 /// `region_size_log2`). Engine code sizes the on-disk slot from this.
@@ -200,6 +200,7 @@ impl ChunkIndexValue {
 #[derive(Debug, Clone, Default)]
 pub struct ChunkIndex {
     entries: HashMap<ChunkHashKey, ChunkIndexValue>,
+    tree: LiveTree<ChunkHashKey>,
 }
 
 impl ChunkIndex {
@@ -241,13 +242,26 @@ impl ChunkIndex {
             .entry(ChunkHashKey(hash))
             .or_insert_with(|| ChunkIndexValue::new(blob, 0, length));
         entry.ref_count = entry.ref_count.saturating_add(1);
-        entry.blob_ref()
+        let blob = entry.blob_ref();
+        self.tree.touch(ChunkHashKey(hash));
+        blob
+    }
+
+    /// The changes not yet flushed are journaled at or before `lsn`.
+    pub fn note_journaled(&mut self, lsn: u64) {
+        self.tree.note(lsn);
+    }
+
+    /// The journal pin over the changes not yet flushed.
+    pub fn pin(&self) -> &JournalPin {
+        self.tree.pin()
     }
 
     /// Decrement the refcount; remove if it reaches zero. Returns `true` if
     /// the entry was removed (caller should reclaim the blob).
     pub fn decrement(&mut self, hash: &[u8; 32]) -> bool {
         let key = ChunkHashKey(*hash);
+        self.tree.touch(key);
         if let Some(entry) = self.entries.get_mut(&key) {
             if entry.ref_count <= 1 {
                 self.entries.remove(&key);
@@ -278,22 +292,22 @@ impl ChunkIndex {
     // BTREE-DESIGN§1 region persistence.
     // ----------------------------------------------------------------
 
-    /// Write the in-memory state as the 256 KiB region at byte `offset` on
-    /// `device`, replacing whatever was there.
-    pub fn flush_to_region<D: BlockDevice>(
-        &self,
-        device: &D,
-        offset: u64,
-    ) -> Result<(), IndexError> {
-        let mut entries: Vec<(ChunkHashKey, RunEntry<'_>)> = self
-            .entries
-            .iter()
-            .map(|(hash, value)| (*hash, RunEntry::Value(bytemuck::bytes_of(value))))
-            .collect();
-        entries.sort_by_key(|(hash, _)| *hash);
-        let mut region = Region::create_in_place(device, offset, region_params(), &[])?;
-        region.append_entries(device, 0, &entries)?;
-        Ok(())
+    /// Append the chunks changed since the last flush as one run to the
+    /// 256 KiB region at byte `offset` (LiveTree). Returns the entries written.
+    pub fn flush_to_region<D: BlockDevice>(&mut self, device: &D, offset: u64) -> Result<usize, IndexError> {
+        let entries = &self.entries;
+        self.tree.flush(
+            device,
+            offset,
+            region_params(),
+            |hash| Ok(entries.get(hash).map(|value| bytemuck::bytes_of(value).to_vec())),
+            || {
+                let mut all: Vec<(ChunkHashKey, Vec<u8>)> =
+                    entries.iter().map(|(hash, value)| (*hash, bytemuck::bytes_of(value).to_vec())).collect();
+                all.sort_by_key(|(hash, _)| *hash);
+                Ok(all)
+            },
+        )
     }
 
     /// Read the in-memory state from the 256 KiB region at byte `offset` on
@@ -312,7 +326,7 @@ impl ChunkIndex {
         for (hash, value) in region.entries::<D, ChunkHashKey>(device)? {
             entries.insert(hash, ChunkIndexValue::from_bytes(&value)?);
         }
-        Ok(Self { entries })
+        Ok(Self { entries, tree: LiveTree::opened(region) })
     }
 }
 

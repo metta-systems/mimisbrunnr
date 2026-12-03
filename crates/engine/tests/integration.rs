@@ -532,6 +532,47 @@ fn disk_engine_create_open_round_trip_preserves_tag() {
 }
 
 #[test]
+fn one_change_to_populated_trees_appends_one_run_each_and_pins_hold_until_commit() {
+    let tmp = TempDir::new().unwrap();
+    let (cfg, cfg_path) = small_pool(&tmp);
+    let buffered = Durability::Buffered { max_delay: std::time::Duration::from_secs(60) };
+    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let bulk = de.engine.register_tag("bulk");
+    let year = de.engine.register_tag("year");
+    let mut objects = Vec::new();
+    for index in 0..200i64 {
+        let oid = de.create_object(buffered).unwrap();
+        de.add_tag(oid, bulk, buffered).unwrap();
+        de.set_attr(oid, year, Value::Int(2000 + index % 20), buffered).unwrap();
+        objects.push(oid);
+    }
+    assert!(de.engine.journal_pins().iter().any(|pin| pin.is_active()), "unflushed changes pin the journal");
+    de.commit().unwrap();
+    assert!(de.engine.journal_pins().iter().all(|pin| !pin.is_active()), "a commit clears every pin");
+    drop(de);
+
+    let mut de = DiskEngine::open(&cfg_path).unwrap();
+    let runs = |de: &DiskEngine| (de.engine.terms.dictionary_run_count(), de.engine.forward_index.run_count());
+    let before = runs(&de);
+    let (Some(dictionary_runs), Some(forward_runs)) = before else { panic!("trees read at mount: {before:?}") };
+    for _ in 0..100 {
+        assert_eq!(de.engine.query(&Query::HasTag(bulk)).unwrap().len(), 200);
+    }
+    de.commit().unwrap();
+    assert_eq!(runs(&de), before, "lookups and an empty commit write no run");
+    let extra = de.engine.register_tag("extra");
+    de.add_tag(objects[7], extra, buffered).unwrap();
+    de.commit().unwrap();
+    assert_eq!(runs(&de), (Some(dictionary_runs + 1), Some(forward_runs + 1)));
+    drop(de);
+
+    let de = DiskEngine::open(&cfg_path).unwrap();
+    assert_eq!(de.engine.query(&Query::HasTag(extra)).unwrap().iter().collect::<Vec<_>>(), [objects[7].to_u64()]);
+    assert_eq!(de.engine.query(&Query::HasTag(bulk)).unwrap().len(), 200);
+    assert_eq!(de.engine.terms.lookup(year, &Value::Int(2007)).len(), 10);
+}
+
+#[test]
 fn tag_ids_never_reused_after_reopen() {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);

@@ -11,8 +11,8 @@ use std::{collections::BTreeMap, ops::Bound};
 use {
     bytemuck::{Pod, Zeroable},
     mimisbrunnr_storage::{
-        BlockDevice, BtreeKind, StorageError,
-        region::{FieldKind, Region, RegionKey, RegionParams, RunEntry},
+        BlockDevice, BtreeKind, JournalPin, StorageError,
+        region::{FieldKind, Region, RegionKey, RegionParams},
     },
     mimisbrunnr_types::{
         ObjectId, TagId, Value,
@@ -24,6 +24,7 @@ use {
 
 use crate::{
     error::IndexError,
+    live_tree::LiveTree,
     normalised_value::NormalisedValue,
     postings::{PersistedPostings, PostingsArea, PostingsKey, containers_of, decode_container},
 };
@@ -231,6 +232,10 @@ pub struct TermIndex {
     next_term_id: u64,
     /// The postings tree as last written or read.
     postings_tree: PersistedPostings,
+    /// Dictionary entries changed since the last flush; a changed entry's
+    /// term also has its tree-held postings rewritten.
+    dictionary_tree: LiveTree<DictKey>,
+    table_tree: LiveTree<u64>,
 }
 
 impl Default for TermIndex {
@@ -248,7 +253,26 @@ impl TermIndex {
             relations: BTreeMap::new(),
             next_term_id: FIRST_ALLOCATED_TERM_ID,
             postings_tree: PersistedPostings::default(),
+            dictionary_tree: LiveTree::default(),
+            table_tree: LiveTree::default(),
         }
+    }
+
+    /// The changes not yet flushed are journaled at or before `lsn`.
+    pub fn note_journaled(&mut self, lsn: u64) {
+        self.dictionary_tree.note(lsn);
+        self.table_tree.note(lsn);
+    }
+
+    /// The journal pins over the changes not yet flushed: the dictionary's
+    /// (which covers the postings tree) and the term table's.
+    pub fn pins(&self) -> [&JournalPin; 2] {
+        [self.dictionary_tree.pin(), self.table_tree.pin()]
+    }
+
+    /// Runs in the dictionary's region, once read or written.
+    pub fn dictionary_run_count(&self) -> Option<usize> {
+        self.dictionary_tree.region().map(Region::run_count)
     }
 
     /// The next `TermId` interning will hand out.
@@ -280,8 +304,11 @@ impl TermIndex {
         }
         let term_id = self.next_term_id;
         self.next_term_id += 1;
-        self.dictionary.insert(DictKey::relation(predicate, target, term_id), TermPostings::default());
+        let dict_key = DictKey::relation(predicate, target, term_id);
+        self.dictionary.insert(dict_key, TermPostings::default());
         self.relations.insert(term_id, RelationTerm { predicate, target });
+        self.dictionary_tree.touch(dict_key);
+        self.table_tree.touch(term_id);
         term_id
     }
 
@@ -325,39 +352,48 @@ impl TermIndex {
             other => other.clone(),
         };
         let (normalised, _) = NormalisedValue::of(&value);
-        self.dictionary.insert(DictKey::attr(key, normalised, term_id), TermPostings::default());
+        let dict_key = DictKey::attr(key, normalised, term_id);
+        self.dictionary.insert(dict_key, TermPostings::default());
         self.table.insert(term_id, AttrTerm { key, value });
+        self.dictionary_tree.touch(dict_key);
+        self.table_tree.touch(term_id);
         Ok(term_id)
     }
 
-    fn postings_mut(&mut self, term_id: u64) -> Option<&mut TermPostings> {
-        let dict_key = match (self.table.get(&term_id), self.relations.get(&term_id)) {
-            (Some(term), _) => DictKey::attr(term.key, NormalisedValue::of(&term.value).0, term_id),
-            (None, Some(term)) => DictKey::relation(term.predicate, term.target, term_id),
-            (None, None) => return None,
-        };
-        self.dictionary.get_mut(&dict_key)
+    /// Apply `change` to `dict_key`'s postings, marking the entry changed when it reports a change.
+    fn change_postings(&mut self, dict_key: DictKey, change: impl FnOnce(&mut TermPostings) -> bool) -> Option<bool> {
+        let changed = change(self.dictionary.get_mut(&dict_key)?);
+        if changed {
+            self.dictionary_tree.touch(dict_key);
+        }
+        Some(changed)
+    }
+
+    fn dict_key_of(&self, term_id: u64) -> Option<DictKey> {
+        match (self.table.get(&term_id), self.relations.get(&term_id)) {
+            (Some(term), _) => Some(DictKey::attr(term.key, NormalisedValue::of(&term.value).0, term_id)),
+            (None, Some(term)) => Some(DictKey::relation(term.predicate, term.target, term_id)),
+            (None, None) => None,
+        }
     }
 
     /// The objects asserting attribute or relation term `term_id`, as full ids.
     pub fn term_objects(&self, term_id: u64) -> Option<&RoaringTreemap> {
-        let dict_key = match (self.table.get(&term_id), self.relations.get(&term_id)) {
-            (Some(term), _) => DictKey::attr(term.key, NormalisedValue::of(&term.value).0, term_id),
-            (None, Some(term)) => DictKey::relation(term.predicate, term.target, term_id),
-            (None, None) => return None,
-        };
-        self.dictionary.get(&dict_key).map(|postings| &postings.objects)
+        self.dictionary.get(&self.dict_key_of(term_id)?).map(|postings| &postings.objects)
     }
 
     /// Add `object` to the postings of attribute or relation term `term_id`. Returns whether it was new.
     pub fn add_posting(&mut self, term_id: u64, object: ObjectId) -> Result<bool, IndexError> {
-        Ok(self.postings_mut(term_id).ok_or(IndexError::UnknownTerm(term_id))?.add(object))
+        let dict_key = self.dict_key_of(term_id).ok_or(IndexError::UnknownTerm(term_id))?;
+        self.change_postings(dict_key, |postings| postings.add(object)).ok_or(IndexError::UnknownTerm(term_id))
     }
 
     /// Remove `object` from the postings of attribute term `term_id`. Returns
     /// whether it was there. The term stays until reclamation (INDEX-DESIGN§1.2).
     pub fn remove_posting(&mut self, term_id: u64, object: ObjectId) -> bool {
-        self.postings_mut(term_id).is_some_and(|postings| postings.remove(object))
+        self.dict_key_of(term_id)
+            .and_then(|dict_key| self.change_postings(dict_key, |postings| postings.remove(object)))
+            .unwrap_or(false)
     }
 
     // ---------- Tag terms ----------
@@ -365,12 +401,17 @@ impl TermIndex {
     /// Add `object` to tag `tag`'s postings, creating its dictionary entry
     /// on first use. Returns whether it was new.
     pub fn add_tag_member(&mut self, tag: TagId, object: ObjectId) -> bool {
-        self.dictionary.entry(DictKey::tag(tag)).or_default().add(object)
+        let dict_key = DictKey::tag(tag);
+        let added = self.dictionary.entry(dict_key).or_default().add(object);
+        if added {
+            self.dictionary_tree.touch(dict_key);
+        }
+        added
     }
 
     /// Remove `object` from tag `tag`'s postings. Returns whether it was there.
     pub fn remove_tag_member(&mut self, tag: TagId, object: ObjectId) -> bool {
-        self.dictionary.get_mut(&DictKey::tag(tag)).is_some_and(|postings| postings.remove(object))
+        self.change_postings(DictKey::tag(tag), |postings| postings.remove(object)).unwrap_or(false)
     }
 
     /// Whether `object` bears tag `tag`.
@@ -489,10 +530,11 @@ impl TermIndex {
 
     // ---------- Persistence ----------
 
-    /// Write the dictionary and the table as the regions at `dictionary_offset`
-    /// and `table_offset`, replacing what was there, and the postings tree in
-    /// `postings`, appending only the containers that changed. The counter is
-    /// the caller's to persist. Returns the postings entries written.
+    /// Append the dictionary entries and term records changed since the last
+    /// flush as one run each to the regions at `dictionary_offset` and
+    /// `table_offset`, and the changed terms' containers to the postings tree
+    /// in `postings`. The counter is the caller's to persist. Returns the
+    /// postings entries written.
     pub fn flush_to_regions<D: BlockDevice>(
         &mut self,
         device: &D,
@@ -500,41 +542,60 @@ impl TermIndex {
         table_offset: u64,
         postings: PostingsArea,
     ) -> Result<usize, IndexError> {
-        let mut dictionary_values = Vec::with_capacity(self.dictionary.len());
-        let mut containers = BTreeMap::new();
-        for (dict_key, term_postings) in &self.dictionary {
+        let mut changes = BTreeMap::new();
+        for dict_key in self.dictionary_tree.dirty() {
+            let containers = match self.dictionary.get(dict_key) {
+                Some(term_postings) if !term_postings.inline => containers_of(&term_postings.objects),
+                _ => BTreeMap::new(),
+            };
+            for key in self.postings_tree.keys_of(dict_key.term_id) {
+                if !containers.contains_key(&key.high) {
+                    changes.insert(key, None);
+                }
+            }
+            for (high, image) in containers {
+                changes.insert(PostingsKey { term_id: dict_key.term_id, high, snapshot: 0 }, Some(image));
+            }
+        }
+        let postings_written = self.postings_tree.flush(device, postings, changes)?;
+
+        let (dictionary, table, relations) = (&self.dictionary, &self.table, &self.relations);
+        let dict_entry = |dict_key: &DictKey, term_postings: &TermPostings| -> Result<Vec<u8>, IndexError> {
             let exact = match dict_key.kind {
                 TERM_KIND_ATTR => {
-                    let term = self.table.get(&dict_key.term_id).ok_or(IndexError::UnknownTerm(dict_key.term_id))?;
+                    let term = table.get(&dict_key.term_id).ok_or(IndexError::UnknownTerm(dict_key.term_id))?;
                     NormalisedValue::of(&term.value).1
                 }
                 _ => true,
             };
-            dictionary_values.push((*dict_key, encode_dict_entry(exact, term_postings)));
-            if !term_postings.inline {
-                for (high, image) in containers_of(&term_postings.objects) {
-                    containers.insert(PostingsKey { term_id: dict_key.term_id, high, snapshot: 0 }, image);
-                }
-            }
-        }
-        let postings_written = self.postings_tree.flush(device, postings, containers)?;
-        let entries: Vec<(DictKey, RunEntry<'_>)> =
-            dictionary_values.iter().map(|(key, bytes)| (*key, RunEntry::Value(bytes))).collect();
-        let mut region = Region::create_in_place(device, dictionary_offset, region_params(BtreeKind::TermDictionary), &[])?;
-        region.append_entries(device, 0, &entries)?;
+            Ok(encode_dict_entry(exact, term_postings))
+        };
+        self.dictionary_tree.flush(
+            device,
+            dictionary_offset,
+            region_params(BtreeKind::TermDictionary),
+            |dict_key| dictionary.get(dict_key).map(|term_postings| dict_entry(dict_key, term_postings)).transpose(),
+            || dictionary.iter().map(|(dict_key, term_postings)| Ok((*dict_key, dict_entry(dict_key, term_postings)?))).collect(),
+        )?;
 
-        let mut table_values = Vec::with_capacity(self.term_count());
-        for (term_id, term) in &self.table {
-            table_values.push((*term_id, encode_term_record(term)?));
-        }
-        for (term_id, term) in &self.relations {
-            table_values.push((*term_id, encode_relation_record(term)));
-        }
-        table_values.sort_by_key(|(term_id, _)| *term_id);
-        let entries: Vec<(u64, RunEntry<'_>)> =
-            table_values.iter().map(|(key, bytes)| (*key, RunEntry::Value(bytes))).collect();
-        let mut region = Region::create_in_place(device, table_offset, region_params(BtreeKind::TermTable), &[])?;
-        region.append_entries(device, 0, &entries)?;
+        let record = |term_id: &u64| -> Result<Option<Vec<u8>>, IndexError> {
+            match (table.get(term_id), relations.get(term_id)) {
+                (Some(term), _) => encode_term_record(term).map(Some),
+                (None, Some(term)) => Ok(Some(encode_relation_record(term))),
+                (None, None) => Ok(None),
+            }
+        };
+        self.table_tree.flush(
+            device,
+            table_offset,
+            region_params(BtreeKind::TermTable),
+            record,
+            || {
+                let mut term_ids: Vec<u64> = table.keys().chain(relations.keys()).copied().collect();
+                term_ids.sort_unstable();
+                term_ids.into_iter().filter_map(|term_id| record(&term_id).transpose().map(|bytes| Ok((term_id, bytes?)))).collect()
+            },
+        )?;
         Ok(postings_written)
     }
 
@@ -596,6 +657,8 @@ impl TermIndex {
                 "postings in the tree for no term"
             }));
         }
+        index.table_tree = LiveTree::opened(table);
+        index.dictionary_tree = LiveTree::opened(dictionary);
         Ok(index)
     }
 }

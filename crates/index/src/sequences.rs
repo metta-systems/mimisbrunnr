@@ -15,13 +15,13 @@ use std::collections::BTreeSet;
 
 use {
     mimisbrunnr_storage::{
-        BlockDevice, BtreeKind, StorageError,
-        region::{FieldKind, Region, RegionKey, RegionParams, RunEntry},
+        BlockDevice, BtreeKind, JournalPin, StorageError,
+        region::{FieldKind, Region, RegionKey, RegionParams},
     },
     mimisbrunnr_types::ObjectId,
 };
 
-use crate::error::IndexError;
+use crate::{error::IndexError, live_tree::LiveTree};
 
 /// Spacing between ordered positions after appending or renumbering.
 pub const SEQUENCE_SPACING: u64 = 1 << 20;
@@ -59,6 +59,11 @@ pub struct SequenceIndex {
     keys: BTreeSet<(u64, u64, u64)>,
     /// Range reads so far: what moving or removing one member must not do.
     scans: u64,
+    tree: LiveTree<SequenceKey>,
+}
+
+fn sequence_key(term_id: u64, order: u64, oid: u64) -> SequenceKey {
+    SequenceKey { term_id, order, oid, snapshot: 0 }
 }
 
 impl SequenceIndex {
@@ -69,11 +74,28 @@ impl SequenceIndex {
     /// Place `oid` at `order` in collection `term_id`.
     pub fn insert(&mut self, term_id: u64, order: u64, oid: ObjectId) {
         self.keys.insert((term_id, order, oid.to_u64()));
+        self.tree.touch(sequence_key(term_id, order, oid.to_u64()));
     }
 
     /// Remove `oid`'s key at `order` in `term_id`, read from its order slot.
     pub fn remove(&mut self, term_id: u64, order: u64, oid: ObjectId) -> bool {
+        self.tree.touch(sequence_key(term_id, order, oid.to_u64()));
         self.keys.remove(&(term_id, order, oid.to_u64()))
+    }
+
+    /// The changes not yet flushed are journaled at or before `lsn`.
+    pub fn note_journaled(&mut self, lsn: u64) {
+        self.tree.note(lsn);
+    }
+
+    /// The journal pin over the changes not yet flushed.
+    pub fn pin(&self) -> &JournalPin {
+        self.tree.pin()
+    }
+
+    /// Runs in the tree's region, once read or written.
+    pub fn run_count(&self) -> Option<usize> {
+        self.tree.region().map(Region::run_count)
     }
 
     /// Members of `term_id` in order, with their orders.
@@ -104,8 +126,8 @@ impl SequenceIndex {
         let mut moved = Vec::with_capacity(members.len());
         for (index, (order, oid)) in members.into_iter().enumerate() {
             let new_order = (index as u64 + 1) * SEQUENCE_SPACING;
-            self.keys.remove(&(term_id, order, oid.to_u64()));
-            self.keys.insert((term_id, new_order, oid.to_u64()));
+            self.remove(term_id, order, oid);
+            self.insert(term_id, new_order, oid);
             moved.push((oid, new_order));
         }
         moved
@@ -113,19 +135,18 @@ impl SequenceIndex {
 
     // ---------- Persistence ----------
 
-    /// Write every key as the region at `offset`, replacing what was there.
-    pub fn flush_to_region<D: BlockDevice>(&self, device: &D, offset: u64) -> Result<(), IndexError> {
-        let run: Vec<(SequenceKey, RunEntry<'_>)> = self
-            .keys
-            .iter()
-            .map(|(term_id, order, oid)| {
-                (SequenceKey { term_id: *term_id, order: *order, oid: *oid, snapshot: 0 }, RunEntry::Value(&[0u8]))
-            })
-            .collect();
+    /// Append the keys changed since the last flush as one run to the region
+    /// at `offset` (LiveTree). Returns the entries written.
+    pub fn flush_to_region<D: BlockDevice>(&mut self, device: &D, offset: u64) -> Result<usize, IndexError> {
         let params = RegionParams { kind: BtreeKind::Sequences, level: 0, region_size_log2: 18, node_seq: 0, created_lsn: 0 };
-        let mut region = Region::create_in_place(device, offset, params, &[])?;
-        region.append_entries(device, 0, &run)?;
-        Ok(())
+        let keys = &self.keys;
+        self.tree.flush(
+            device,
+            offset,
+            params,
+            |key| Ok(keys.contains(&(key.term_id, key.order, key.oid)).then(|| vec![0u8])),
+            || Ok(keys.iter().map(|(term_id, order, oid)| (sequence_key(*term_id, *order, *oid), vec![0u8])).collect::<Vec<_>>()),
+        )
     }
 
     /// Read what [`Self::flush_to_region`] wrote; a never-written region is empty.
@@ -141,7 +162,7 @@ impl SequenceIndex {
             .into_iter()
             .map(|(key, _)| (key.term_id, key.order, key.oid))
             .collect();
-        Ok(Self { keys, scans: 0 })
+        Ok(Self { keys, scans: 0, tree: LiveTree::opened(region) })
     }
 }
 
@@ -157,6 +178,33 @@ mod tests {
         let scores = [f32::NEG_INFINITY, -3.5, -1.0, 0.0, 0.5, 2.0, f32::INFINITY].map(encode_score);
         assert!(scores.windows(2).all(|pair| pair[0] < pair[1]));
         assert_eq!(encode_score(-0.0), encode_score(0.0));
+    }
+
+    #[test]
+    fn each_flush_appends_one_run_and_a_full_region_is_rewritten_keeping_every_key() {
+        let dir = TempDir::new().unwrap();
+        let device = FileBlockDevice::open(&dir.path().join("sequences.img"), 1 << 20).unwrap();
+        let mut index = SequenceIndex::new();
+        let mut rewrites = 0;
+        let mut previous_runs = 0;
+        for local in 0..200u64 {
+            index.insert(9, local << 20, ObjectId::from_parts(0, local));
+            if local % 3 == 2 {
+                index.remove(9, (local / 2) << 20, ObjectId::from_parts(0, local / 2));
+            }
+            index.flush_to_region(&device, 0).unwrap();
+            let runs = index.run_count().unwrap();
+            if runs < previous_runs {
+                rewrites += 1;
+                assert_eq!(runs, 1, "a full region is rewritten as one run");
+            } else if local > 0 {
+                assert_eq!(runs, previous_runs + 1, "one run per flush");
+            }
+            previous_runs = runs;
+        }
+        assert!(rewrites > 0, "200 flushes overflow a 256 KiB region");
+        let mut back = SequenceIndex::load_from_region(&device, 0).unwrap();
+        assert_eq!(back.members(9), index.members(9));
     }
 
     #[test]

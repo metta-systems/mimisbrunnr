@@ -12,7 +12,7 @@ use mimisbrunnr_meta::{
 };
 use mimisbrunnr_ontology::{ClosureTables, InstallResult, OntologyModule, OntologyState};
 use mimisbrunnr_query::QueryExecutor;
-use mimisbrunnr_storage::{BucketAllocTable, FreespaceLru};
+use mimisbrunnr_storage::{BucketAllocTable, FreespaceLru, JournalPin};
 use mimisbrunnr_transform::{TransformPipeline, TransformResult};
 use mimisbrunnr_types::{
     Assertion, ChangeInterest, NodeId, ObjectId, ObjectState, Query, SubscriptionId,
@@ -563,6 +563,21 @@ impl Engine {
             stored_size: result.stored_size,
             data: result.data,
         })
+    }
+
+    /// The index changes not yet flushed are journaled at or before `lsn`.
+    pub fn note_journaled(&mut self, lsn: u64) {
+        self.terms.note_journaled(lsn);
+        self.forward_index.note_journaled(lsn);
+        self.sequences.note_journaled(lsn);
+        self.chunk_index.note_journaled(lsn);
+    }
+
+    /// The journal pins of the index trees' unflushed changes.
+    pub fn journal_pins(&self) -> Vec<&JournalPin> {
+        let mut pins = self.terms.pins().to_vec();
+        pins.extend([self.forward_index.pin(), self.sequences.pin(), self.chunk_index.pin()]);
+        pins
     }
 
     // ----------------------------------------------------------------------

@@ -4,9 +4,8 @@ Design: [engine-design.md](engine-design.md) · Decisions: [engine-decisions.md]
 
 ## Live trees
 
-- [ ] **ENGINE1 — Long-lived `LoadedNode` per index tree.** The term dictionary, term table, postings, forward index, sequences and chunk index each keep one `LoadedNode` for the engine's lifetime instead of being rebuilt every commit; mutations route through `insert` / `remove`, and `save_index_state` appends one run for each dirty tree only; each node's `JournalPin` reaches the journal through `Wal::set_pins`. The in-memory structures stay the read path until ENGINE14. A run that does not fit rewrites its region in place from the merged entries as one run (`TODO(ENGINE2)`). The other trees keep their whole rewrite per commit. Acceptance: modifying one entry in a populated tree grows its region by one run; 100 lookups without a flush rebuild no merged view; a tree whose region fills keeps every entry across a commit and a reopen.
-- [ ] **ENGINE14 — Block cache and reads through nodes.** The `BTreeNodeCache` of ENGINE-DESIGN§2: loaded nodes plus an LRU of 4 KiB blocks, journal-pinned nodes never evicted; the term dictionary, term table, postings, sequences and forward index are read through it and their in-memory mirrors go, the query executor, faceting, FUSE, watch and SQL reading through it; the device-less `Engine` runs over an in-memory `BlockDevice` (ENGINE-DESIGN§2). Prerequisites: ENGINE1, ENGINE-D4. Acceptance: after mount, resident memory does not grow with the number of postings until they are read; a query over a pool larger than the cache bound returns the same result as with an unbounded cache.
-- [ ] **ENGINE2 — Compaction hook in commit.** After appending, a tree that meets `should_compact` is compacted into a fresh region and the root slot (or parent inner node) is updated. Prerequisites: ENGINE1, [BTREE7](btree-implementation-plan.md), ENGINE3.
+- [ ] **ENGINE14 — Block cache and reads through nodes.** The `BTreeNodeCache` of ENGINE-DESIGN§2: loaded nodes plus an LRU of 4 KiB blocks, journal-pinned nodes never evicted; the term dictionary, term table, postings, sequences and forward index are read through it and their in-memory mirrors go, the query executor, faceting, FUSE, watch and SQL reading through it; the device-less `Engine` runs over an in-memory `BlockDevice` (ENGINE-DESIGN§2). Prerequisite: ENGINE-D4. Acceptance: after mount, resident memory does not grow with the number of postings until they are read; a query over a pool larger than the cache bound returns the same result as with an unbounded cache.
+- [ ] **ENGINE2 — Compaction hook in commit.** After appending, a tree that meets `should_compact` is compacted into a fresh region and the root slot (or parent inner node) is updated. Prerequisites: [BTREE7](btree-implementation-plan.md), ENGINE3.
 
 ## Copy-on-write commit
 
@@ -27,7 +26,7 @@ Design: [engine-design.md](engine-design.md) · Decisions: [engine-decisions.md]
 
 ## Embedding
 
-- [ ] **ENGINE13 — Step-driven engine.** Background work — commits, checkpoints ([JOURNAL4](journal-implementation-plan.md)), node flushes and reconcile ([RECONCILE2](reconcile-implementation-plan.md)) — runs in `step` calls bounded by a caller-supplied budget, with a non-blocking query of what is due; the engine creates no thread, and a `std`-gated helper drives it on the host. Prerequisites: JOURNAL4, ENGINE1. Acceptance: a test drives the engine with `step` alone through writes, a checkpoint and a copy-GC pass; no thread is spawned with the helper disabled.
+- [ ] **ENGINE13 — Step-driven engine.** Background work — commits, checkpoints ([JOURNAL4](journal-implementation-plan.md)), node flushes and reconcile ([RECONCILE2](reconcile-implementation-plan.md)) — runs in `step` calls bounded by a caller-supplied budget, with a non-blocking query of what is due; the engine creates no thread, and a `std`-gated helper drives it on the host. Prerequisite: JOURNAL4. Acceptance: a test drives the engine with `step` alone through writes, a checkpoint and a copy-GC pass; no thread is spawned with the helper disabled.
 
 ## Device target
 

@@ -34,7 +34,8 @@ impl<K: RegionKey + Clone> LoadedNode<K> {
         Ok(Self::over(Region::open(device, offset, kind)?))
     }
 
-    fn over(region: Region) -> Self {
+    /// A node over a region already read or written.
+    pub fn over(region: Region) -> Self {
         Self { region, pending: BTreeMap::new(), pin: JournalPin::default() }
     }
 
