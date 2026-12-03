@@ -1,13 +1,95 @@
-//! Descent through a tree of regions (BTREE-DESIGN§1.2): inner nodes hold
-//! the first key of each child, whole, with the child's `NodePtr` as value.
+//! Tree nodes over regions: descent through inner nodes, which hold the
+//! first key of each child, whole, with the child's `NodePtr` as value
+//! (BTREE-DESIGN§1.2), and a loaded node's pending entries, flushed as one
+//! appended run (BTREE-DESIGN§1.3).
+
+use std::collections::BTreeMap;
 
 use crate::{
     block::BtreeKind,
     block_device::BlockDevice,
     error::StorageError,
+    journal_pin::JournalPin,
     node_ptr::NodePtr,
-    region::{Region, RegionKey, Value},
+    region::{Region, RegionKey, RegionParams, RunEntry, Value},
 };
+
+/// A node in memory (BTREE-DESIGN§1.3): its region's header and run
+/// indexes, the entries not yet written to it, and the journal pin over them.
+pub struct LoadedNode<K> {
+    region: Region,
+    /// `None` is a delete, written as a whiteout.
+    pending: BTreeMap<K, Option<Vec<u8>>>,
+    pin: JournalPin,
+}
+
+impl<K: RegionKey + Clone> LoadedNode<K> {
+    /// A node in a new, empty region at byte `offset`.
+    pub fn create<D: BlockDevice>(device: &D, offset: u64, params: RegionParams) -> Result<Self, StorageError> {
+        Ok(Self::over(Region::create(device, offset, params, &[])?))
+    }
+
+    /// The node in the region at byte `offset`, which must belong to `kind`.
+    pub fn open<D: BlockDevice>(device: &D, offset: u64, kind: BtreeKind) -> Result<Self, StorageError> {
+        Ok(Self::over(Region::open(device, offset, kind)?))
+    }
+
+    fn over(region: Region) -> Self {
+        Self { region, pending: BTreeMap::new(), pin: JournalPin::default() }
+    }
+
+    /// Set `key` to `value`, journaled at `lsn`.
+    pub fn insert(&mut self, key: K, value: Vec<u8>, lsn: u64) {
+        self.pending.insert(key, Some(value));
+        self.pin.record(lsn);
+    }
+
+    /// Delete `key`, journaled at `lsn`.
+    pub fn remove(&mut self, key: K, lsn: u64) {
+        self.pending.insert(key, None);
+        self.pin.record(lsn);
+    }
+
+    /// The value of `key`: the pending entries first, then the runs.
+    pub fn lookup<D: BlockDevice>(&self, device: &D, key: &K) -> Result<Option<Vec<u8>>, StorageError> {
+        match self.pending.get(key) {
+            Some(pending) => Ok(pending.clone()),
+            None => Ok(self.region.lookup(device, key)?.map(|value| value.to_vec())),
+        }
+    }
+
+    /// The pin over the pending entries; inactive when there are none.
+    pub fn pin(&self) -> &JournalPin {
+        &self.pin
+    }
+
+    /// The node's region.
+    pub fn region(&self) -> &Region {
+        &self.region
+    }
+
+    /// Append the pending entries, deletes as whiteouts, as one run at the
+    /// region's next free block, with `journal_seq` the newest pending LSN,
+    /// and clear the pin. Writes nothing when nothing is pending. Fails with
+    /// [`StorageError::RegionFull`], keeping the entries pending, when the
+    /// run does not fit: the node needs compaction (BTREE-DESIGN§1.4).
+    pub fn flush<D: BlockDevice>(&mut self, device: &D) -> Result<usize, StorageError> {
+        if self.pending.is_empty() {
+            return Ok(0);
+        }
+        let entries: Vec<(K, RunEntry<'_>)> = self
+            .pending
+            .iter()
+            .map(|(key, value)| (key.clone(), value.as_deref().map_or(RunEntry::Whiteout, RunEntry::Value)))
+            .collect();
+        self.region.append_entries(device, self.pin.lsn_max, &entries)?;
+        let written = entries.len();
+        drop(entries);
+        self.pending.clear();
+        self.pin = JournalPin::default();
+        Ok(written)
+    }
+}
 
 /// The value stored for `key` in the tree whose root node `root` names, or
 /// `None` when absent. `resolve` maps a `disk_id` to its device and
@@ -276,6 +358,69 @@ mod tests {
             builder.lookup(&root, &ChunkHash([1, 0, 0, 0])),
             Err(StorageError::RegionCorrupt("child level is not one below its parent's"))
         ));
+    }
+
+    fn loaded_node(dir: &TempDir) -> (FileBlockDevice, LoadedNode<u64>) {
+        let device = FileBlockDevice::open(&dir.path().join("node.img"), 1 << 20).unwrap();
+        let params = RegionParams { kind: BtreeKind::Forward, level: 0, region_size_log2: 18, node_seq: 1, created_lsn: 0 };
+        let node = LoadedNode::create(&device, 0, params).unwrap();
+        (device, node)
+    }
+
+    #[test]
+    fn modifying_one_entry_of_a_1000_entry_node_appends_one_index_and_one_data_block() {
+        let dir = TempDir::new().unwrap();
+        let (device, mut node) = loaded_node(&dir);
+        for key in 0..1_000u64 {
+            node.insert(key, key.to_le_bytes().to_vec(), key + 1);
+        }
+        assert_eq!(node.pin().count, 1_000);
+        node.flush(&device).unwrap();
+        assert!(!node.pin().is_active());
+        let before = node.region().next_block();
+
+        node.insert(500, b"changed".to_vec(), 2_000);
+        assert_eq!(node.flush(&device).unwrap(), 1);
+        assert_eq!(node.region().next_block(), before + 2, "one index block and one data block");
+        assert_eq!(node.flush(&device).unwrap(), 0, "nothing pending writes nothing");
+        assert_eq!(node.region().next_block(), before + 2);
+
+        let reopened = LoadedNode::<u64>::open(&device, 0, BtreeKind::Forward).unwrap();
+        assert_eq!(reopened.lookup(&device, &500).unwrap(), Some(b"changed".to_vec()));
+        assert_eq!(reopened.lookup(&device, &499).unwrap(), Some(499u64.to_le_bytes().to_vec()));
+    }
+
+    #[test]
+    fn a_delete_survives_flush_and_reopen() {
+        let dir = TempDir::new().unwrap();
+        let (device, mut node) = loaded_node(&dir);
+        for key in 0..10u64 {
+            node.insert(key, vec![key as u8], key + 1);
+        }
+        node.flush(&device).unwrap();
+        node.remove(3, 20);
+        assert_eq!(node.lookup(&device, &3).unwrap(), None, "pending delete hides the flushed entry");
+        assert_eq!(node.pin().lsn_max, 20);
+        node.flush(&device).unwrap();
+
+        let reopened = LoadedNode::<u64>::open(&device, 0, BtreeKind::Forward).unwrap();
+        assert_eq!(reopened.lookup(&device, &3).unwrap(), None);
+        let keys: Vec<u64> = reopened.region().entries::<_, u64>(&device).unwrap().into_iter().map(|(key, _)| key).collect();
+        assert_eq!(keys, [0, 1, 2, 4, 5, 6, 7, 8, 9]);
+    }
+
+    #[test]
+    fn a_run_that_does_not_fit_stays_pending() {
+        let dir = TempDir::new().unwrap();
+        let device = FileBlockDevice::open(&dir.path().join("small.img"), 1 << 20).unwrap();
+        let params = RegionParams { kind: BtreeKind::Forward, level: 0, region_size_log2: 13, node_seq: 1, created_lsn: 0 };
+        let mut node = LoadedNode::<u64>::create(&device, 0, params).unwrap();
+        for key in 0..2_000u64 {
+            node.insert(key, vec![0; 64], 1);
+        }
+        assert!(matches!(node.flush(&device), Err(StorageError::RegionFull { .. })));
+        assert!(node.pin().is_active());
+        assert_eq!(node.lookup(&device, &1_999).unwrap(), Some(vec![0; 64]));
     }
 
     #[test]

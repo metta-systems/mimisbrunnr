@@ -11,7 +11,7 @@
 //!   check, in-memory `BucketAllocTable` placeholder.
 //!
 //! Not yet implemented: the remaining BTREE-DESIGN§1 B+ tree machinery
-//! (BTREE5, BTREE7), encryption ciphers (ENCRYPTION1, ENCRYPTION4); zones and
+//! (BTREE7), encryption ciphers (ENCRYPTION1, ENCRYPTION4); zones and
 //! `ZoneMap` are retired in favour of bucket placement (TODO(ENGINE4)).
 
 mod addressing;
@@ -53,7 +53,7 @@ pub use {
     },
     checksum::{Checksum64, checksum64},
     block_device::BlockDevice,
-    btree::tree_lookup,
+    btree::{LoadedNode, tree_lookup},
     btree_node::{BTREE_NODE_FLAG_HEAD_OF_CHAIN, BtreeNodeHeader},
     journal_pin::JournalPin,
     error::StorageError,
