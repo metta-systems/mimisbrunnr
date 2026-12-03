@@ -4,7 +4,6 @@ Design: [index-design.md](index-design.md) · Decisions: [index-decisions.md](in
 
 ## Postings and order
 
-- [ ] **INDEX15 — Sequences tree.** Ordered collections with sparse positions, midpoint insertion and renumbering; ranked collections by encoded score (INDEX-DESIGN§3.3); `RootPointer.sequences_root`. Each member's position or score is held in its forward entry's order slot (INDEX-DESIGN§2.1); placing a member is `SetOrder` and a renumber `RenumberSequence` (JOURNAL-DESIGN§1.3); the position encoding follows [CLUSTER-D6](cluster-decisions.md). Acceptance: append, insert-between and a forced renumber keep a 1 000-member playlist's order across reopen and leave every order slot equal to its sequence key; a ranked collection scans in score order; removing a member, moving it and deleting the object each read no sequence key other than the member's own (counted in the test).
 - [ ] **INDEX20 — Edge annotations.** `ForwardHead.annotation_count` and the `AnnotationSlot` array after the order slots, inline up to 96 bytes and out of line through a `BlobRef` above (INDEX-DESIGN§2.1); `SetRelationAnnotation` sets, replaces and clears a slot, `RemoveRelation` drops it (JOURNAL-DESIGN§1.3). Prerequisite: [ONTOLOGY21](ontology-implementation-plan.md). Acceptance: a 32-byte hash annotation round-trips through flush and reopen; a 200-byte annotation goes out of line and round-trips; an annotation of the wrong value type and one on an absent edge fail with defined errors; clearing and edge removal leave no slot; the INDEX-DESIGN§2.1 example object without annotations still encodes in 64 bytes.
 
 ## Hierarchies and n-grams
@@ -14,7 +13,7 @@ Design: [index-design.md](index-design.md) · Decisions: [index-decisions.md](in
 
 ## Evaluation over containers
 
-- [ ] **INDEX16 — Queries, faceting, FUSE and watch over containers.** `QueryExecutor` evaluates `And` / `Or` / `Not` window by window over container scans, `FacetedExplorer` counts candidate terms against the result, the FUSE tag view and subscription membership use full-width ids; no index structure is mirrored whole in memory. Acceptance: objects with `local ≥ 2³²` from two nodes appear correctly in a query, a faceted refinement and a subscription; intersecting two 1 M-object terms holds a bounded number of containers in memory (asserted in the test).
+- [ ] **INDEX16 — Queries, faceting, FUSE and watch over containers.** `QueryExecutor` evaluates `And` / `Or` / `Not` window by window over container scans, `FacetedExplorer` counts candidate terms against the result, the FUSE tag view and subscription membership use full-width ids, results as `RoaringTreemap` (subscription membership persists as one until [SUBSCRIPTION1](subscriptions-implementation-plan.md)). Acceptance: objects with `local ≥ 2³²` from two nodes appear correctly in a query, a faceted refinement and a subscription; intersecting two 1 M-object terms holds a bounded number of containers in memory (asserted in the test).
 
 ## Maintenance
 

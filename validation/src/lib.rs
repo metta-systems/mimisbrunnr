@@ -399,7 +399,7 @@ pub struct RootPointer {
     pub reconcile_work_root: BlockRef,
     pub reconcile_high_prio_root: BlockRef,
     pub reconcile_work_phys_root: BlockRef,
-    pub reconcile_high_prio_phys_root: BlockRef,
+    pub sequences_root: BlockRef,
     pub reconcile_pending_root: BlockRef,
     pub reconcile_scan_root: BlockRef,
     pub disks_overflow_root: BlockRef,           // POOL-DESIGN§1 — populated iff disk_count > 12

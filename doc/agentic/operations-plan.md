@@ -40,8 +40,8 @@ Independent of each other unless an order is given.
 
 The term dictionary, postings and forward index replace every index structure, so they land before the tree machinery that writes them (INDEX-DESIGN).
 
-1. [INDEX15](index-implementation-plan.md) — sequences; [INDEX16](index-implementation-plan.md) — queries, faceting, FUSE and watch over containers.
-2. [ONTOLOGY16](ontology-implementation-plan.md) — attribute flavours and key options (after INDEX15); then [INDEX18](index-implementation-plan.md) — hierarchy tries with roll-ups — and [INDEX19](index-implementation-plan.md) — n-gram postings over distinct values.
+1. [INDEX16](index-implementation-plan.md) — queries, faceting, FUSE and watch over containers.
+2. [ONTOLOGY16](ontology-implementation-plan.md) — attribute flavours and key options; then [INDEX18](index-implementation-plan.md) — hierarchy tries with roll-ups — and [INDEX19](index-implementation-plan.md) — n-gram postings over distinct values.
 3. [METADATA7](metadata-implementation-plan.md) — `ObjectRecord` with content locator, one object table.
 
 ### 3. Live tree machinery

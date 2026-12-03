@@ -75,7 +75,7 @@ use std::{
 
 use ciborium::{de::from_reader, ser::into_writer};
 use log::trace;
-use mimisbrunnr_index::{ChunkIndex, ForwardIndex, PostingsArea, TermIndex};
+use mimisbrunnr_index::{ChunkIndex, ForwardIndex, PostingsArea, SequenceIndex, TermIndex};
 use mimisbrunnr_meta::{BackpointerTable, LocationTable, ObjectTable};
 
 /// Per-index slot offsets within the index zone: twelve
@@ -109,8 +109,11 @@ pub(crate) const LEGACY_CBOR_BLOB_OFFSET: u64 = 3072 * 1024;
 /// The postings tree's leaf regions (INDEX-DESIGN§3.1), after the legacy CBOR
 /// blob. TODO(ENGINE3): regions the tree allocates, not a fixed area.
 pub(crate) const POSTINGS_LEAF_AREA_OFFSET: u64 = 4 * 1024 * 1024;
-/// Number of 256 KiB leaf regions in the postings leaf area (4 MiB).
-pub(crate) const POSTINGS_LEAF_AREA_REGIONS: usize = 16;
+/// Number of 256 KiB leaf regions in the postings leaf area (3.75 MiB).
+pub(crate) const POSTINGS_LEAF_AREA_REGIONS: usize = 15;
+/// The Sequences tree's region (INDEX-DESIGN§3.3), after the postings leaf area.
+/// TODO(ENGINE3): a region the root list names, not a fixed slot.
+pub(crate) const SEQUENCES_REGION_OFFSET: u64 = POSTINGS_LEAF_AREA_OFFSET + POSTINGS_LEAF_AREA_REGIONS as u64 * 256 * 1024;
 
 /// Where the postings tree lives: its root at `postings_root`, its leaves in
 /// the fixed leaf area.
@@ -190,6 +193,7 @@ fn seed_root_pointer(
     root.subscriptions_root = root_ref_for(addressing, zone_offset, SUBSCRIPTIONS_REGION_OFFSET)?;
     root.backpointer_root = root_ref_for(addressing, zone_offset, BACKPOINTER_TABLE_REGION_OFFSET)?;
     root.placement_rules_root = root_ref_for(addressing, zone_offset, PLACEMENT_RULES_REGION_OFFSET)?;
+    root.sequences_root = root_ref_for(addressing, zone_offset, SEQUENCES_REGION_OFFSET)?;
     // disks_overflow / cluster_peers / reconcile_*
     // / value_spill / *_history / snapshot_chain stay BlockRef::ZERO
     // until later phases populate them.
@@ -562,6 +566,10 @@ impl DiskEngine {
                 zone_offset + FORWARD_OVERFLOW_AREA_OFFSET,
                 FORWARD_OVERFLOW_AREA_REGIONS,
             )
+            .map_err(EngineError::from)?;
+        self.engine
+            .sequences
+            .flush_to_region(dev, block_ref_offset(active.sequences_root, addressing)?)
             .map_err(EngineError::from)?;
         self.engine
             .object_table
@@ -945,6 +953,62 @@ impl DiskEngine {
         Ok(())
     }
 
+    /// Place `oid` at `order` in collection `term_id` it carries directly:
+    /// a position for an ordered collection, an encoded score
+    /// (`mimisbrunnr_index::encode_score`) for a ranked one.
+    pub fn set_order(&mut self, oid: ObjectId, term_id: u64, order: u64, durability: Durability) -> Result<(), EngineError> {
+        if self.read_only {
+            return Err(EngineError::ReadOnly);
+        }
+        self.engine.set_order(oid, term_id, order)?;
+        self.append_wal(&OpKind::SetOrder { oid, term_id, order }, durability)?;
+        Ok(())
+    }
+
+    /// Respace ordered collection `term_id` at 2²⁰ intervals.
+    pub fn renumber_sequence(&mut self, term_id: u64, durability: Durability) -> Result<(), EngineError> {
+        if self.read_only {
+            return Err(EngineError::ReadOnly);
+        }
+        self.engine.renumber_sequence(term_id);
+        self.append_wal(&OpKind::RenumberSequence { term_id }, durability)?;
+        Ok(())
+    }
+
+    /// Place `oid` after the last member of ordered collection `term_id`.
+    pub fn append_to_collection(&mut self, oid: ObjectId, term_id: u64, durability: Durability) -> Result<(), EngineError> {
+        let order = match self.engine.append_order(term_id) {
+            Some(order) => order,
+            None => {
+                self.renumber_sequence(term_id, durability)?;
+                self.engine.append_order(term_id).ok_or(EngineError::NotImplemented("collection longer than 2⁴⁴ members"))?
+            }
+        };
+        self.set_order(oid, term_id, order, durability)
+    }
+
+    /// Place `oid` between members `after` and `before` (either absent at an
+    /// end) of ordered collection `term_id`, renumbering first when they touch.
+    pub fn insert_into_collection(
+        &mut self,
+        oid: ObjectId,
+        term_id: u64,
+        after: Option<ObjectId>,
+        before: Option<ObjectId>,
+        durability: Durability,
+    ) -> Result<(), EngineError> {
+        let order = match self.engine.order_between(term_id, after, before) {
+            Some(order) => order,
+            None => {
+                self.renumber_sequence(term_id, durability)?;
+                self.engine
+                    .order_between(term_id, after, before)
+                    .ok_or(EngineError::NotInCollection { oid: after.or(before).unwrap_or(oid), term_id })?
+            }
+        };
+        self.set_order(oid, term_id, order, durability)
+    }
+
     /// Write the open journal set if a `Buffered` entry's deadline is at or
     /// before `now_ns` (physical time from the caller's clock); never blocks
     /// on anything else. Returns whether it wrote.
@@ -1138,6 +1202,11 @@ fn load_all_regions<D: BlockDevice>(
         ForwardIndex::default()
     } else {
         ForwardIndex::load_from_region(device, addressing, offset(root.forward_index_root)?)?
+    };
+    engine.sequences = if root.sequences_root.is_null() {
+        SequenceIndex::default()
+    } else {
+        SequenceIndex::load_from_region(device, offset(root.sequences_root)?)?
     };
     engine.object_table = if root.object_table_root.is_null() {
         ObjectTable::default()

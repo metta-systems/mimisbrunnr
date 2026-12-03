@@ -516,6 +516,10 @@ fn opkind_summary(op: &OpKind) -> String {
         OpKind::WriteBlob { oid, size, .. } => {
             format!("WriteBlob(#{}, {} B)", oid.local_seq(), size)
         }
+        OpKind::SetOrder { oid, term_id, order } => {
+            format!("SetOrder(#{}, term={term_id:#x}, order={order})", oid.local_seq())
+        }
+        OpKind::RenumberSequence { term_id } => format!("RenumberSequence(term={term_id:#x})"),
     }
 }
 

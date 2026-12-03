@@ -31,6 +31,7 @@ mod faceted;
 mod forward_index;
 mod normalised_value;
 mod postings;
+mod sequences;
 mod terms;
 
 pub use {
@@ -54,6 +55,7 @@ pub use {
         CONTAINER_ARRAY, CONTAINER_BITMAP, CONTAINER_HEAD_SIZE, CONTAINER_RUN, CONTAINER_WHITEOUT,
         ContainerHead, PostingsArea, PostingsKey, decode_container, encode_container,
     },
+    sequences::{SEQUENCE_SPACING, SequenceIndex, SequenceKey, encode_score},
     terms::{
         DICT_ENTRY_SIZE, DICT_FLAG_EXACT, DICT_FLAG_HAS_ROLLUP, DICT_FLAG_INLINE,
         DICT_FLAG_TERM_SET, DICT_FLAG_WHITEOUT, DictEntry, DictKey, FIRST_ALLOCATED_TERM_ID,

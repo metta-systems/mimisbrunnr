@@ -729,6 +729,88 @@ fn flush_due_seals_buffered_mutations_only_after_their_deadline() {
     assert!(de.engine.terms.tag_contains(tag, oid));
 }
 
+/// Members of collection `term_id` in sequence order, each checked against its order slot.
+fn ordered_members(engine: &mut Engine, term_id: u64) -> Vec<ObjectId> {
+    let members = engine.sequences.members(term_id);
+    for (order, oid) in &members {
+        assert_eq!(engine.forward_index.order_slot(*oid, term_id), Some(*order), "{oid:?}'s slot equals its key");
+    }
+    members.into_iter().map(|(_, oid)| oid).collect()
+}
+
+#[test]
+fn a_1000_member_playlist_keeps_its_order_through_inserts_a_renumber_and_reopen() {
+    let tmp = TempDir::new().unwrap();
+    let (cfg, cfg_path) = small_pool(&tmp);
+    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let playlist = de.engine.register_tag("playlist");
+    let term = u64::from(playlist.raw());
+    let mut expected = Vec::new();
+    for _ in 0..1_000 {
+        let oid = de.create_object(BUFFERED).unwrap();
+        de.add_tag(oid, playlist, BUFFERED).unwrap();
+        de.append_to_collection(oid, term, BUFFERED).unwrap();
+        expected.push(oid);
+    }
+    // Insert repeatedly just after member 10 until the gap closes and forces a renumber.
+    for _ in 0..25 {
+        let oid = de.create_object(BUFFERED).unwrap();
+        de.add_tag(oid, playlist, BUFFERED).unwrap();
+        de.insert_into_collection(oid, term, Some(expected[10]), Some(expected[11]), BUFFERED).unwrap();
+        expected.insert(11, oid);
+    }
+    let renumbered = de.engine.oplog.since(0).any(|entry| matches!(entry.op, OpKind::RenumberSequence { .. }));
+    assert!(renumbered, "25 inserts into one 2²⁰ gap renumber");
+    assert_eq!(ordered_members(&mut de.engine, term), expected);
+    de.commit().unwrap();
+    // After the checkpoint, journaled only: one more move to the front.
+    let moved = expected.remove(500);
+    de.insert_into_collection(moved, term, None, Some(expected[0]), SYNC).unwrap();
+    expected.insert(0, moved);
+    drop(de);
+
+    let mut de = DiskEngine::open(&cfg_path).unwrap();
+    assert_eq!(ordered_members(&mut de.engine, term), expected);
+}
+
+#[test]
+fn a_ranked_collection_scans_in_score_order() {
+    let mut e = Engine::new(1);
+    let top = e.register_tag("top");
+    let term = u64::from(top.raw());
+    let scores = [3.5f32, -1.0, 9.25, 0.0, 2.0];
+    let objects: Vec<ObjectId> = scores.iter().map(|_| e.create_object()).collect();
+    for (oid, score) in objects.iter().zip(scores) {
+        e.add_tag(*oid, top).unwrap();
+        e.set_order(*oid, term, mimisbrunnr_index::encode_score(score)).unwrap();
+    }
+    let by_score: Vec<ObjectId> = [1, 3, 4, 0, 2].map(|index| objects[index]).into();
+    assert_eq!(ordered_members(&mut e, term), by_score);
+    let outsider = e.create_object();
+    assert!(matches!(e.set_order(outsider, term, 1), Err(EngineError::NotInCollection { .. })));
+}
+
+#[test]
+fn removing_moving_and_deleting_a_member_read_only_its_own_sequence_key() {
+    let mut e = Engine::new(1);
+    let playlist = e.register_tag("playlist");
+    let term = u64::from(playlist.raw());
+    let objects: Vec<ObjectId> = (0..10).map(|_| e.create_object()).collect();
+    for (index, oid) in objects.iter().enumerate() {
+        e.add_tag(*oid, playlist).unwrap();
+        e.set_order(*oid, term, (index as u64 + 1) << 20).unwrap();
+    }
+    let scans = e.sequences.scan_count();
+    e.remove_tag(objects[2], playlist).unwrap();
+    e.set_order(objects[5], term, 1).unwrap();
+    e.delete_object(objects[7]).unwrap();
+    assert_eq!(e.sequences.scan_count(), scans, "no range read of the sequence");
+    let members = ordered_members(&mut e, term);
+    assert_eq!(members.len(), 8);
+    assert_eq!(members[0], objects[5]);
+    assert!(!members.contains(&objects[2]) && !members.contains(&objects[7]));
+}
+
 #[test]
 fn term_ids_are_identical_after_reopen_and_after_journal_replay() {
     let tmp = TempDir::new().unwrap();

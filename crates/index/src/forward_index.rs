@@ -77,6 +77,8 @@ pub struct ForwardEntry {
     pub tags: BTreeSet<TagId>,
     /// Direct attribute and relation terms.
     pub terms: BTreeSet<u64>,
+    /// Order slots: the object's place in each collection term it carries.
+    pub orders: BTreeMap<u64, u64>,
     /// Last change to the direct terms.
     pub modified_ns: i64,
 }
@@ -152,6 +154,21 @@ impl ForwardIndex {
             }
             removed
         })
+    }
+
+    /// `oid`'s order slot for collection term `term_id`.
+    pub fn order_slot(&self, oid: ObjectId, term_id: u64) -> Option<u64> {
+        self.entry(oid).and_then(|entry| entry.orders.get(&term_id).copied())
+    }
+
+    /// Set `oid`'s order slot for `term_id`, returning the previous one.
+    pub fn set_order_slot(&mut self, oid: ObjectId, term_id: u64, order: u64) -> Option<u64> {
+        self.entries.entry(oid.to_u64()).or_default().orders.insert(term_id, order)
+    }
+
+    /// Clear `oid`'s order slot for `term_id`, returning it.
+    pub fn remove_order_slot(&mut self, oid: ObjectId, term_id: u64) -> Option<u64> {
+        self.entries.get_mut(&oid.to_u64()).and_then(|entry| entry.orders.remove(&term_id))
     }
 
     /// Drop `oid`'s entry, returning it.
@@ -250,8 +267,9 @@ fn push_offsets(out: &mut Vec<u8>, offsets: impl Iterator<Item = u64>, width: u8
 fn encode_arrays(entry: &ForwardEntry) -> Result<(ForwardHead, Vec<u8>), IndexError> {
     let tags: Vec<u64> = entry.tags.iter().map(|tag| u64::from(tag.raw())).collect();
     let terms: Vec<u64> = entry.terms.iter().copied().collect();
-    if tags.len() > usize::from(u16::MAX) || terms.len() > usize::from(u16::MAX) {
-        return Err(IndexError::AssertionCountOverflow { count: tags.len().max(terms.len()) });
+    let largest = tags.len().max(terms.len()).max(entry.orders.len());
+    if largest > usize::from(u16::MAX) {
+        return Err(IndexError::AssertionCountOverflow { count: largest });
     }
     let tag_base = tags.first().copied().unwrap_or(0);
     let other_base = terms.first().copied().unwrap_or(0);
@@ -264,12 +282,17 @@ fn encode_arrays(entry: &ForwardEntry) -> Result<(ForwardHead, Vec<u8>), IndexEr
         other_width,
         tag_base: tag_base as u32,
         other_base,
+        order_count: entry.orders.len() as u16,
         modified_ns: entry.modified_ns,
         ..ForwardHead::default()
     };
     let mut arrays = Vec::new();
     push_offsets(&mut arrays, tags.iter().map(|tag| tag - tag_base), tag_width);
     push_offsets(&mut arrays, terms.iter().map(|term| term - other_base), other_width);
+    for (term_id, order) in &entry.orders {
+        arrays.extend_from_slice(&term_id.to_le_bytes());
+        arrays.extend_from_slice(&order.to_le_bytes());
+    }
     Ok((head, arrays))
 }
 
@@ -278,13 +301,14 @@ fn decode_arrays(head: &ForwardHead, arrays: &[u8]) -> Result<ForwardEntry, Inde
     if ![1, 2, 4].contains(&head.tag_width) || ![1, 2, 4, 8].contains(&head.other_width) {
         return Err(corrupt("offset width not allowed"));
     }
-    if head.order_count != 0 || head.annotation_count != 0 {
-        // TODO(INDEX15): order slots. Annotation slots come with relation annotations.
-        return Err(corrupt("order or annotation slots this build does not read"));
+    if head.annotation_count != 0 {
+        // TODO(INDEX20): annotation slots.
+        return Err(corrupt("annotation slots this build does not read"));
     }
     let tag_bytes = (usize::from(head.tag_count) * usize::from(head.tag_width)).next_multiple_of(8);
     let other_bytes = (usize::from(head.other_count) * usize::from(head.other_width)).next_multiple_of(8);
-    if arrays.len() != tag_bytes + other_bytes {
+    let order_bytes = usize::from(head.order_count) * 16;
+    if arrays.len() != tag_bytes + other_bytes + order_bytes {
         return Err(corrupt("array length disagrees with the counts"));
     }
     let read = |bytes: &[u8], index: usize, width: u8| {
@@ -307,7 +331,17 @@ fn decode_arrays(head: &ForwardHead, arrays: &[u8]) -> Result<ForwardEntry, Inde
     if tags.len() != usize::from(head.tag_count) || terms.len() != usize::from(head.other_count) {
         return Err(corrupt("offsets repeat"));
     }
-    Ok(ForwardEntry { tags, terms, modified_ns: head.modified_ns })
+    let word = |offset: usize| u64::from_le_bytes(arrays[offset..offset + 8].try_into().expect("8 bytes"));
+    let mut orders = BTreeMap::new();
+    for slot in 0..usize::from(head.order_count) {
+        let at = tag_bytes + other_bytes + slot * 16;
+        let term_id = word(at);
+        if orders.last_key_value().is_some_and(|(last, _)| *last >= term_id) {
+            return Err(corrupt("order slots not ascending"));
+        }
+        orders.insert(term_id, word(at + 8));
+    }
+    Ok(ForwardEntry { tags, terms, orders, modified_ns: head.modified_ns })
 }
 
 const REGION_SIZE_LOG2: u8 = 18;
@@ -454,6 +488,7 @@ mod tests {
             tags: [17, 40, 41, 300, 512, 900, 1200, 1800, 2047, 2500, 3100, 3999].map(TagId::new).into(),
             terms: [(1 << 32) + 5, (1 << 32) + 6, (1 << 32) + 4000].into(),
             modified_ns: 1_700_000_000,
+            ..ForwardEntry::default()
         };
         let (head, arrays) = encode_arrays(&entry).unwrap();
         assert_eq!(FORWARD_HEAD_SIZE + arrays.len(), 64);
@@ -463,7 +498,12 @@ mod tests {
 
     #[test]
     fn the_head_has_fixed_bytes() {
-        let entry = ForwardEntry { tags: [TagId::new(7), TagId::new(9)].into(), terms: [(1 << 32) + 1].into(), modified_ns: 5 };
+        let entry = ForwardEntry {
+            tags: [TagId::new(7), TagId::new(9)].into(),
+            terms: [(1 << 32) + 1].into(),
+            modified_ns: 5,
+            ..ForwardEntry::default()
+        };
         let (head, arrays) = encode_arrays(&entry).unwrap();
         let mut expected = vec![2, 0, 1, 0, 1, 1, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0];
         assert_eq!(bytemuck::bytes_of(&head), expected.as_slice());
@@ -484,6 +524,8 @@ mod tests {
         for tag in 0..100u32 {
             index.add_tag(oid(3), TagId::new(tag * 40_000), 14);
         }
+        index.set_order_slot(oid(1), 3, 1 << 20);
+        index.set_order_slot(oid(1), (1 << 32) + 9, 7);
         let (regions, back) = flush_and_load(&index);
         assert_eq!(regions, 1, "the 3 000-term object spills");
         assert_eq!(back, index);

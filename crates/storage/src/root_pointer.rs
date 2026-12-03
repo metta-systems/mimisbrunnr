@@ -86,7 +86,7 @@ pub struct RootPointer {
     pub reconcile_work_root: BlockRef,          // [256..272]
     pub reconcile_high_prio_root: BlockRef,     // [272..288]
     pub reconcile_work_phys_root: BlockRef,     // [288..304]
-    pub reconcile_high_prio_phys_root: BlockRef,// [304..320]
+    pub sequences_root: BlockRef,               // [304..320]
     pub reconcile_pending_root: BlockRef,       // [320..336]
     pub reconcile_scan_root: BlockRef,          // [336..352]
     pub disks_overflow_root: BlockRef,          // [352..368]

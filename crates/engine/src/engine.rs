@@ -6,7 +6,7 @@
 //! mirrors first; the durable WAL append happens at the [`crate::DiskEngine`]
 //! layer.
 
-use mimisbrunnr_index::{ChunkIndex, ForwardIndex, TermIndex};
+use mimisbrunnr_index::{ChunkIndex, ForwardIndex, SequenceIndex, TermIndex};
 use mimisbrunnr_meta::{
     BackpointerTable, LocationTable, OBJECT_RECORD_SIZE, ObjectRecord, ObjectTable,
 };
@@ -65,6 +65,8 @@ pub struct Engine {
     pub forward_index: ForwardIndex,
     /// Term dictionary, term table and postings (INDEX-DESIGN§3–§4).
     pub terms: TermIndex,
+    /// Order of ordered and ranked collections (INDEX-DESIGN§3.3).
+    pub sequences: SequenceIndex,
     pub chunk_index: ChunkIndex,
     pub ontology: OntologyState,
     /// Closure tables of the ontology's rules (INDEX-DESIGN§2.4); derived,
@@ -107,6 +109,7 @@ impl Engine {
             freespace_lru: FreespaceLru::new(),
             forward_index: ForwardIndex::new(),
             terms: TermIndex::new(),
+            sequences: SequenceIndex::new(),
             chunk_index: ChunkIndex::new(),
             ontology: OntologyState::new(),
             closures: ClosureTables::default(),
@@ -210,6 +213,7 @@ impl Engine {
         if !self.forward_index.remove_tag(oid, tag, modified_ns) {
             return false;
         }
+        self.leave_collection(oid, u64::from(tag.raw()));
         let lost: Vec<TagId> = before.difference(&self.tag_closure(oid)).copied().collect();
         for lost_tag in lost {
             self.terms.remove_tag_member(lost_tag, oid);
@@ -231,12 +235,90 @@ impl Engine {
         let removed = self.forward_index.remove_term(oid, term_id, modified_ns);
         if removed {
             self.terms.remove_posting(term_id, oid);
+            self.leave_collection(oid, term_id);
         }
         removed
     }
 
+    /// Drop `oid`'s place in collection `term_id`: its order slot names the
+    /// one sequence key to remove.
+    fn leave_collection(&mut self, oid: ObjectId, term_id: u64) {
+        if let Some(order) = self.forward_index.remove_order_slot(oid, term_id) {
+            self.sequences.remove(term_id, order, oid);
+        }
+    }
+
+    /// Whether `oid` carries `term_id` directly, as a tag or another term.
+    fn carries_directly(&self, oid: ObjectId, term_id: u64) -> bool {
+        self.forward_index.entry(oid).is_some_and(|entry| match u32::try_from(term_id) {
+            Ok(tag) => entry.tags.contains(&TagId::new(tag)),
+            Err(_) => entry.terms.contains(&term_id),
+        })
+    }
+
+    /// Place `oid` at `order` in collection `term_id`, moving its one
+    /// sequence key (INDEX-DESIGN§3.3).
+    pub(crate) fn apply_set_order(&mut self, oid: ObjectId, term_id: u64, order: u64) -> Result<(), EngineError> {
+        if !self.carries_directly(oid, term_id) {
+            return Err(EngineError::NotInCollection { oid, term_id });
+        }
+        if let Some(previous) = self.forward_index.set_order_slot(oid, term_id, order) {
+            self.sequences.remove(term_id, previous, oid);
+        }
+        self.sequences.insert(term_id, order, oid);
+        Ok(())
+    }
+
+    /// Respace `term_id` at 2²⁰ intervals and rewrite the order slots it moves.
+    pub(crate) fn apply_renumber(&mut self, term_id: u64) {
+        for (oid, order) in self.sequences.renumber(term_id) {
+            self.forward_index.set_order_slot(oid, term_id, order);
+        }
+    }
+
+    /// Place `oid` at `order` in collection `term_id`: a position for an
+    /// ordered collection, an encoded score for a ranked one.
+    pub fn set_order(&mut self, oid: ObjectId, term_id: u64, order: u64) -> Result<(), EngineError> {
+        if self.object_table.get(oid.to_u64()).is_none() {
+            return Err(EngineError::ObjectNotFound(oid));
+        }
+        self.apply_set_order(oid, term_id, order)?;
+        let ts = self.clock.now();
+        self.oplog.record(OpKind::SetOrder { oid, term_id, order }, 0, ts);
+        Ok(())
+    }
+
+    /// Respace collection `term_id`.
+    pub fn renumber_sequence(&mut self, term_id: u64) {
+        self.apply_renumber(term_id);
+        let ts = self.clock.now();
+        self.oplog.record(OpKind::RenumberSequence { term_id }, 0, ts);
+    }
+
+    /// The position after the last member of ordered collection `term_id`.
+    pub fn append_order(&mut self, term_id: u64) -> Option<u64> {
+        self.sequences.next_append_order(term_id)
+    }
+
+    /// The midpoint between `after` and `before` (either absent at an end)
+    /// in ordered collection `term_id`, read from their order slots; `None`
+    /// when they are adjacent and the collection needs renumbering first.
+    pub fn order_between(&self, term_id: u64, after: Option<ObjectId>, before: Option<ObjectId>) -> Option<u64> {
+        let low = after.map_or(Some(0), |oid| self.forward_index.order_slot(oid, term_id))?;
+        let high = match before {
+            Some(oid) => self.forward_index.order_slot(oid, term_id)?,
+            None => low.checked_add(2 * mimisbrunnr_index::SEQUENCE_SPACING)?,
+        };
+        (high > low + 1).then(|| low + (high - low) / 2)
+    }
+
     /// Drop `oid` from the postings of every term of its closure.
     fn remove_postings(&mut self, oid: ObjectId) {
+        let orders: Vec<(u64, u64)> =
+            self.forward_index.entry(oid).map(|entry| entry.orders.iter().map(|(term, order)| (*term, *order)).collect()).unwrap_or_default();
+        for (term_id, order) in orders {
+            self.sequences.remove(term_id, order, oid);
+        }
         let tags = self.tag_closure(oid);
         let terms: Vec<u64> = self.forward_index.entry(oid).map(|entry| entry.terms.iter().copied().collect()).unwrap_or_default();
         for tag in tags {

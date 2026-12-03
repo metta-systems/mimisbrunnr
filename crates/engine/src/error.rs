@@ -58,6 +58,10 @@ pub enum EngineError {
     #[error("object not found: {0}")]
     ObjectNotFound(ObjectId),
 
+    /// An object can take an order slot only for a term it carries directly.
+    #[error("{oid} does not carry collection term {term_id:#x}")]
+    NotInCollection { oid: ObjectId, term_id: u64 },
+
     #[error("LSN {0} already applied")]
     LsnAlreadyApplied(u64),
 

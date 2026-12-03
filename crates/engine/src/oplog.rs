@@ -45,6 +45,10 @@ pub enum OpKind {
         predicate: TagId,
         target: ObjectId,
     },
+    /// Place an object in a collection term it carries (INDEX-DESIGN§3.3).
+    SetOrder { oid: ObjectId, term_id: u64, order: u64 },
+    /// Respace a collection's positions.
+    RenumberSequence { term_id: u64 },
     /// Non-chunked blob write — content metadata only; the blob bytes go to
     /// the blob zone.
     WriteBlob {

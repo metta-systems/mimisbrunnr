@@ -4,7 +4,7 @@ Design: [engine-design.md](engine-design.md) · Decisions: [engine-decisions.md]
 
 ## Live trees
 
-- [ ] **ENGINE1 — Long-lived `LoadedNode` per tree.** Replace the per-commit rebuild of every tree with one cached `LoadedNode` per tree; mutations route through `insert` / `remove`, lookups through the cached merged view, and `save_index_state` appends a run for each dirty tree only; each node's `JournalPin` reaches the journal through `Wal::set_pins`. Acceptance: modifying one entry in a populated tree grows its region by one run; 100 lookups without a flush rebuild no merged view.
+- [ ] **ENGINE1 — Long-lived `LoadedNode` per tree.** Replace the per-commit rebuild of every tree with one cached `LoadedNode` per tree; mutations route through `insert` / `remove`, lookups through the cached merged view, and `save_index_state` appends a run for each dirty tree only; each node's `JournalPin` reaches the journal through `Wal::set_pins`; no index structure is mirrored whole in memory — the term dictionary, postings and forward index are read through cached nodes. Acceptance: modifying one entry in a populated tree grows its region by one run; 100 lookups without a flush rebuild no merged view; after mount, resident memory does not grow with the number of postings until they are read.
 - [ ] **ENGINE2 — Compaction hook in commit.** After appending, a tree that meets `should_compact` is compacted into a fresh region and the root slot (or parent inner node) is updated. Prerequisites: ENGINE1, [BTREE7](btree-implementation-plan.md), ENGINE3.
 
 ## Copy-on-write commit

@@ -30,8 +30,8 @@ use mimisbrunnr_types::{ObjectId, ObjectState, TagId};
 use mimisbrunnr_journal::{
     AddRelation as WalAddRelation, AddTag as WalAddTag, CreateObject as WalCreateObject,
     DeleteObject as WalDeleteObject, RemoveAttr as WalRemoveAttr,
-    RemoveRelation as WalRemoveRelation, RemoveTag as WalRemoveTag, SetAttr as WalSetAttr,
-    WalOp, WalOpKind, WriteBlob as WalWriteBlob,
+    RemoveRelation as WalRemoveRelation, RemoveTag as WalRemoveTag, RenumberSequence, SetAttr as WalSetAttr,
+    SetOrder, WalOp, WalOpKind, WriteBlob as WalWriteBlob,
 };
 
 use crate::{Engine, EngineError, OpKind};
@@ -85,6 +85,10 @@ pub fn project_op(op: &OpKind) -> WalOp {
             predicate: predicate.raw(),
             target: target.to_u64(),
         }),
+        OpKind::SetOrder { oid, term_id, order } => {
+            WalOp::SetOrder(SetOrder { oid: oid.to_u64(), term_id: *term_id, order: *order })
+        }
+        OpKind::RenumberSequence { term_id } => WalOp::RenumberSequence(RenumberSequence { term_id: *term_id }),
         OpKind::WriteBlob {
             oid,
             content_hash,
@@ -160,12 +164,12 @@ pub fn replay_wal_op(
             let oid = ObjectId::from_u64(p.oid);
             engine.replay_write_blob(oid, p.content_hash, p.size, lsn)?;
         }
+        WalOp::SetOrder(p) => engine.apply_set_order(ObjectId::from_u64(p.oid), p.term_id, p.order)?,
+        WalOp::RenumberSequence(p) => engine.apply_renumber(p.term_id),
         // Ops outside the engine's mutation surface — silently skipped during
         // replay. Each is owned by its own subsystem and recovered there.
         WalOp::Checkpoint(_)
         | WalOp::SetRelationAnnotation(_)
-        | WalOp::SetOrder(_)
-        | WalOp::RenumberSequence(_)
         | WalOp::WriteInline(_)
         | WalOp::AppendChunks(_)
         | WalOp::ReplaceChunks(_)
