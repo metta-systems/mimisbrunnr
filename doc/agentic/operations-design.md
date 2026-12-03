@@ -55,7 +55,7 @@ End-to-end checks that show the target system exists. Each is owned by the plan 
 
 | Scenario | Item |
 |---|---|
-| `brunnr create`, `mimir tag`, `mimir query` round-trip returns the expected ObjectId set with no path argument | [TOOLING3](tooling-implementation-plan.md) |
+| `brunnr create`, `mimir tag`, `mimir query` round-trip returns the expected ObjectId set with no path argument | `bin/mimir/tests/end_to_end.rs` |
 | An ontology rule on a tag (for example `archive` implies cold tier) re-places matching objects without a separate user action | [POOL2](pool-implementation-plan.md) |
 | A pool written on the host into a partition of an SD-card image is opened by the `no_std` build of the engine over a sector-reading `BlockDevice`, and a query for `doom1.wad` returns its exact bytes | [ENGINE10](engine-implementation-plan.md) |
 | Snapshot create, then a query with that `snapshot_id`, returns the old assertion graph and resolves blob reads from the snapshot | [SNAPSHOT6](snapshots-implementation-plan.md) |
@@ -70,7 +70,7 @@ End-to-end checks that show the target system exists. Each is owned by the plan 
 | `type` | The type system rules out the failure | `cargo check --workspace` |
 | `L1` | Unit and property tests in the crate under test | `cargo test -p <crate>` |
 | `L2` | Integration tests across crates | `cargo test --workspace` |
-| `L3` | End-to-end runs of `brunnr` / `mimir` on `FileBlockDevice` pools | [TOOLING3](tooling-implementation-plan.md) |
+| `L3` | End-to-end runs of `brunnr` / `mimir` on `FileBlockDevice` pools | `cargo test -p mimir --test end_to_end` |
 | `L4` | Multi-node convergence | [CLUSTER6](cluster-implementation-plan.md) |
 | `DB` | On-disk invariant check of a pool | [TOOLING4](tooling-implementation-plan.md) |
 | `manual` | An operator procedure and its recorded outcome | operator |
