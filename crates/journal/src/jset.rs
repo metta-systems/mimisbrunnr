@@ -85,6 +85,16 @@ pub(crate) fn encode_single(
     encode(seq, last_seq, &[(op_kind, payload)], timestamp)
 }
 
+/// Bytes of a jset's entries (heads and payloads) for payloads of `payload_lens`.
+pub(crate) fn entries_len(payload_lens: impl IntoIterator<Item = usize>) -> usize {
+    payload_lens.into_iter().map(|len| size_of::<EntryHead>() + len).sum()
+}
+
+/// Whether a jset of `entry_count` entries totalling `entries_len` bytes fits the cap.
+pub(crate) fn fits(entry_count: usize, entries_len: usize) -> bool {
+    (size_of::<JsetHeader>() + entries_len).next_multiple_of(BLOCK_SIZE) <= JSET_MAX_SIZE && entry_count <= 1 << 16
+}
+
 /// One jset holding `entries` in order, every entry at the jset's base
 /// timestamp (their logical clocks follow in entry order on decode).
 pub(crate) fn encode(
@@ -93,9 +103,9 @@ pub(crate) fn encode(
     entries: &[(WalOpKind, &[u8])],
     timestamp: HybridTimestamp,
 ) -> Result<Vec<u64>, WalError> {
-    let entries_len: usize = entries.iter().map(|(_, payload)| size_of::<EntryHead>() + payload.len()).sum();
+    let entries_len = entries_len(entries.iter().map(|(_, payload)| payload.len()));
     let size = (size_of::<JsetHeader>() + entries_len).next_multiple_of(BLOCK_SIZE);
-    if size > JSET_MAX_SIZE || entries.len() > 1 << 16 {
+    if !fits(entries.len(), entries_len) {
         return Err(WalError::PayloadTooLarge {
             size: entries_len,
             max: JSET_MAX_SIZE - size_of::<JsetHeader>(),

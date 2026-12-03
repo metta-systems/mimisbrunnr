@@ -47,10 +47,9 @@ The term dictionary, postings and forward index replace every index structure, s
 
 ### 3. Live tree machinery
 
-1. [JOURNAL10](journal-implementation-plan.md) — durability levels.
-2. [ENGINE1](engine-implementation-plan.md) — long-lived nodes per tree.
-3. [JOURNAL4](journal-implementation-plan.md) — checkpoint cadence driver; then [ENGINE13](engine-implementation-plan.md) — step-driven engine.
-4. [SUBSCRIPTION2](subscriptions-implementation-plan.md) — per-subscription COW check.
+1. [ENGINE1](engine-implementation-plan.md) — long-lived nodes per tree.
+2. [JOURNAL4](journal-implementation-plan.md) — checkpoint cadence driver; then [ENGINE13](engine-implementation-plan.md) — step-driven engine.
+3. [SUBSCRIPTION2](subscriptions-implementation-plan.md) — per-subscription COW check.
 
 ### 4. Copy-on-write allocation
 

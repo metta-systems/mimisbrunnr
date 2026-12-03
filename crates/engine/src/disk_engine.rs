@@ -193,7 +193,7 @@ use mimisbrunnr_types::{
     ChangeInterest, DiskId, ObjectId, Query, SubscriptionId, TagId, Value,
 };
 use mimisbrunnr_unix::PathProjection;
-use mimisbrunnr_journal::{Checkpoint, OntologyDelete, OntologyPut, Wal, WalOp, WalOpKind};
+use mimisbrunnr_journal::{Checkpoint, Durability, OntologyDelete, OntologyPut, Wal, WalOp, WalOpKind};
 use mimisbrunnr_watch::{Retention, SubscriptionEngine};
 use serde::{Deserialize, Serialize};
 
@@ -744,7 +744,9 @@ impl DiskEngine {
         if self.read_only {
             return Err(EngineError::ReadOnly);
         }
-        self.journal_ontology()?;
+        // Everything the trees are about to hold is durable in the journal first.
+        self.journal_ontology(Durability::Sync)?;
+        self.wal.flush(self.primary_device.as_ref())?;
         // 1. Save index state.
         self.save_index_state()?;
 
@@ -840,43 +842,43 @@ impl DiskEngine {
     }
 
     // -------------------------------------------------------------------
-    // Public mutation surface — wraps `Engine::*`, projects to a WAL op,
-    // appends, and stamps the engine oplog with the assigned LSN.
+    // Public mutation surface — wraps `Engine::*`, projects to a WAL op and
+    // appends it with the call's durability (JOURNAL-DESIGN§1.5).
     // -------------------------------------------------------------------
 
-    pub fn create_object(&mut self) -> Result<ObjectId, EngineError> {
+    pub fn create_object(&mut self, durability: Durability) -> Result<ObjectId, EngineError> {
         if self.read_only {
             return Err(EngineError::ReadOnly);
         }
         let oid = self.engine.create_object();
-        self.append_wal(&OpKind::CreateObject { oid })?;
+        self.append_wal(&OpKind::CreateObject { oid }, durability)?;
         Ok(oid)
     }
 
-    pub fn delete_object(&mut self, oid: ObjectId) -> Result<(), EngineError> {
+    pub fn delete_object(&mut self, oid: ObjectId, durability: Durability) -> Result<(), EngineError> {
         if self.read_only {
             return Err(EngineError::ReadOnly);
         }
         self.engine.delete_object(oid)?;
-        self.append_wal(&OpKind::DeleteObject { oid })?;
+        self.append_wal(&OpKind::DeleteObject { oid }, durability)?;
         Ok(())
     }
 
-    pub fn add_tag(&mut self, oid: ObjectId, tag: TagId) -> Result<(), EngineError> {
+    pub fn add_tag(&mut self, oid: ObjectId, tag: TagId, durability: Durability) -> Result<(), EngineError> {
         if self.read_only {
             return Err(EngineError::ReadOnly);
         }
         self.engine.add_tag(oid, tag)?;
-        self.append_wal(&OpKind::AddTag { oid, tag })?;
+        self.append_wal(&OpKind::AddTag { oid, tag }, durability)?;
         Ok(())
     }
 
-    pub fn remove_tag(&mut self, oid: ObjectId, tag: TagId) -> Result<(), EngineError> {
+    pub fn remove_tag(&mut self, oid: ObjectId, tag: TagId, durability: Durability) -> Result<(), EngineError> {
         if self.read_only {
             return Err(EngineError::ReadOnly);
         }
         self.engine.remove_tag(oid, tag)?;
-        self.append_wal(&OpKind::RemoveTag { oid, tag })?;
+        self.append_wal(&OpKind::RemoveTag { oid, tag }, durability)?;
         Ok(())
     }
 
@@ -885,18 +887,25 @@ impl DiskEngine {
         oid: ObjectId,
         key: TagId,
         value: Value,
+        durability: Durability,
     ) -> Result<(), EngineError> {
         if self.read_only {
             return Err(EngineError::ReadOnly);
         }
         self.engine.set_attr(oid, key, value.clone())?;
-        self.append_wal(&OpKind::SetAttr { oid, key, value })?;
+        self.append_wal(&OpKind::SetAttr { oid, key, value }, durability)?;
         Ok(())
     }
 
     /// Remove the attribute `(key, value)`; journaled by its term
     /// (JOURNAL-DESIGN§1.3). A value never interned is no attribute of anything.
-    pub fn remove_attr(&mut self, oid: ObjectId, key: TagId, value: &Value) -> Result<(), EngineError> {
+    pub fn remove_attr(
+        &mut self,
+        oid: ObjectId,
+        key: TagId,
+        value: &Value,
+        durability: Durability,
+    ) -> Result<(), EngineError> {
         if self.read_only {
             return Err(EngineError::ReadOnly);
         }
@@ -904,7 +913,7 @@ impl DiskEngine {
             return Ok(());
         };
         self.engine.remove_attr(oid, term_id)?;
-        self.append_wal(&OpKind::RemoveAttr { oid, term_id })?;
+        self.append_wal(&OpKind::RemoveAttr { oid, term_id }, durability)?;
         Ok(())
     }
 
@@ -913,16 +922,13 @@ impl DiskEngine {
         oid: ObjectId,
         predicate: TagId,
         target: ObjectId,
+        durability: Durability,
     ) -> Result<(), EngineError> {
         if self.read_only {
             return Err(EngineError::ReadOnly);
         }
         self.engine.add_relation(oid, predicate, target)?;
-        self.append_wal(&OpKind::AddRelation {
-            oid,
-            predicate,
-            target,
-        })?;
+        self.append_wal(&OpKind::AddRelation { oid, predicate, target }, durability)?;
         Ok(())
     }
 
@@ -931,17 +937,24 @@ impl DiskEngine {
         oid: ObjectId,
         predicate: TagId,
         target: ObjectId,
+        durability: Durability,
     ) -> Result<(), EngineError> {
         if self.read_only {
             return Err(EngineError::ReadOnly);
         }
         self.engine.remove_relation(oid, predicate, target)?;
-        self.append_wal(&OpKind::RemoveRelation {
-            oid,
-            predicate,
-            target,
-        })?;
+        self.append_wal(&OpKind::RemoveRelation { oid, predicate, target }, durability)?;
         Ok(())
+    }
+
+    /// Write the open journal set if a `Buffered` entry's deadline is at or
+    /// before `now_ns` (physical time from the caller's clock); never blocks
+    /// on anything else. Returns whether it wrote.
+    pub fn flush_due(&mut self, now_ns: i64) -> Result<bool, EngineError> {
+        if self.read_only {
+            return Ok(false);
+        }
+        Ok(self.wal.flush_due(self.primary_device.as_ref(), now_ns)?)
     }
 
     /// Run the transform pipeline, persist the bytes into the in-memory
@@ -952,17 +965,21 @@ impl DiskEngine {
         &mut self,
         oid: ObjectId,
         plaintext: &[u8],
+        durability: Durability,
     ) -> Result<BlobWriteResult, EngineError> {
         if self.read_only {
             return Err(EngineError::ReadOnly);
         }
         let res = self.engine.write_blob(oid, plaintext)?;
         self.blobs.insert(oid.local_seq(), res.data.clone());
-        self.append_wal(&OpKind::WriteBlob {
-            oid,
-            content_hash: res.content_hash,
-            size: res.original_size,
-        })?;
+        self.append_wal(
+            &OpKind::WriteBlob {
+                oid,
+                content_hash: res.content_hash,
+                size: res.original_size,
+            },
+            durability,
+        )?;
         Ok(res)
     }
 
@@ -992,22 +1009,23 @@ impl DiskEngine {
         self.engine.subscribe(name, query, interest, retention)
     }
 
-    /// Install an ontology module: its records are journaled as one jset of
-    /// `OntologyPut` entries before this returns. On failure nothing changes.
+    /// Install an ontology module: its records are journaled together, in one
+    /// jset, as `OntologyPut` entries with `durability`. On failure nothing changes.
     pub fn install_ontology_module(
         &mut self,
         module: OntologyModule,
+        durability: Durability,
     ) -> Result<InstallResult, EngineError> {
         if self.read_only {
             return Err(EngineError::ReadOnly);
         }
-        // Earlier changes (ad-hoc tags) go first, in their own jset.
-        self.journal_ontology()?;
+        // Earlier changes (ad-hoc tags) go first.
+        self.journal_ontology(durability)?;
         let before = self.engine.ontology.clone();
         let result = self
             .engine
             .install_ontology_module(module)
-            .and_then(|result| self.journal_ontology().map(|()| result));
+            .and_then(|result| self.journal_ontology(durability).map(|()| result));
         if result.is_err() {
             self.engine.ontology = before;
             self.engine.subscriptions.refresh_ontology_links(&self.engine.ontology);
@@ -1039,9 +1057,9 @@ impl DiskEngine {
     // Internals.
     // -------------------------------------------------------------------
 
-    /// Journal the ontology records changed since the last call as one jset,
-    /// so they replay before any later entry that names their tags.
-    fn journal_ontology(&mut self) -> Result<(), EngineError> {
+    /// Journal the ontology records changed since the last call, all in one
+    /// jset, so they replay before any later entry that names their tags.
+    fn journal_ontology(&mut self, durability: Durability) -> Result<(), EngineError> {
         let ops: Vec<WalOp> = self
             .engine
             .ontology
@@ -1052,14 +1070,18 @@ impl DiskEngine {
                 None => WalOp::OntologyDelete(OntologyDelete { record_kind, a, b }),
             })
             .collect();
-        self.wal.append_batch(self.primary_device.as_ref(), &ops, self.engine.clock.now())?;
+        // An empty `Sync` batch would flush the open jset early; the op after it does that.
+        if !ops.is_empty() {
+            self.wal.append_batch(self.primary_device.as_ref(), &ops, self.engine.clock.now(), durability)?;
+        }
         Ok(())
     }
 
-    fn append_wal(&mut self, op: &OpKind) -> Result<u64, EngineError> {
-        self.journal_ontology()?;
+    fn append_wal(&mut self, op: &OpKind, durability: Durability) -> Result<u64, EngineError> {
+        self.journal_ontology(durability)?;
         let wal_op = project_op(op);
-        Ok(self.wal.append(self.primary_device.as_ref(), &wal_op, self.engine.clock.now())?)
+        let lsns = self.wal.append_batch(self.primary_device.as_ref(), &[wal_op], self.engine.clock.now(), durability)?;
+        Ok(lsns[0])
     }
 }
 

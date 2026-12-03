@@ -6,8 +6,10 @@
 use std::{ops::Bound, path::PathBuf};
 
 use mimisbrunnr_engine::{
-    DiskEngine, Engine, EngineError, HybridClock, OpKind, OpLog, project_op, replay_wal_op,
+    DiskEngine, Durability, Engine, EngineError, HybridClock, OpKind, OpLog, project_op, replay_wal_op,
 };
+
+const SYNC: Durability = Durability::Sync;
 use mimisbrunnr_ontology::{OntologyModule, TagDefinition, TagSemantics};
 use mimisbrunnr_pool::{DiskConfigEntry, PoolConfig};
 use mimisbrunnr_types::{
@@ -428,8 +430,8 @@ fn disk_engine_create_open_round_trip_preserves_tag() {
 
     let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
     let tag = de.engine.register_tag("persistent");
-    let oid = de.create_object().unwrap();
-    de.add_tag(oid, tag).unwrap();
+    let oid = de.create_object(SYNC).unwrap();
+    de.add_tag(oid, tag, SYNC).unwrap();
     de.commit().unwrap();
     drop(de);
 
@@ -485,13 +487,13 @@ fn a_crash_after_an_install_and_before_the_checkpoint_replays_records_and_postin
         tags: vec![label("vehicle"), label("car")],
         implications: vec![("car".into(), "vehicle".into())],
         relations: vec![],
-    })
+    }, SYNC)
     .unwrap();
     let (car, vehicle) = (de.engine.resolve_tag_name("car").unwrap(), de.engine.resolve_tag_name("vehicle").unwrap());
     let adhoc = de.engine.register_tag("adhoc");
-    let oid = de.create_object().unwrap();
-    de.add_tag(oid, car).unwrap();
-    de.add_tag(oid, adhoc).unwrap();
+    let oid = de.create_object(SYNC).unwrap();
+    de.add_tag(oid, car, SYNC).unwrap();
+    de.add_tag(oid, adhoc, SYNC).unwrap();
     let uids = de.engine.ontology.uids.clone();
     drop(de); // no commit: the ontology exists only in the journal
 
@@ -541,7 +543,7 @@ fn a_module_removal_before_a_crash_replays_as_deletes() {
     let (car, _) = install_car_vehicle(&mut de.engine);
     de.commit().unwrap();
     de.engine.ontology.scrub(&"core".to_string()).unwrap();
-    de.create_object().unwrap(); // journals the pending deletes first
+    de.create_object(SYNC).unwrap(); // journals the pending deletes first
     drop(de);
 
     let de = DiskEngine::open(&cfg_path).unwrap();
@@ -586,8 +588,8 @@ fn disk_engine_read_blob_round_trips_in_memory() {
     let (cfg, cfg_path) = small_pool(&tmp);
     let mut de = DiskEngine::create(cfg, cfg_path).unwrap();
 
-    let oid = de.create_object().unwrap();
-    let res = de.write_blob(oid, b"phase-r0 payload").unwrap();
+    let oid = de.create_object(SYNC).unwrap();
+    let res = de.write_blob(oid, b"phase-r0 payload", SYNC).unwrap();
     assert_eq!(res.original_size, 16);
 
     let got = de.read_blob(oid).unwrap();
@@ -606,13 +608,13 @@ fn disk_engine_replays_wal_past_last_checkpoint() {
 
     let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
     let tag = de.engine.register_tag("checkpoint-tag");
-    let oid1 = de.create_object().unwrap();
-    de.add_tag(oid1, tag).unwrap();
+    let oid1 = de.create_object(SYNC).unwrap();
+    de.add_tag(oid1, tag, SYNC).unwrap();
     de.commit().unwrap();
 
     // Add more state without committing — the WAL should carry these.
-    let oid2 = de.create_object().unwrap();
-    de.add_tag(oid2, tag).unwrap();
+    let oid2 = de.create_object(SYNC).unwrap();
+    de.add_tag(oid2, tag, SYNC).unwrap();
     drop(de);
 
     let de2 = DiskEngine::open(&cfg_path).unwrap();
@@ -622,22 +624,69 @@ fn disk_engine_replays_wal_past_last_checkpoint() {
     assert_eq!(bm.len(), 2, "expected both oids; got {bm:?}");
 }
 
+const BUFFERED: Durability = Durability::Buffered { max_delay: std::time::Duration::from_secs(1) };
+
+#[test]
+fn buffered_mutations_are_lost_without_a_seal_and_kept_by_a_later_sync() {
+    let tmp = TempDir::new().unwrap();
+    let (cfg, cfg_path) = small_pool(&tmp);
+    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let tag = de.engine.register_tag("seen");
+    de.commit().unwrap();
+    let lost = de.create_object(BUFFERED).unwrap();
+    de.add_tag(lost, tag, BUFFERED).unwrap();
+    drop(de); // a crash before any seal
+
+    let mut de = DiskEngine::open(&cfg_path).unwrap();
+    assert!(de.engine.query(&Query::HasTag(tag)).unwrap().is_empty(), "never durable");
+    let objects: Vec<ObjectId> = (0..100).map(|_| de.create_object(BUFFERED).unwrap()).collect();
+    for oid in &objects {
+        de.add_tag(*oid, tag, BUFFERED).unwrap();
+    }
+    let last = de.create_object(SYNC).unwrap(); // seals the 200 buffered entries with it
+    drop(de);
+
+    let de = DiskEngine::open(&cfg_path).unwrap();
+    assert_eq!(de.engine.query(&Query::HasTag(tag)).unwrap().len(), 100);
+    assert!(de.engine.object_table.get(last.to_u64()).is_some());
+}
+
+#[test]
+fn flush_due_seals_buffered_mutations_only_after_their_deadline() {
+    let tmp = TempDir::new().unwrap();
+    let (cfg, cfg_path) = small_pool(&tmp);
+    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let tag = de.engine.register_tag("seen");
+    de.commit().unwrap();
+    let before = de.engine.clock.now().physical_ns;
+    let oid = de.create_object(BUFFERED).unwrap();
+    de.add_tag(oid, tag, BUFFERED).unwrap();
+    assert!(!de.flush_due(before).unwrap(), "the deadline is a second after the write");
+    let after_deadline = before + 2_000_000_000;
+    assert!(de.flush_due(after_deadline).unwrap());
+    assert!(!de.flush_due(after_deadline).unwrap(), "nothing left to seal");
+    drop(de);
+
+    let de = DiskEngine::open(&cfg_path).unwrap();
+    assert!(de.engine.tag_index.contains(tag, oid));
+}
+
 #[test]
 fn term_ids_are_identical_after_reopen_and_after_journal_replay() {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
     let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
     let key = de.engine.register_tag("name");
-    let oid = de.create_object().unwrap();
+    let oid = de.create_object(SYNC).unwrap();
     let committed = Value::Text("committed".into());
     let removed = Value::Text("set then removed".into());
     let journaled = Value::Text("journaled after the checkpoint".into());
-    de.set_attr(oid, key, committed.clone()).unwrap();
-    de.set_attr(oid, key, removed.clone()).unwrap();
-    de.remove_attr(oid, key, &removed).unwrap();
+    de.set_attr(oid, key, committed.clone(), SYNC).unwrap();
+    de.set_attr(oid, key, removed.clone(), SYNC).unwrap();
+    de.remove_attr(oid, key, &removed, SYNC).unwrap();
     de.commit().unwrap();
-    de.set_attr(oid, key, journaled.clone()).unwrap();
-    de.remove_attr(oid, key, &committed).unwrap();
+    de.set_attr(oid, key, journaled.clone(), SYNC).unwrap();
+    de.remove_attr(oid, key, &committed, SYNC).unwrap();
     let ids: Vec<Option<u64>> =
         [&committed, &removed, &journaled].map(|value| de.engine.terms.term_id_of(key, value)).into();
     let next_term_id = de.engine.terms.next_term_id();
@@ -654,8 +703,8 @@ fn term_ids_are_identical_after_reopen_and_after_journal_replay() {
     assert_eq!(de2.engine.terms.lookup(key, &journaled).len(), 1);
     assert!(de2.engine.terms.lookup(key, &removed).is_empty());
     // A new value continues from the counter, never reusing an id.
-    let fresh = de2.create_object().unwrap();
-    de2.set_attr(fresh, key, Value::Int(1)).unwrap();
+    let fresh = de2.create_object(SYNC).unwrap();
+    de2.set_attr(fresh, key, Value::Int(1), SYNC).unwrap();
     assert_eq!(de2.engine.terms.term_id_of(key, &Value::Int(1)), Some(next_term_id));
 }
 
@@ -687,8 +736,8 @@ fn disk_engine_status_carries_index_sizes() {
     let (cfg, cfg_path) = small_pool(&tmp);
     let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
     let tag = de.engine.register_tag("s");
-    let oid = de.create_object().unwrap();
-    de.add_tag(oid, tag).unwrap();
+    let oid = de.create_object(SYNC).unwrap();
+    de.add_tag(oid, tag, SYNC).unwrap();
 
     let st = de.status();
     assert_eq!(st.object_count, 1);
@@ -720,8 +769,8 @@ fn disk_engine_persists_attr_through_round_trip() {
 
     let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
     let key = de.engine.register_tag("year");
-    let oid = de.create_object().unwrap();
-    de.set_attr(oid, key, Value::Int(2024)).unwrap();
+    let oid = de.create_object(SYNC).unwrap();
+    de.set_attr(oid, key, Value::Int(2024), SYNC).unwrap();
     de.commit().unwrap();
     drop(de);
 
@@ -773,8 +822,8 @@ fn open_read_only_round_trip_preserves_state() {
 
     let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
     let tag = de.engine.register_tag("ro_tag");
-    let oid = de.create_object().unwrap();
-    de.add_tag(oid, tag).unwrap();
+    let oid = de.create_object(SYNC).unwrap();
+    de.add_tag(oid, tag, SYNC).unwrap();
     de.commit().unwrap();
     drop(de);
 
@@ -799,7 +848,7 @@ fn open_read_only_rejects_add_tag() {
     let mut de_ro = DiskEngine::open_read_only(&cfg_path).unwrap();
     let tag = de_ro.engine.register_tag("ghost");
     let ghost = ObjectId::from_parts(1, 0);
-    let err = de_ro.add_tag(ghost, tag).unwrap_err();
+    let err = de_ro.add_tag(ghost, tag, SYNC).unwrap_err();
     assert!(matches!(err, EngineError::ReadOnly));
 }
 
@@ -853,8 +902,8 @@ fn read_only_then_mutating_open_sees_subsequent_changes() {
     {
         let mut de = DiskEngine::open(&cfg_path).unwrap();
         let tag = de.engine.register_tag("fresh");
-        let oid = de.create_object().unwrap();
-        de.add_tag(oid, tag).unwrap();
+        let oid = de.create_object(SYNC).unwrap();
+        de.add_tag(oid, tag, SYNC).unwrap();
         de.commit().unwrap();
     }
 
@@ -914,15 +963,15 @@ fn recovery_after_10_000_journal_commits_across_buckets_reproduces_the_state() {
     let (cfg, cfg_path) = small_pool(&tmp);
     let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
     let seen = de.engine.register_tag("seen");
-    let objects: Vec<ObjectId> = (0..100).map(|_| de.create_object().unwrap()).collect();
+    let objects: Vec<ObjectId> = (0..100).map(|_| de.create_object(SYNC).unwrap()).collect();
     // Rounds of 100 mutations alternately tag and untag every object; round 100 tags
     // the even objects only.
     for step in 0..10_050 {
         let (round, oid) = (step / 100, objects[step % 100]);
         if round % 2 == 0 {
-            de.add_tag(oid, seen).unwrap();
+            de.add_tag(oid, seen, SYNC).unwrap();
         } else {
-            de.remove_tag(oid, seen).unwrap();
+            de.remove_tag(oid, seen, SYNC).unwrap();
         }
         if step % 500 == 499 && step < 9_500 {
             de.commit().unwrap();
@@ -955,12 +1004,12 @@ fn r1b2_forward_tag_range_persist_across_commit_drop_open() {
     // the term dictionary + forward_index.
     let watched = de.engine.register_tag("watched");
     let year = de.engine.register_tag("year");
-    let oid1 = de.create_object().unwrap();
-    let oid2 = de.create_object().unwrap();
-    de.add_tag(oid1, watched).unwrap();
-    de.add_tag(oid2, watched).unwrap();
-    de.set_attr(oid1, year, Value::Int(2024)).unwrap();
-    de.set_attr(oid2, year, Value::Int(2025)).unwrap();
+    let oid1 = de.create_object(SYNC).unwrap();
+    let oid2 = de.create_object(SYNC).unwrap();
+    de.add_tag(oid1, watched, SYNC).unwrap();
+    de.add_tag(oid2, watched, SYNC).unwrap();
+    de.set_attr(oid1, year, Value::Int(2024), SYNC).unwrap();
+    de.set_attr(oid2, year, Value::Int(2025), SYNC).unwrap();
 
     let pre_forward = de.engine.forward_index.object_count();
     let pre_tags = de.engine.tag_index.tag_count();
@@ -1005,9 +1054,9 @@ fn all_five_migrated_indices_round_trip_together() {
     // ForwardIndex / TagIndex / KvIndex / RangeIndex via the public surface.
     let red = de.engine.register_tag("red");
     let year = de.engine.register_tag("year");
-    let oid = de.create_object().unwrap();
-    de.add_tag(oid, red).unwrap();
-    de.set_attr(oid, year, Value::Int(2026)).unwrap();
+    let oid = de.create_object(SYNC).unwrap();
+    de.add_tag(oid, red, SYNC).unwrap();
+    de.set_attr(oid, year, Value::Int(2026), SYNC).unwrap();
     de.commit().unwrap();
     drop(de);
 
@@ -1051,8 +1100,8 @@ fn migrated_indices_persist_across_commit_drop_open() {
 
     // KvIndex inserts go through the public set_attr path.
     let key = de.engine.register_tag("yr");
-    let oid = de.create_object().unwrap();
-    de.set_attr(oid, key, Value::Int(2026)).unwrap();
+    let oid = de.create_object(SYNC).unwrap();
+    de.set_attr(oid, key, Value::Int(2026), SYNC).unwrap();
     de.commit().unwrap();
     drop(de);
 
@@ -1099,10 +1148,10 @@ fn r1b3_object_table_persists_across_commit_drop_open() {
 
     let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
     let watched = de.engine.register_tag("watched");
-    let oid1 = de.create_object().unwrap();
-    let oid2 = de.create_object().unwrap();
-    de.add_tag(oid1, watched).unwrap();
-    de.add_tag(oid2, watched).unwrap();
+    let oid1 = de.create_object(SYNC).unwrap();
+    let oid2 = de.create_object(SYNC).unwrap();
+    de.add_tag(oid1, watched, SYNC).unwrap();
+    de.add_tag(oid2, watched, SYNC).unwrap();
 
     let pre_objects = de.engine.object_table.len();
     assert_eq!(pre_objects, 2);
@@ -1124,7 +1173,7 @@ fn r1b3_location_table_persists_across_commit_drop_open() {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
     let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
-    let oid = de.create_object().unwrap();
+    let oid = de.create_object(SYNC).unwrap();
 
     // Inject a location directly (engine doesn't drive blob-zone allocation
     // yet — that's ENGINE5). The persistence round-trip is what we care about.
@@ -1209,9 +1258,9 @@ fn all_ten_migrated_structures_round_trip_together() {
     // touches forward + tag; set_attr touches forward + kv + range).
     let red = de.engine.register_tag("red");
     let year = de.engine.register_tag("year");
-    let oid = de.create_object().unwrap();
-    de.add_tag(oid, red).unwrap();
-    de.set_attr(oid, year, Value::Int(2026)).unwrap();
+    let oid = de.create_object(SYNC).unwrap();
+    de.add_tag(oid, red, SYNC).unwrap();
+    de.set_attr(oid, year, Value::Int(2026), SYNC).unwrap();
 
     // BackpointerTable (manual insert — engine doesn't drive yet).
     let bk = BackpointerKey::new(0, 7, 0, OwnerKind::Chunk, [9u8; 16]);
@@ -1380,9 +1429,9 @@ fn all_twelve_migrated_structures_round_trip_together() {
     // the public surface.
     let red = de.engine.register_tag("red");
     let year = de.engine.register_tag("year");
-    let oid = de.create_object().unwrap();
-    de.add_tag(oid, red).unwrap();
-    de.set_attr(oid, year, Value::Int(2026)).unwrap();
+    let oid = de.create_object(SYNC).unwrap();
+    de.add_tag(oid, red, SYNC).unwrap();
+    de.set_attr(oid, year, Value::Int(2026), SYNC).unwrap();
 
     // BackpointerTable.
     let bk = BackpointerKey::new(0, 7, 0, OwnerKind::Chunk, [9u8; 16]);
@@ -1529,7 +1578,7 @@ fn object_table_on_disk_is_a_region_of_records() {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
     let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
-    let oid = de.create_object().unwrap();
+    let oid = de.create_object(SYNC).unwrap();
     de.commit().unwrap();
 
     let object_table_root = de.superblock.active_root_pointer().object_table_root;
@@ -1563,8 +1612,8 @@ fn term_regions_carry_their_tree_kinds_and_the_root_carries_the_counter() {
     let (cfg, cfg_path) = small_pool(&tmp);
     let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
     let key = de.engine.register_tag("year");
-    let oid = de.create_object().unwrap();
-    de.set_attr(oid, key, Value::Int(2025)).unwrap();
+    let oid = de.create_object(SYNC).unwrap();
+    de.set_attr(oid, key, Value::Int(2025), SYNC).unwrap();
     de.commit().unwrap();
     let root = *de.superblock.active_root_pointer();
     let bucket_size_log2 = de.superblock.bucket_size_log2;

@@ -13,7 +13,7 @@ use rand::{
 };
 
 use mimisbrunnr::{
-    engine::{DiskEngine, EngineError},
+    engine::{DiskEngine, Durability::Sync as SYNC, EngineError},
     ontology::OntologyModule,
     types::{ObjectId, TagId, Value},
 };
@@ -214,7 +214,7 @@ pub fn run(config: &Config) -> Result<RunReport, EngineError> {
     let commit_every = config.commit_every.max(1);
 
     for i in 0..config.count {
-        let oid: ObjectId = engine.create_object()?;
+        let oid: ObjectId = engine.create_object(SYNC)?;
         report.objects += 1;
 
         // Tags.
@@ -225,7 +225,7 @@ pub fn run(config: &Config) -> Result<RunReport, EngineError> {
         } as usize;
         let chosen = sample_distinct(&mut rng, &tag_ids, n_tags);
         for tid in chosen {
-            engine.add_tag(oid, tid)?;
+            engine.add_tag(oid, tid, SYNC)?;
             report.tags_applied += 1;
         }
 
@@ -239,7 +239,7 @@ pub fn run(config: &Config) -> Result<RunReport, EngineError> {
             let attrs = sample_distinct(&mut rng, &attr_ids, n_attrs);
             for (key_id, kind) in attrs {
                 let value = gen_value(&mut rng, kind);
-                engine.set_attr(oid, key_id, value)?;
+                engine.set_attr(oid, key_id, value, SYNC)?;
                 report.attrs_set += 1;
             }
         }
@@ -247,7 +247,7 @@ pub fn run(config: &Config) -> Result<RunReport, EngineError> {
         // Blob.
         if config.blob_distribution != BlobDistribution::None && config.blob_size > 0 {
             let payload = gen_blob(&mut rng, config.blob_size);
-            engine.write_blob(oid, &payload)?;
+            engine.write_blob(oid, &payload, SYNC)?;
             report.blob_bytes += payload.len() as u64;
         }
 
@@ -285,7 +285,7 @@ pub fn install_ontology(engine: &mut DiskEngine, path: &Path) -> Result<(), Engi
     let text = std::fs::read_to_string(path).map_err(EngineError::Io)?;
     let module =
         OntologyModule::from_toml(&text).map_err(mimisbrunnr::engine::EngineError::Ontology)?;
-    engine.install_ontology_module(module)?;
+    engine.install_ontology_module(module, SYNC)?;
     Ok(())
 }
 

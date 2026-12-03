@@ -421,7 +421,7 @@ fn tagging_with_an_ambiguous_name_fails_and_a_qualified_name_works() {
         std::fs::write(&path, source).unwrap();
         capture(|w| commands::run_ontology_install(&mut engine, w, &path).unwrap());
     }
-    let oid = engine.create_object().unwrap();
+    let oid = engine.create_object(mimisbrunnr::engine::Durability::Sync).unwrap();
     let oid_arg = format!("obj:{}", oid.local_seq());
 
     let mut sink = Vec::new();

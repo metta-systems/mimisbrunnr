@@ -12,7 +12,7 @@ use std::io::Write;
 use std::path::Path;
 
 use mimisbrunnr::{
-    engine::{DiskEngine, EngineError},
+    engine::{DiskEngine, Durability::Sync as SYNC, EngineError},
     ontology::{OntologyError, OntologyModule},
     query::{QueryParser, explain as explain_query, to_sexpr},
     sql::{SqlEngine, SqlError, SqlOutput, explain as explain_sql},
@@ -115,7 +115,7 @@ pub fn run_tag<W: Write>(
 
     for tag_name in tag_names {
         let tag_id = engine.engine.resolve_or_register_tag(tag_name)?;
-        engine.add_tag(oid, tag_id)?;
+        engine.add_tag(oid, tag_id, SYNC)?;
         writeln!(out, "tagged {oid} {tag_name}")?;
     }
     Ok(())
@@ -130,7 +130,7 @@ pub fn run_untag<W: Write>(
 ) -> CommandResult {
     let oid = parse_oid(oid_arg).map_err(CommandError::BadArg)?;
     let tag_id = resolve_existing_tag(engine, tag_name)?;
-    engine.remove_tag(oid, tag_id)?;
+    engine.remove_tag(oid, tag_id, SYNC)?;
     writeln!(out, "untagged {oid} {tag_name}")?;
     Ok(())
 }
@@ -148,7 +148,7 @@ pub fn run_set<W: Write>(
     ensure_object(engine, oid)?;
     let key_id = engine.engine.resolve_or_register_tag(key)?;
     let value = parse_value(raw_value, kind).map_err(CommandError::BadArg)?;
-    engine.set_attr(oid, key_id, value.clone())?;
+    engine.set_attr(oid, key_id, value.clone(), SYNC)?;
     writeln!(out, "set {oid} {key}={value}")?;
     Ok(())
 }
@@ -408,7 +408,7 @@ pub fn run_ontology_install<W: Write>(
 ) -> CommandResult {
     let body = std::fs::read_to_string(path)?;
     let module = OntologyModule::from_toml(&body)?;
-    let res = engine.install_ontology_module(module)?;
+    let res = engine.install_ontology_module(module, SYNC)?;
     writeln!(
         out,
         "installed module={} name={:?} tags_registered={} tags_skipped={} implications_added={}",
@@ -648,7 +648,7 @@ pub fn run_project_set_path<W: Write>(
     let unix_path_id = unix_path_tag(engine);
     let assertion = build_path_attr(unix_path_id, path)?;
     if let Assertion::Attr { key, value } = assertion {
-        engine.set_attr(oid, key, value)?;
+        engine.set_attr(oid, key, value, SYNC)?;
     }
 
     writeln!(out, "set-path oid={oid} path={path:?}")?;
@@ -699,10 +699,10 @@ pub fn run_project_import<W: Write>(
             skipped += 1;
             continue;
         }
-        let oid = engine.create_object()?;
+        let oid = engine.create_object(SYNC)?;
         let assertion = build_path_attr(unix_path_id, &entry.relative_path)?;
         if let Assertion::Attr { key, value } = assertion {
-            engine.set_attr(oid, key, value)?;
+            engine.set_attr(oid, key, value, SYNC)?;
         }
         engine
             .engine
@@ -743,7 +743,7 @@ fn ensure_object(engine: &DiskEngine, oid: ObjectId) -> CommandResult {
 /// DESIGN §A surface but we keep it as the only way for callers to mint an
 /// id they can then `tag`, `set`, etc.
 pub fn run_create<W: Write>(engine: &mut DiskEngine, out: &mut W) -> CommandResult {
-    let oid = engine.create_object()?;
+    let oid = engine.create_object(SYNC)?;
     writeln!(out, "{oid}")?;
     Ok(())
 }

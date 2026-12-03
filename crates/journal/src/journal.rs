@@ -2,8 +2,9 @@
 //! sets (JOURNAL-DESIGN§1.2), recovered by walking valid consecutive sets (JOURNAL-DESIGN§1.5)
 //! and trimmed by `last_seq` (JOURNAL-DESIGN§1.4).
 //!
-//! Each [`Wal::append`] writes one jset holding one entry and syncs it. TODO(JOURNAL10): group
-//! commit seals many entries into one set.
+//! Entries gather in the open jset; a `Sync` append, [`Wal::flush`], a deadline passed to
+//! [`Wal::flush_due`] or the size cap writes it with one write-through write, or one write and
+//! one flush (JOURNAL-DESIGN§1.5). One append runs at a time.
 
 use {
     log::trace,
@@ -45,6 +46,22 @@ pub struct Wal {
     /// `last_seq` of the newest jset written; buckets wholly older than it are free.
     durable_last_seq: u64,
     read_only: bool,
+    /// Entries of the open jset (seq `next_seq`), not yet written.
+    open: Vec<(WalOpKind, Vec<u8>)>,
+    /// Timestamp of the open jset's first entry, its base.
+    open_timestamp: Option<HybridTimestamp>,
+    /// Physical time (ns) by which the open jset's `Buffered` entries must be durable.
+    open_deadline_ns: Option<i64>,
+}
+
+/// How durable a mutation is when its call returns (JOURNAL-DESIGN§1.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Durability {
+    /// Durable, with every earlier entry, before the call returns.
+    Sync,
+    /// Durable no later than `max_delay` after the call, through a `Sync`,
+    /// a commit, a full jset or the embedder's `flush_due` calls.
+    Buffered { max_delay: core::time::Duration },
 }
 
 impl Wal {
@@ -68,6 +85,9 @@ impl Wal {
             pinned_seq: None,
             durable_last_seq: 0,
             read_only,
+            open: Vec::new(),
+            open_timestamp: None,
+            open_deadline_ns: None,
         })
     }
 
@@ -241,7 +261,7 @@ impl Wal {
 
     /// LSN the next appended entry gets.
     pub fn next_lsn(&self) -> u64 {
-        jset::lsn(self.next_seq, 0)
+        jset::lsn(self.next_seq, self.open.len() as u16)
     }
 
     /// LSN of the first entry of the jset holding the newest committed checkpoint.
@@ -277,32 +297,92 @@ impl Wal {
 
     // ---------- Append ----------
 
-    /// Append `op` as one durable jset and return its LSN.
+    /// Append `op` and make it durable, with every entry before it, before
+    /// returning its LSN.
     pub fn append(
         &mut self,
         device: &dyn BlockDevice,
         op: &WalOp,
         timestamp: HybridTimestamp,
     ) -> Result<u64, WalError> {
-        Ok(self.append_batch(device, std::slice::from_ref(op), timestamp)?[0])
+        Ok(self.append_batch(device, std::slice::from_ref(op), timestamp, Durability::Sync)?[0])
     }
 
-    /// Append `ops` as one durable jset, so replay applies all of them or
-    /// none, and return their LSNs in order.
+    /// Append `ops` to the open jset, all in one jset so replay applies all
+    /// of them or none, and return their LSNs in order. `Sync` writes the
+    /// open jset before returning; `Buffered` leaves it open until a `Sync`,
+    /// [`Self::flush`], [`Self::flush_due`] past the deadline, or a batch that
+    /// would not fit beside it.
     pub fn append_batch(
         &mut self,
         device: &dyn BlockDevice,
         ops: &[WalOp],
         timestamp: HybridTimestamp,
+        durability: Durability,
     ) -> Result<Vec<u64>, WalError> {
+        if self.read_only {
+            return Err(WalError::ReadOnly);
+        }
         if ops.is_empty() {
-            return Ok(Vec::new());
+            return match durability {
+                Durability::Sync => self.flush(device).map(|()| Vec::new()),
+                Durability::Buffered { .. } => Ok(Vec::new()),
+            };
         }
         let encoded = ops.iter().map(WalOp::encode).collect::<Result<Vec<_>, _>>()?;
+        let batch_len = jset::entries_len(encoded.iter().map(|(_, payload)| payload.len()));
+        if !jset::fits(encoded.len(), batch_len) {
+            return Err(WalError::PayloadTooLarge { size: batch_len, max: jset::JSET_MAX_SIZE });
+        }
+        let open_len = jset::entries_len(self.open.iter().map(|(_, payload)| payload.len()));
+        if !jset::fits(self.open.len() + encoded.len(), open_len + batch_len) {
+            self.flush(device)?;
+        }
+        let first_index = self.open.len();
+        let lsns = (0..encoded.len()).map(|index| jset::lsn(self.next_seq, (first_index + index) as u16)).collect();
+        self.open.extend(encoded);
+        self.open_timestamp.get_or_insert(timestamp);
+        match durability {
+            Durability::Sync => self.flush(device)?,
+            Durability::Buffered { max_delay } => {
+                let deadline = timestamp.physical_ns.saturating_add(i64::try_from(max_delay.as_nanos()).unwrap_or(i64::MAX));
+                self.open_deadline_ns = Some(self.open_deadline_ns.map_or(deadline, |earlier| earlier.min(deadline)));
+            }
+        }
+        Ok(lsns)
+    }
+
+    /// Write the open jset, if it holds entries, and wait for it to be durable.
+    pub fn flush(&mut self, device: &dyn BlockDevice) -> Result<(), WalError> {
+        let Some(timestamp) = self.open_timestamp else {
+            return Ok(());
+        };
+        let open = std::mem::take(&mut self.open);
         let entries: Vec<(WalOpKind, &[u8])> =
-            encoded.iter().map(|(op_kind, payload)| (*op_kind, payload.as_slice())).collect();
-        let seq = self.append_raw(device, &entries, timestamp)?;
-        Ok((0..ops.len()).map(|index| jset::lsn(seq, index as u16)).collect())
+            open.iter().map(|(op_kind, payload)| (*op_kind, payload.as_slice())).collect();
+        if let Err(error) = self.append_raw(device, &entries, timestamp) {
+            drop(entries);
+            self.open = open; // still open: a later flush retries
+            return Err(error);
+        }
+        self.open_timestamp = None;
+        self.open_deadline_ns = None;
+        Ok(())
+    }
+
+    /// Write the open jset if a `Buffered` entry's deadline is at or before
+    /// `now_ns` (physical time from the caller's clock). Never blocks on
+    /// anything else; returns whether it wrote.
+    pub fn flush_due(&mut self, device: &dyn BlockDevice, now_ns: i64) -> Result<bool, WalError> {
+        match self.open_deadline_ns {
+            Some(deadline) if deadline <= now_ns => self.flush(device).map(|()| true),
+            _ => Ok(false),
+        }
+    }
+
+    /// Whether the open jset holds entries not yet written.
+    pub fn has_open_entries(&self) -> bool {
+        !self.open.is_empty()
     }
 
     /// Write one jset of `entries`; returns its sequence number.
@@ -335,8 +415,11 @@ impl Wal {
             self.next_sector = 0;
             self.buckets[next].seqs = None;
         }
-        device.write_at(self.offset(self.current, self.next_sector), bytes)?;
-        device.sync()?;
+        let offset = self.offset(self.current, self.next_sector);
+        if !device.write_through(offset, bytes)? {
+            device.write_at(offset, bytes)?;
+            device.sync()?;
+        }
 
         let bucket = &mut self.buckets[self.current];
         bucket.seqs = Some((bucket.seqs.map_or(seq, |(first, _)| first), seq));
@@ -394,9 +477,13 @@ mod tests {
     const BUCKETS: [u32; 4] = [3, 4, 5, 6];
 
     /// Records every write after it is armed.
+    /// Counts barriers (`sync`, write-through writes) always.
     struct TrackingDevice {
         inner: FileBlockDevice,
         writes: Mutex<Option<Vec<(u64, usize)>>>,
+        syncs: Mutex<usize>,
+        /// Offers write-through writes, counted here.
+        write_through: Option<Mutex<usize>>,
     }
 
     impl BlockDevice for TrackingDevice {
@@ -413,14 +500,111 @@ mod tests {
             self.inner.capacity()
         }
         fn sync(&self) -> Result<(), StorageError> {
+            *self.syncs.lock().unwrap() += 1;
             self.inner.sync()
+        }
+        fn write_through(&self, offset: u64, buf: &[u8]) -> Result<bool, StorageError> {
+            let Some(count) = &self.write_through else {
+                return Ok(false);
+            };
+            *count.lock().unwrap() += 1;
+            self.inner.write_at(offset, buf)?;
+            Ok(true)
+        }
+    }
+
+    impl TrackingDevice {
+        fn arm(&self) {
+            *self.writes.lock().unwrap() = Some(Vec::new());
+            *self.syncs.lock().unwrap() = 0;
+        }
+
+        /// Writes and barriers since [`Self::arm`].
+        fn writes_and_barriers(&self) -> (usize, usize) {
+            (self.writes.lock().unwrap().as_ref().map_or(0, Vec::len), *self.syncs.lock().unwrap())
         }
     }
 
     fn device() -> (NamedTempFile, TrackingDevice) {
         let file = NamedTempFile::new().unwrap();
         let inner = FileBlockDevice::open(file.path(), 8 << BUCKET_LOG2).unwrap();
-        (file, TrackingDevice { inner, writes: Mutex::new(None) })
+        (file, TrackingDevice { inner, writes: Mutex::new(None), syncs: Mutex::new(0), write_through: None })
+    }
+
+    const SOON: Durability = Durability::Buffered { max_delay: core::time::Duration::from_millis(100) };
+
+    #[test]
+    fn one_sync_append_on_an_idle_journal_is_one_write_and_one_barrier() {
+        let (_file, device) = device();
+        let mut wal = format(&device);
+        device.arm();
+        wal.append(&device, &create_object(1), timestamp()).unwrap();
+        assert_eq!(device.writes_and_barriers(), (1, 1));
+    }
+
+    #[test]
+    fn a_hundred_buffered_appends_and_one_sync_are_one_write_and_one_barrier() {
+        let (_file, device) = device();
+        let mut wal = format(&device);
+        device.arm();
+        let mut lsns = Vec::new();
+        for oid in 0..100 {
+            lsns.extend(wal.append_batch(&device, &[create_object(oid)], timestamp(), SOON).unwrap());
+        }
+        assert_eq!(device.writes_and_barriers(), (0, 0), "buffered entries wait in the open jset");
+        assert!(wal.has_open_entries());
+        lsns.extend(wal.append_batch(&device, &[create_object(100)], timestamp(), Durability::Sync).unwrap());
+        assert_eq!(device.writes_and_barriers(), (1, 1));
+        assert!(!wal.has_open_entries());
+        assert_eq!(lsns, (0..=100).map(|index| jset::lsn(1, index)).collect::<Vec<_>>());
+        assert_eq!(oids(&reopen(&device), &device), (0..=100).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn flush_due_writes_the_open_jset_only_once_its_deadline_passes() {
+        let (_file, device) = device();
+        let mut wal = format(&device);
+        device.arm();
+        let written_at = timestamp().physical_ns;
+        wal.append_batch(&device, &[create_object(7)], timestamp(), SOON).unwrap();
+        assert!(!wal.flush_due(&device, written_at + 99_000_000).unwrap());
+        assert_eq!(device.writes_and_barriers(), (0, 0));
+        assert!(oids(&reopen(&device), &device).is_empty(), "not yet durable: lost by a crash now");
+        assert!(wal.flush_due(&device, written_at + 100_000_000).unwrap());
+        assert_eq!(device.writes_and_barriers(), (1, 1));
+        assert!(!wal.flush_due(&device, written_at + 200_000_000).unwrap(), "nothing left open");
+        assert_eq!(oids(&reopen(&device), &device), [7]);
+    }
+
+    #[test]
+    fn a_write_through_device_takes_no_separate_flush() {
+        let (_file, mut device) = device();
+        device.write_through = Some(Mutex::new(0));
+        let mut wal = format(&device);
+        device.arm();
+        wal.append(&device, &create_object(1), timestamp()).unwrap();
+        assert_eq!(device.writes_and_barriers(), (0, 0));
+        assert_eq!(*device.write_through.as_ref().unwrap().lock().unwrap(), 1);
+        assert_eq!(oids(&reopen(&device), &device), [1]);
+    }
+
+    #[test]
+    fn buffered_entries_past_the_size_cap_seal_the_open_jset() {
+        let file = NamedTempFile::new().unwrap();
+        let device = FileBlockDevice::open(file.path(), 8 << 20).unwrap();
+        let mut wal = Wal::format(&device, 20, &[1, 2]).unwrap();
+        let op = WalOp::AppendChunks(AppendChunks {
+            oid: 7,
+            start_offset: 0,
+            new_length: 0,
+            // 1 100 × 128 bytes: one fits a 256 KiB jset, two do not.
+            chunks: (0..1100).map(crate::entry::tests::chunk_spec).collect(),
+        });
+        let first = wal.append_batch(&device, std::slice::from_ref(&op), timestamp(), SOON).unwrap()[0];
+        let second = wal.append_batch(&device, std::slice::from_ref(&op), timestamp(), SOON).unwrap()[0];
+        assert_eq!(first >> 16, 1);
+        assert_eq!(second >> 16, 2, "the second batch did not fit beside the first");
+        assert_eq!(wal.entries_from(&device, 0).unwrap().len(), 1, "the first jset was written");
     }
 
     fn timestamp() -> HybridTimestamp {
@@ -480,7 +664,7 @@ mod tests {
         let mut wal = format(&device);
         wal.append(&device, &create_object(0), timestamp()).unwrap();
         let ops: Vec<WalOp> = (1..4).map(create_object).collect();
-        let lsns = wal.append_batch(&device, &ops, timestamp()).unwrap();
+        let lsns = wal.append_batch(&device, &ops, timestamp(), Durability::Sync).unwrap();
         assert_eq!(lsns, [jset::lsn(2, 0), jset::lsn(2, 1), jset::lsn(2, 2)]);
         assert_eq!(wal.next_lsn(), jset::lsn(3, 0));
         let reopened = reopen(&device);

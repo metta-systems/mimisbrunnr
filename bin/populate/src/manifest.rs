@@ -35,7 +35,7 @@ use {
 };
 
 use mimisbrunnr::{
-    engine::{DiskEngine, EngineError},
+    engine::{DiskEngine, Durability::Sync as SYNC, EngineError},
     ontology::OntologyError,
     types::{ObjectId, TagId, Value},
 };
@@ -178,7 +178,7 @@ pub fn run_manifest(
             let size = sample_size(&mut rng, min_size, max_size);
             let content = generate_content(&mut rng, &generator.content_type, size);
             engine
-                .write_blob(oid, &content)
+                .write_blob(oid, &content, SYNC)
                 .map_err(|error| format!("blob for {oid}: {error}"))?;
             generated_bytes += content.len() as u64;
         }
@@ -206,20 +206,20 @@ fn create_with(
     to_value: impl Fn(&toml::Value) -> Value,
 ) -> Result<ObjectId, String> {
     let oid = engine
-        .create_object()
+        .create_object(SYNC)
         .map_err(|error| format!("create object: {error}"))?;
     report.objects += 1;
     for tag_name in tags {
         let tag = resolve(engine, tag_name)?;
         engine
-            .add_tag(oid, tag)
+            .add_tag(oid, tag, SYNC)
             .map_err(|error| format!("tag {oid} {tag_name}: {error}"))?;
         report.tags_applied += 1;
     }
     for (key, value) in attrs {
         let key_tag = resolve(engine, key)?;
         engine
-            .set_attr(oid, key_tag, to_value(value))
+            .set_attr(oid, key_tag, to_value(value), SYNC)
             .map_err(|error| format!("set {oid} {key}: {error}"))?;
         report.attrs_set += 1;
     }

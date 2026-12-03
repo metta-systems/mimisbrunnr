@@ -9,11 +9,11 @@
 //! - JOURNAL-DESIGN§1.3 — every op's binary payload record, hand-written in `payload`,
 //!   and `WalOp` / `WalOpKind` with the op-kind table's values 0–43.
 //! - JOURNAL-DESIGN§1.4 — trimming by `last_seq`; `DirtyNode` (in-memory pin metadata only).
-//! - JOURNAL-DESIGN§1.5 — recovery by walking valid consecutive jsets.
+//! - JOURNAL-DESIGN§1.5 — `Sync` and `Buffered` durability through the open jset;
+//!   recovery by walking valid consecutive jsets.
 //!
 //! Not yet implemented (each tagged with its plan item near the call site):
 //!
-//! - Group commit: one jset per append — JOURNAL10.
 //! - Encrypted journal sets — ENCRYPTION3.
 //! - Compressed journal sets — JOURNAL5.
 //! - Journal mirroring across disks — JOURNAL6.
@@ -42,7 +42,7 @@ pub use {
         WriteInline,
     },
     error::WalError,
-    journal::Wal,
+    journal::{Durability, Wal},
     jset::{
         ENTRY_FLAG_HLC_EXPLICIT, EntryHead, JSET_FLAG_COMPRESSED, JSET_FLAG_ENCRYPTED,
         JSET_MAX_SIZE, JsetHeader, WalEntry, lsn,

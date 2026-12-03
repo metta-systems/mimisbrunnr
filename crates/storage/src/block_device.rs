@@ -19,4 +19,11 @@ pub trait BlockDevice: Send + Sync {
 
     /// Flush all pending writes to stable storage.
     fn sync(&self) -> Result<(), StorageError>;
+
+    /// Write `buf` at `offset` durably on its own (FUA), without flushing
+    /// other writes. Returns `false`, writing nothing, when the device
+    /// offers no write-through; the caller then writes and calls [`Self::sync`].
+    fn write_through(&self, _offset: u64, _buf: &[u8]) -> Result<bool, StorageError> {
+        Ok(false)
+    }
 }

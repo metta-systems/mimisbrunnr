@@ -1280,7 +1280,7 @@ fn _record_size_proof() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mimisbrunnr::pool::DiskConfigEntry;
+    use mimisbrunnr::{engine::Durability, pool::DiskConfigEntry};
     use tempfile::TempDir;
 
     fn fresh_pool(tmp: &TempDir) -> (PathBuf, DiskEngine) {
@@ -1314,11 +1314,11 @@ mod tests {
     fn snapshot_after_create_and_tag() {
         let tmp = TempDir::new().unwrap();
         let (_, mut engine) = fresh_pool(&tmp);
-        let oid1 = engine.create_object().unwrap();
-        let oid2 = engine.create_object().unwrap();
+        let oid1 = engine.create_object(Durability::Sync).unwrap();
+        let oid2 = engine.create_object(Durability::Sync).unwrap();
         let tag = engine.engine.register_tag("demo");
-        engine.add_tag(oid1, tag).unwrap();
-        engine.add_tag(oid2, tag).unwrap();
+        engine.add_tag(oid1, tag, Durability::Sync).unwrap();
+        engine.add_tag(oid2, tag, Durability::Sync).unwrap();
 
         let snap = build_snapshot(&engine);
         assert_eq!(snap.total_objects, 2);
@@ -1363,7 +1363,7 @@ mod tests {
     fn wal_entry_view_decodes_create_object() {
         let tmp = TempDir::new().unwrap();
         let (_, mut engine) = fresh_pool(&tmp);
-        let _oid = engine.create_object().unwrap();
+        let _oid = engine.create_object(Durability::Sync).unwrap();
         let snap = build_snapshot(&engine);
         let create_entry = snap
             .wal_entries
