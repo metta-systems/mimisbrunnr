@@ -1076,6 +1076,33 @@ impl Region {
         Ok(None)
     }
 
+    /// The smallest key any run holds, live or whiteout, from the fences in
+    /// memory: no data block is read.
+    pub fn first_key<K: RegionKey>(&self) -> Result<Option<K>, StorageError> {
+        let mut smallest: Option<K> = None;
+        for run in &self.runs {
+            run.key_format.validate::<K>()?;
+            let key_width = run.key_format.key_width();
+            let Some(block) = (0..run.blocks.len()).find(|&index| run.blocks[index].flags & RUN_BLOCK_FLAG_VALUE == 0)
+            else {
+                continue;
+            };
+            let fence: K = run.key_format.decode_key(&run.fences[block * key_width..(block + 1) * key_width])?;
+            if smallest.as_ref().is_none_or(|current| fence < *current) {
+                smallest = Some(fence);
+            }
+        }
+        Ok(smallest)
+    }
+
+    /// The live entry with the largest key not above `key`.
+    pub fn floor<D: BlockDevice, K: RegionKey>(&self, device: &D, key: &K) -> Result<Option<(K, Value)>, StorageError> {
+        // shortcut: merges every entry of the region; a per-run fence search
+        // reading one block per run needs whiteout handling across runs.
+        // Inner nodes, the only callers, are a small share of a tree.
+        Ok(self.entries::<D, K>(device)?.into_iter().take_while(|(candidate, _)| candidate <= key).last())
+    }
+
     /// Every live entry, newest run winning, whiteouts dropped, in key order.
     pub fn entries<D: BlockDevice, K: RegionKey>(&self, device: &D) -> Result<Vec<(K, Value)>, StorageError> {
         let mut merged: BTreeMap<K, Option<Value>> = BTreeMap::new();

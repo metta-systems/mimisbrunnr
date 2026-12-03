@@ -47,12 +47,11 @@ The term dictionary, postings and forward index replace every index structure, s
 
 ### 3. Live tree machinery
 
-1. [BTREE4](btree-implementation-plan.md) — separator keys for descent.
-2. [JOURNAL2](journal-implementation-plan.md) — trim respects pins; [JOURNAL10](journal-implementation-plan.md) — group commit and durability levels.
-3. [BTREE5](btree-implementation-plan.md) — append-on-flush with whiteouts.
-4. [ENGINE1](engine-implementation-plan.md) — long-lived nodes per tree.
-5. [JOURNAL4](journal-implementation-plan.md) — checkpoint cadence driver; then [ENGINE13](engine-implementation-plan.md) — step-driven engine.
-6. [SUBSCRIPTION2](subscriptions-implementation-plan.md) — per-subscription COW check.
+1. [JOURNAL2](journal-implementation-plan.md) — trim respects pins; [JOURNAL10](journal-implementation-plan.md) — group commit and durability levels.
+2. [BTREE5](btree-implementation-plan.md) — append-on-flush with whiteouts.
+3. [ENGINE1](engine-implementation-plan.md) — long-lived nodes per tree.
+4. [JOURNAL4](journal-implementation-plan.md) — checkpoint cadence driver; then [ENGINE13](engine-implementation-plan.md) — step-driven engine.
+5. [SUBSCRIPTION2](subscriptions-implementation-plan.md) — per-subscription COW check.
 
 ### 4. Copy-on-write allocation
 
