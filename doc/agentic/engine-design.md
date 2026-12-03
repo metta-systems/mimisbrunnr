@@ -241,7 +241,8 @@ device-wide flat array.
 ## 2. In-Memory State
 
 The on-disk format is the source of truth. The in-memory layer is a **cache** plus a few
-resident tables:
+resident tables. The engine always runs over a `BlockDevice`; a pool held only in memory runs over
+an in-memory device, through the same read path.
 
 | In-memory type                               | Mirrors on-disk                           | Lifetime                  |
 | -------------------------------------------- | ----------------------------------------- | ------------------------- |

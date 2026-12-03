@@ -28,6 +28,13 @@ Estimated checkpoint entry size under (c), with 64 errors of 64-byte detail and 
 
 The superblock carries two versions: `Preamble.version`, the layout of the superblock block itself, and `fs_format_version`, the version the whole pool writes with (FORMAT-DESIGN§15); today they move independently. To review once the format is declared stable: whether the superblock layout should be locked to the format version in use — one number, the superblock's layout implied by `fs_format_version` — so a reader never meets a superblock layout and pool format that disagree, at the cost of rewriting every superblock on each format advance.
 
+## ENGINE-D4 — The block cache: design and crate placement
+
+The `BTreeNodeCache` (ENGINE-DESIGN§2) may live in the engine or as a separate crate reusable OS-wide by other Metta components that cache device blocks. Answered after a survey of the state of the art, recorded in ENGINE-DESIGN§2: the bcachefs btree node cache (node-sized buffers, shrinker, lock-in-node), the Linux page cache and folios, replacement policies (LRU, 2Q, ARC, CLOCK-Pro, S3-FIFO), and buffer managers of LeanStore and Umbra (pointer swizzling, variable-size pages); weighed for a `no_std` engine (ENGINE10), pinned dirty nodes, and readers holding borrowed containers.
+
+- **(a)** In the engine crate.
+- **(b)** A separate crate with a `BlockDevice`-level interface, the engine one client.
+
 ## Future work
 
 - None recorded.

@@ -14,7 +14,7 @@ Recommendation: (a) — `oid` in the key also gives ordered collections a tie-br
 
 ## INDEX-D6 — Long texts sharing a 14-byte prefix (spec discrepancy)
 
-INDEX-DESIGN§4.2 calls `NormalisedValue` order-preserving, but for texts and blobs longer than 14 bytes with the same first 14 bytes the encoding orders by length, not by value: `"aaaaaaaaaaaaaab"` (15 bytes) sorts before `"aaaaaaaaaaaaaaa…"` (20 bytes). The range rule compares only entries whose normalised value equals a bound's against the full value, so an entry sharing a bound's prefix with a different length is included or excluded by length: with `lo = "aaaaaaaaaaaaaazz"`, `"aaaaaaaaaaaaaaaaaaa"` (19 bytes) falls inside the range. A dictionary walk in key order (QUERY9) has the same fault. The code follows the spec (`crates/index/src/normalised_value.rs`).
+INDEX-DESIGN§4.2 calls `NormalisedValue` order-preserving, but for texts and blobs longer than 14 bytes with the same first 14 bytes the encoding orders by length, not by value: `"aaaaaaaaaaaaaab"` (15 bytes) sorts before `"aaaaaaaaaaaaaaa…"` (20 bytes). The range rule compares only entries whose normalised value equals a bound's against the full value, so an entry sharing a bound's prefix with a different length is included or excluded by length: with `lo = "aaaaaaaaaaaaaazz"`, `"aaaaaaaaaaaaaaaaaaa"` (19 bytes) falls inside the range. A dictionary walk in key order (QUERY9) has the same fault. The code follows the spec's encoding (`crates/index/src/normalised_value.rs`) but not its range rule: it compares the full value of every entry a range passes against the bounds (`TermIndex::range_postings`), so its results are right at the cost of a term-table read per entry, which ENGINE14 makes a block read.
 
 - **(a)** Compare every entry sharing a bound's 14-byte prefix against the full value, whatever its length; the encoding stays and the spec stops calling it order-preserving beyond 14 bytes.
 - **(b)** Drop the length byte: 15 bytes of prefix and a continuation byte, so entries sharing a prefix tie and rule (a)'s comparison is the existing equal-norm rule; key-order walks sort ties by full value.
@@ -24,7 +24,7 @@ Recommendation: (b) — ties are what the equal-norm rule already handles, and o
 
 ## INDEX-D7 — `Int` and `Timestamp` share an encoding (spec discrepancy)
 
-INDEX-DESIGN§4.2 encodes `Int` and `Timestamp` identically and marks both exact, so on one key `Int(5)` and `Timestamp(5)` have the same dictionary key: interning one finds the other's term, and `Eq` on either matches both.
+INDEX-DESIGN§4.2 encodes `Int` and `Timestamp` identically and marks both exact, so by the spec's rules on one key `Int(5)` and `Timestamp(5)` are told apart by nothing: interning one would find the other's term, and `Eq` or a range on either would match both. The code keeps them apart by comparing full values even for exact entries (`TermIndex::term_id_of`, `range_postings`; test `values_of_one_encoding_but_different_types_are_distinct_terms`), which the spec's `EXACT` flag exists to avoid.
 
 - **(a)** Keys are single-typed: an assertion whose value type differs from the key's declared type is refused (with ONTOLOGY16), and the shared encoding is harmless.
 - **(b)** A type tag in the dictionary key between `parent` and `value`.
