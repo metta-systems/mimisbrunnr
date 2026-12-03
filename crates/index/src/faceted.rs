@@ -7,7 +7,7 @@
 
 use {
     mimisbrunnr_types::TagId,
-    roaring::RoaringBitmap,
+    roaring::RoaringTreemap,
     serde::{Deserialize, Serialize},
 };
 
@@ -32,11 +32,11 @@ impl FacetedExplorer {
     /// Return one [`FacetCount`] per tag whose bitmap has a non-empty
     /// intersection with `selection`. Sorted by descending count, then
     /// ascending tag id (deterministic order for stable rendering).
-    pub fn facets_for(terms: &TermIndex, selection: &RoaringBitmap) -> Vec<FacetCount> {
+    pub fn facets_for(terms: &TermIndex, selection: &RoaringTreemap) -> Vec<FacetCount> {
         let mut out: Vec<FacetCount> = terms
             .tags()
             .filter_map(|tag| {
-                let count = (selection & terms.tag_members(tag)).len();
+                let count = terms.tag_objects(tag).map_or(0, |objects| selection.intersection_len(objects));
                 (count != 0).then_some(FacetCount { tag, count })
             })
             .collect();
@@ -88,7 +88,7 @@ mod tests {
         idx.add_member(t(3), oid(99));
 
         // selection = {2, 3}
-        let mut selection = RoaringBitmap::new();
+        let mut selection = RoaringTreemap::new();
         selection.insert(2);
         selection.insert(3);
 
@@ -106,7 +106,7 @@ mod tests {
     fn facets_for_empty_selection() {
         let mut idx = Tags::default();
         idx.add_member(t(1), oid(1));
-        let selection = RoaringBitmap::new();
+        let selection = RoaringTreemap::new();
         let facets = FacetedExplorer::facets_for(&idx, &selection);
         assert!(facets.is_empty());
     }
@@ -124,8 +124,8 @@ mod tests {
         // tag 3: {1}
         idx.add_member(t(3), oid(1));
 
-        let mut selection = RoaringBitmap::new();
-        for i in 1..=5u32 {
+        let mut selection = RoaringTreemap::new();
+        for i in 1..=5u64 {
             selection.insert(i);
         }
         let facets = FacetedExplorer::facets_for(&idx, &selection);

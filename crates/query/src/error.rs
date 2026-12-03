@@ -12,14 +12,6 @@ pub enum QueryError {
     #[error("comparison operator `{op}` is not yet supported (TODO(QUERY1))")]
     UnsupportedCmpOp { op: &'static str },
 
-    /// The bitmap encoding only carries the low 32 bits of an `ObjectId`; if
-    /// the engine ever asks for an `ObjectId` whose local sequence exceeds
-    /// `u32::MAX` we surface this rather than silently aliasing two IDs.
-    #[error(
-        "ObjectId local sequence {local} exceeds 32 bits (TODO(INDEX16): wider bitmap)"
-    )]
-    ObjectIdTooLarge { local: u64 },
-
     /// The DSL parser could not consume the input.
     #[error("parse error at byte {position}: {message}")]
     Parse {

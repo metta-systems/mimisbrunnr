@@ -15,18 +15,15 @@
 //! `SubscriptionRecord`). `next_id` is not persisted — it's
 //! re-derived at load time from `max(loaded_ids) + 1`.
 //!
-//! `cached_result` rides inline in the record's CBOR. The
-//! spec-target externalization (a `BlockRef` into a INDEX-DESIGN§3.2 `TagBitmap`
-//! chain) is deferred to SUBSCRIPTION1 — once sub-bucket allocation
-//! is live, per-subscription bitmap pages can be allocated cheaply
-//! without competing with the fixed-offset tag-bitmap-area cap.
+//! `cached_result`, the full-id membership as a serialised roaring treemap,
+//! rides inline in the record's CBOR.
 //!
-//! TODO(SUBSCRIPTION1): externalize `cached_result` to a `TagBitmap`
-//! chain so per-sub cursor mutations don't rewrite the bitmap bytes.
+//! TODO(SUBSCRIPTION1): membership in the `SubscriptionMembers` tree of
+//! posting containers, so per-sub cursor mutations don't rewrite it whole.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 
-use mimisbrunnr_index::RoaringBitmap;
+use mimisbrunnr_index::RoaringTreemap;
 use mimisbrunnr_ontology::OntologyState;
 use mimisbrunnr_storage::{
     BlockDevice, BtreeKind, StorageError,
@@ -50,12 +47,10 @@ use crate::{
 pub const SUBSCRIPTIONS_REGION_SIZE: u64 = 256 * 1024;
 const REGION_SIZE_LOG2: u8 = 18;
 
-/// Truncate an [`ObjectId`] to a `u32` for storage in a roaring bitmap. The
-/// rest of the codebase uses the same convention (low 32 bits) — see
-/// `mimisbrunnr-index::tag_store`.
+/// An object's membership key: its full id.
 #[inline]
-fn oid_to_u32(oid: ObjectId) -> u32 {
-    (oid.to_u64() & 0xffff_ffff) as u32
+fn member_key(oid: ObjectId) -> u64 {
+    oid.to_u64()
 }
 
 /// Build a `HybridTimestamp` from a wall-clock nanosecond reading. The
@@ -122,7 +117,7 @@ impl SubscriptionEngine {
         query: Query,
         interest: ChangeInterest,
         retention: Retention,
-        initial_result: RoaringBitmap,
+        initial_result: RoaringTreemap,
         current_lsn: u64,
     ) -> SubscriptionId {
         self.next_id = self.next_id.wrapping_add(1);
@@ -245,7 +240,7 @@ impl SubscriptionEngine {
         if !sub.is_active() {
             return;
         }
-        let key = oid_to_u32(oid);
+        let key = member_key(oid);
         let was_member = sub.cached_result.contains(key);
         // For `HasTag(t)` (and queries like `IsA(t)` / `Related`
         // where this single tag is sufficient), adding the tag transitions
@@ -295,7 +290,7 @@ impl SubscriptionEngine {
         if !sub.is_active() {
             return;
         }
-        let key = oid_to_u32(oid);
+        let key = member_key(oid);
         let was_member = sub.cached_result.contains(key);
         if was_member {
             // Conservative for `HasTag(t)`: removing the watched tag means
@@ -348,7 +343,7 @@ impl SubscriptionEngine {
     /// `cached_result`.
     pub fn on_object_deleted(&mut self, oid: ObjectId, lsn: u64, ts_ns: i64) {
         let timestamp = hlc(ts_ns);
-        let key = oid_to_u32(oid);
+        let key = member_key(oid);
         let ids: Vec<SubscriptionId> = self.subscriptions.keys().copied().collect();
         for sid in ids {
             let Some(sub) = self.subscriptions.get_mut(&sid) else {
@@ -374,7 +369,7 @@ impl SubscriptionEngine {
     /// already in the matching set.
     pub fn on_content_changed(&mut self, oid: ObjectId, lsn: u64, ts_ns: i64) {
         let timestamp = hlc(ts_ns);
-        let key = oid_to_u32(oid);
+        let key = member_key(oid);
         let ids: Vec<SubscriptionId> = self.subscriptions.keys().copied().collect();
         for sid in ids {
             let Some(sub) = self.subscriptions.get_mut(&sid) else {
@@ -401,7 +396,7 @@ impl SubscriptionEngine {
     pub fn set_membership(
         &mut self,
         id: SubscriptionId,
-        new_members: RoaringBitmap,
+        new_members: RoaringTreemap,
     ) -> Result<(), WatchError> {
         let sub = self
             .subscriptions
@@ -533,7 +528,7 @@ impl SubscriptionEngine {
             ..SubscriptionEngine::default()
         };
         for rec in records {
-            let cached_result = RoaringBitmap::deserialize_from(rec.cached_result.as_slice())
+            let cached_result = RoaringTreemap::deserialize_from(rec.cached_result.as_slice())
                 .map_err(|e| WatchError::Bitmap(e.to_string()))?;
             for tag in extract_tags(&rec.query) {
                 engine.tag_to_subs.entry(tag).or_default().push(rec.id);
@@ -690,7 +685,7 @@ fn region_params() -> RegionParams {
 /// `SubscriptionRecord`). Serialised via CBOR into the value bytes of
 /// its [`SubscriptionsKey`] entry. Mirrors [`Subscription`] modulo
 /// the roaring-bitmap proxy (`cached_result` carries the
-/// `RoaringBitmap::serialize_into` byte image; externalization to a
+/// `RoaringTreemap::serialize_into` byte image; externalization to a
 /// INDEX-DESIGN§3.2 `TagBitmap` is SUBSCRIPTION1).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PersistedSub {
@@ -792,7 +787,7 @@ mod tests {
             Query::HasTag(t(1)),
             ChangeInterest::ALL,
             Retention::default(),
-            RoaringBitmap::new(),
+            RoaringTreemap::new(),
             0,
         );
         assert_eq!(e.tag_to_subs.get(&t(1)), Some(&vec![id]));
@@ -806,7 +801,7 @@ mod tests {
             Query::HasTag(t(1)),
             ChangeInterest::ALL,
             Retention::default(),
-            RoaringBitmap::new(),
+            RoaringTreemap::new(),
             0,
         );
         e.on_tag_added(oid(7), t(1), 100, 1_700_000_000_000);
@@ -826,8 +821,8 @@ mod tests {
     #[test]
     fn tag_removed_emits_exited() {
         let mut e = fresh();
-        let mut initial = RoaringBitmap::new();
-        initial.insert(oid_to_u32(oid(7)));
+        let mut initial = RoaringTreemap::new();
+        initial.insert(member_key(oid(7)));
         let id = e.register(
             "watch-a".into(),
             Query::HasTag(t(1)),
@@ -846,8 +841,8 @@ mod tests {
     #[test]
     fn change_interest_masks_exited() {
         let mut e = fresh();
-        let mut initial = RoaringBitmap::new();
-        initial.insert(oid_to_u32(oid(7)));
+        let mut initial = RoaringTreemap::new();
+        initial.insert(member_key(oid(7)));
         let id = e.register(
             "entered-only".into(),
             Query::HasTag(t(1)),
@@ -869,7 +864,7 @@ mod tests {
             Query::HasTag(t(1)),
             ChangeInterest::ALL,
             Retention::default(),
-            RoaringBitmap::new(),
+            RoaringTreemap::new(),
             0,
         );
         e.on_tag_added(oid(1), t(1), 1, 0);
@@ -886,7 +881,7 @@ mod tests {
             Query::HasTag(t(1)),
             ChangeInterest::ALL,
             Retention::default(),
-            RoaringBitmap::new(),
+            RoaringTreemap::new(),
             0,
         );
         e.pause(id);
@@ -906,7 +901,7 @@ mod tests {
             Query::HasTag(t(1)),
             ChangeInterest::ALL,
             Retention::default(),
-            RoaringBitmap::new(),
+            RoaringTreemap::new(),
             0,
         );
         e.unregister(id).unwrap();
@@ -931,7 +926,7 @@ mod tests {
             Query::HasTag(t(1)),
             ChangeInterest::CREATED,
             Retention::default(),
-            RoaringBitmap::new(),
+            RoaringTreemap::new(),
             0,
         );
         e.on_object_created(oid(99), 1, 0);
@@ -943,8 +938,8 @@ mod tests {
     #[test]
     fn content_changed_only_for_members() {
         let mut e = fresh();
-        let mut initial = RoaringBitmap::new();
-        initial.insert(oid_to_u32(oid(1)));
+        let mut initial = RoaringTreemap::new();
+        initial.insert(member_key(oid(1)));
         let id = e.register(
             "x".into(),
             Query::HasTag(t(1)),
@@ -969,8 +964,8 @@ mod tests {
     #[test]
     fn object_deleted_clears_membership() {
         let mut e = fresh();
-        let mut initial = RoaringBitmap::new();
-        initial.insert(oid_to_u32(oid(1)));
+        let mut initial = RoaringTreemap::new();
+        initial.insert(member_key(oid(1)));
         let id = e.register(
             "x".into(),
             Query::HasTag(t(1)),
@@ -984,7 +979,7 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert!(!e.subscriptions[&id]
             .cached_result
-            .contains(oid_to_u32(oid(1))));
+            .contains(member_key(oid(1))));
     }
 
     #[test]
@@ -995,7 +990,7 @@ mod tests {
             Query::HasTag(t(1)),
             ChangeInterest::ALL,
             Retention::default(),
-            RoaringBitmap::new(),
+            RoaringTreemap::new(),
             0,
         );
         e.set_cursor(id, 9_999).unwrap();
@@ -1014,7 +1009,7 @@ mod tests {
             Query::HasTag(t(1)),
             ChangeInterest::ALL,
             Retention::Bounded { max_events: 2 },
-            RoaringBitmap::new(),
+            RoaringTreemap::new(),
             0,
         );
         for i in 1..=5u64 {
@@ -1027,7 +1022,7 @@ mod tests {
     #[test]
     fn cbor_round_trip() {
         let mut e = fresh();
-        let mut bm = RoaringBitmap::new();
+        let mut bm = RoaringTreemap::new();
         bm.insert(1);
         bm.insert(2);
         bm.insert(3);
@@ -1072,7 +1067,7 @@ mod tests {
             Query::IsA(vehicle),
             ChangeInterest::ALL,
             Retention::default(),
-            RoaringBitmap::new(),
+            RoaringTreemap::new(),
             0,
         );
         e.refresh_ontology_links(&state);
@@ -1104,7 +1099,7 @@ mod tests {
     fn watch_region_round_trip_preserves_subscriptions() {
         let (_dir, dev) = fresh_device();
         let mut e = fresh();
-        let mut bm1 = RoaringBitmap::new();
+        let mut bm1 = RoaringTreemap::new();
         bm1.insert(10);
         bm1.insert(11);
         let id1 = e.register(
@@ -1120,7 +1115,7 @@ mod tests {
             Query::HasTag(t(3)),
             ChangeInterest::TAG_ADDED,
             Retention::AtMostOnce,
-            RoaringBitmap::new(),
+            RoaringTreemap::new(),
             7,
         );
         let next_before = e.next_id;
@@ -1149,7 +1144,7 @@ mod tests {
             Query::HasTag(t(99)),
             ChangeInterest::ALL,
             Retention::default(),
-            RoaringBitmap::new(),
+            RoaringTreemap::new(),
             0,
         );
         e.flush_to_region(&dev, 0).unwrap();
@@ -1167,7 +1162,7 @@ mod tests {
             Query::HasTag(t(1)),
             ChangeInterest::ALL,
             Retention::default(),
-            RoaringBitmap::new(),
+            RoaringTreemap::new(),
             0,
         );
         first.flush_to_region(&dev, 0).unwrap();
@@ -1178,7 +1173,7 @@ mod tests {
             Query::HasTag(t(99)),
             ChangeInterest::ALL,
             Retention::default(),
-            RoaringBitmap::new(),
+            RoaringTreemap::new(),
             0,
         );
         second.flush_to_region(&dev, 0).unwrap();
@@ -1198,7 +1193,7 @@ mod tests {
                 Query::HasTag(t(i)),
                 ChangeInterest::ALL,
                 Retention::default(),
-                RoaringBitmap::new(),
+                RoaringTreemap::new(),
                 i as u64,
             );
         }
@@ -1229,7 +1224,7 @@ mod tests {
             Query::HasTag(t(1)),
             ChangeInterest::ALL,
             Retention::default(),
-            RoaringBitmap::new(),
+            RoaringTreemap::new(),
             0,
         );
         e.register(
@@ -1237,7 +1232,7 @@ mod tests {
             Query::HasTag(t(2)),
             ChangeInterest::ALL,
             Retention::default(),
-            RoaringBitmap::new(),
+            RoaringTreemap::new(),
             0,
         );
         assert_eq!(e.next_id, 2);
@@ -1249,7 +1244,7 @@ mod tests {
             Query::HasTag(t(3)),
             ChangeInterest::ALL,
             Retention::default(),
-            RoaringBitmap::new(),
+            RoaringTreemap::new(),
             0,
         );
         assert_eq!(id3, 3, "next register allocates max+1");
@@ -1266,7 +1261,7 @@ mod tests {
             Query::HasTag(t(1)),
             ChangeInterest::ALL,
             Retention::default(),
-            RoaringBitmap::new(),
+            RoaringTreemap::new(),
             0,
         );
         assert_eq!(first_id, 1);
@@ -1282,7 +1277,7 @@ mod tests {
             Query::HasTag(t(7)),
             ChangeInterest::ALL,
             Retention::default(),
-            RoaringBitmap::new(),
+            RoaringTreemap::new(),
             0,
         );
         e.flush_to_region(&dev, 0).unwrap();
@@ -1309,7 +1304,7 @@ mod tests {
             Query::HasTag(t(1)),
             ChangeInterest::ALL,
             Retention::default(),
-            RoaringBitmap::new(),
+            RoaringTreemap::new(),
             0,
         );
         e.flush_to_region(&dev, 0).unwrap();

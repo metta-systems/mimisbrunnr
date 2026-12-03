@@ -20,7 +20,7 @@ use mimisbrunnr_index::{ForwardIndex, TermIndex};
 use mimisbrunnr_ontology::OntologyState;
 use mimisbrunnr_types::{ObjectId, TagId};
 use mimisbrunnr_unix::PathProjection;
-use roaring::RoaringBitmap;
+use roaring::RoaringTreemap;
 
 use crate::attr::VfsAttr;
 use crate::entry::{VfsEntry, VfsEntryKind};
@@ -265,7 +265,7 @@ impl<'a> TagVfs<'a> {
         let raw: u64 = name.parse().ok()?;
         let oid = ObjectId::from_u64(raw);
         let current_bm = self.intersect(current_tags);
-        if !current_bm.contains(low32_of(oid)) {
+        if !current_bm.contains(oid.to_u64()) {
             return None;
         }
         Some(VfsEntryKind::TagObject { oid })
@@ -389,13 +389,8 @@ impl<'a> TagVfs<'a> {
         }
 
         // 2. Matched objects, named by ObjectId in decimal.
-        let mut matched: Vec<u32> = current_bm.iter().collect();
-        matched.sort_unstable();
-        for entry32 in matched {
-            // The bitmap key is the low 32 bits of the local seq; reconstruct
-            // a node-0 ObjectId for naming. See `mimisbrunnr_query` for the
-            // same convention.
-            let oid = ObjectId::from_parts(0, entry32 as u64);
+        for raw in current_bm.iter() {
+            let oid = ObjectId::from_u64(raw);
             let name = format!("{}", oid.to_u64());
             let inode = self.allocate_inode(
                 VfsEntryKind::TagObject { oid },
@@ -499,27 +494,16 @@ impl<'a> TagVfs<'a> {
     // ----------------------------------------------------------------------
 
     /// AND of the tags' postings; empty when there are none.
-    fn intersect(&self, tags: &BTreeSet<TagId>) -> RoaringBitmap {
+    fn intersect(&self, tags: &BTreeSet<TagId>) -> RoaringTreemap {
         let mut bitmaps = tags.iter().map(|tag| self.terms.tag_members(*tag));
         let first = bitmaps.next().unwrap_or_default();
         bitmaps.fold(first, |acc, bitmap| acc & bitmap)
     }
 
     /// A tag's postings, if it has a dictionary entry.
-    fn tag_bitmap(&self, tag: TagId) -> Option<RoaringBitmap> {
-        self.terms.tag_objects(tag).map(|_| self.terms.tag_members(tag))
+    fn tag_bitmap(&self, tag: TagId) -> Option<RoaringTreemap> {
+        self.terms.tag_objects(tag).cloned()
     }
-}
-
-/// Pull the low 32 bits of an [`ObjectId`]'s local sequence — this is the
-/// representation used by `mimisbrunnr_query` / [`mimisbrunnr_index`] when
-/// they pack object ids into roaring bitmaps. See `mimisbrunnr_query`'s
-/// module docs for the rationale.
-///
-/// TODO(INDEX16): the 32-bit truncation is a shared limitation; this
-/// will lift when the bitmap representation widens.
-fn low32_of(oid: ObjectId) -> u32 {
-    (oid.local_seq() & 0xffff_ffff) as u32
 }
 
 // ----------------------------------------------------------------------

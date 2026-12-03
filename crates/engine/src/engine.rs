@@ -20,7 +20,7 @@ use mimisbrunnr_types::{
 };
 use mimisbrunnr_unix::PathProjection;
 use mimisbrunnr_watch::{Retention, SubscriptionEngine};
-use roaring::RoaringBitmap;
+use roaring::RoaringTreemap;
 
 use crate::{EngineError, OpKind, OpLog, clock::HybridClock, oplog::DEFAULT_OPLOG_CAPACITY};
 
@@ -570,7 +570,7 @@ impl Engine {
     // ----------------------------------------------------------------------
 
     /// Evaluate a query against the live indices.
-    pub fn query(&self, query: &Query) -> Result<RoaringBitmap, EngineError> {
+    pub fn query(&self, query: &Query) -> Result<RoaringTreemap, EngineError> {
         let exec = QueryExecutor::new(
             &self.terms,
             &self.forward_index,

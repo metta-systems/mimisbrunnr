@@ -18,7 +18,7 @@ use {
         ObjectId, TagId, Value,
         cbor::{CborReader, CborWriter},
     },
-    roaring::{RoaringBitmap, RoaringTreemap},
+    roaring::RoaringTreemap,
     static_assertions::const_assert_eq,
 };
 
@@ -383,13 +383,9 @@ impl TermIndex {
         self.dictionary.get(&DictKey::tag(tag)).map(|postings| &postings.objects)
     }
 
-    /// The objects bearing tag `tag`, as the low 32 bits of their ids.
-    pub fn tag_members(&self, tag: TagId) -> RoaringBitmap {
-        let mut result = RoaringBitmap::new();
-        if let Some(objects) = self.tag_objects(tag) {
-            add_low_ids(&mut result, objects);
-        }
-        result
+    /// The objects bearing tag `tag`, copied.
+    pub fn tag_members(&self, tag: TagId) -> RoaringTreemap {
+        self.tag_objects(tag).cloned().unwrap_or_default()
     }
 
     /// Tags borne by at least one object, ascending.
@@ -407,23 +403,29 @@ impl TermIndex {
         self.tags().count()
     }
 
-    /// Objects asserting `(key, value)`, as the low 32 bits of their ids.
-    pub fn lookup(&self, key: TagId, value: &Value) -> RoaringBitmap {
-        let mut result = RoaringBitmap::new();
-        if let Some(term_id) = self.term_id_of(key, value)
-            && let Some(term) = self.table.get(&term_id)
-        {
-            let (normalised, _) = NormalisedValue::of(&term.value);
-            if let Some(postings) = self.dictionary.get(&DictKey::attr(key, normalised, term_id)) {
-                add_low_ids(&mut result, &postings.objects);
-            }
-        }
-        result
+    /// The postings of `(key, value)`.
+    pub fn lookup_postings(&self, key: TagId, value: &Value) -> Option<&RoaringTreemap> {
+        self.term_id_of(key, value).and_then(|term_id| self.term_objects(term_id))
     }
 
-    /// Objects whose `key` value lies within the bounds, as low 32-bit ids.
-    /// Values of another type than a bound's never match.
-    pub fn range(&self, key: TagId, lower: Bound<&Value>, upper: Bound<&Value>) -> RoaringBitmap {
+    /// Objects asserting `(key, value)`.
+    pub fn lookup(&self, key: TagId, value: &Value) -> RoaringTreemap {
+        self.lookup_postings(key, value).cloned().unwrap_or_default()
+    }
+
+    /// Objects whose `key` value lies within the bounds. Values of another
+    /// type than a bound's never match.
+    pub fn range(&self, key: TagId, lower: Bound<&Value>, upper: Bound<&Value>) -> RoaringTreemap {
+        union(self.range_postings(key, lower, upper))
+    }
+
+    /// Objects whose `key` holds a text starting with `prefix`.
+    pub fn prefix(&self, key: TagId, prefix: &str) -> RoaringTreemap {
+        union(self.prefix_postings(key, prefix))
+    }
+
+    /// The postings of each `key` term whose value lies within the bounds.
+    pub fn range_postings(&self, key: TagId, lower: Bound<&Value>, upper: Bound<&Value>) -> Vec<&RoaringTreemap> {
         let floor = match lower {
             Bound::Included(value) | Bound::Excluded(value) => NormalisedValue::of(value).0.prefix_floor(),
             Bound::Unbounded => NormalisedValue([0; 16]),
@@ -447,35 +449,33 @@ impl TermIndex {
         })
     }
 
-    /// Objects whose `key` holds a text starting with `prefix`, as low 32-bit ids.
-    pub fn prefix(&self, key: TagId, prefix: &str) -> RoaringBitmap {
+    /// The postings of each `key` term holding a text starting with `prefix`.
+    pub fn prefix_postings(&self, key: TagId, prefix: &str) -> Vec<&RoaringTreemap> {
         let (floor, ceiling) = NormalisedValue::text_prefix_bounds(prefix);
         self.union_where(key, floor, ceiling, |value| {
             matches!(value, Value::Text(text) if text.starts_with(prefix))
         })
     }
 
-    /// Union of the postings of `key`'s terms whose encodings lie in
-    /// `floor..=ceiling` and whose full values pass `matches`.
+    /// The postings of `key`'s terms whose encodings lie in `floor..=ceiling`
+    /// and whose full values pass `matches`.
     fn union_where(
         &self,
         key: TagId,
         floor: NormalisedValue,
         ceiling: NormalisedValue,
         matches: impl Fn(&Value) -> bool,
-    ) -> RoaringBitmap {
-        let mut result = RoaringBitmap::new();
+    ) -> Vec<&RoaringTreemap> {
         if floor > ceiling {
-            return result;
+            return Vec::new();
         }
         let start = DictKey::attr(key, floor, 0);
         let end = DictKey::attr(key, ceiling, u64::MAX);
-        for (dict_key, postings) in self.dictionary.range(start..=end) {
-            if self.table.get(&dict_key.term_id).is_some_and(|term| matches(&term.value)) {
-                add_low_ids(&mut result, &postings.objects);
-            }
-        }
-        result
+        self.dictionary
+            .range(start..=end)
+            .filter(|(dict_key, _)| self.table.get(&dict_key.term_id).is_some_and(|term| matches(&term.value)))
+            .map(|(_, postings)| &postings.objects)
+            .collect()
     }
 
     /// The values `key` takes, in dictionary order, with their cardinalities.
@@ -600,9 +600,8 @@ impl TermIndex {
     }
 }
 
-fn add_low_ids(result: &mut RoaringBitmap, objects: &RoaringTreemap) {
-    // TODO(INDEX16): query results carry full 64-bit ids.
-    result.extend(objects.iter().map(|id| id as u32));
+fn union(postings: Vec<&RoaringTreemap>) -> RoaringTreemap {
+    postings.into_iter().fold(RoaringTreemap::new(), |acc, objects| acc | objects)
 }
 
 fn region_params(kind: BtreeKind) -> RegionParams {
@@ -725,8 +724,8 @@ mod tests {
         term_id
     }
 
-    fn locals(bitmap: RoaringBitmap) -> Vec<u32> {
-        bitmap.iter().collect()
+    fn locals(objects: RoaringTreemap) -> Vec<u32> {
+        objects.iter().map(|id| id as u32).collect()
     }
 
     #[test]

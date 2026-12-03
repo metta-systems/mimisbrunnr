@@ -13,7 +13,6 @@ Design: [index-design.md](index-design.md) · Decisions: [index-decisions.md](in
 
 ## Evaluation over containers
 
-- [ ] **INDEX16 — Queries, faceting, FUSE and watch over containers.** `QueryExecutor` evaluates `And` / `Or` / `Not` window by window over container scans, `FacetedExplorer` counts candidate terms against the result, the FUSE tag view and subscription membership use full-width ids, results as `RoaringTreemap` (subscription membership persists as one until [SUBSCRIPTION1](subscriptions-implementation-plan.md)). Acceptance: objects with `local ≥ 2³²` from two nodes appear correctly in a query, a faceted refinement and a subscription; intersecting two 1 M-object terms holds a bounded number of containers in memory (asserted in the test).
 
 ## Maintenance
 

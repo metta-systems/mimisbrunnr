@@ -1,288 +1,269 @@
-//! Bitmap-algebra evaluator for [`mimisbrunnr_types::Query`].
+//! Evaluator for [`mimisbrunnr_types::Query`] over postings, one 65 536-id
+//! window at a time (INDEX-DESIGN§3.1).
 //!
-//! ## Bitmap encoding
-//!
-//! The result set type is `roaring::RoaringBitmap`, which is 32-bit. We pack
-//! the *low 32 bits* of an [`ObjectId`]'s 48-bit local sequence into the
-//! bitmap. For workloads with up to ~33 M objects on a single node this is
-//! unambiguous; cluster mode (where `ObjectId.node` is non-zero) and
-//! >4 G-objects pools both require a wider encoding.
-//!
-//! TODO(INDEX16): replace the 32-bit bitmap with a sharded encoding
-//! that covers the full 48-bit local-id space and the 16-bit node prefix.
+//! A query compiles to a [`Plan`] whose leaves are term postings, borrowed,
+//! or sets a scan computed. Evaluation walks the windows the plan can match
+//! — an `And` only where all its operands have objects — and builds each
+//! window's result from the operands' containers for that window alone, so
+//! the working set is a few containers whatever the postings' sizes. Results
+//! are full 64-bit object ids.
 //!
 //! ## Universe
 //!
-//! Several operators ([`Query::Not`], `CmpOp::Ne`) need a complement against
-//! a "universe of all objects". We compute the universe lazily as the union
-//! of every tag term's postings in the [`TermIndex`]. The forward index is *not*
-//! consulted directly because it has the same membership view; the choice
-//! is documented next to [`QueryExecutor::universe`].
-//!
-//! [`ObjectId`]: mimisbrunnr_types::ObjectId
+//! [`Query::Not`] and `CmpOp::Ne` complement against the union of every tag
+//! term's postings.
 
-use std::ops::Bound;
+use std::{
+    cell::Cell,
+    collections::BTreeSet,
+    ops::Bound,
+};
 
 use {
     log::trace,
     mimisbrunnr_index::{ForwardIndex, TermIndex},
     mimisbrunnr_ontology::OntologyState,
     mimisbrunnr_types::{CmpOp, ObjectId, Query, TagId, Value},
-    roaring::RoaringBitmap,
+    roaring::{RoaringBitmap, RoaringTreemap},
 };
 
 use crate::error::QueryError;
 
-/// The bitmap-algebra evaluator. Borrows the index mirrors and the ontology
-/// state for `IsA` resolution.
+/// A query compiled for window-by-window evaluation.
+enum Plan<'a> {
+    /// The union of these postings.
+    Postings(Vec<&'a RoaringTreemap>),
+    /// A set a scan computed.
+    Owned(RoaringTreemap),
+    And(Vec<Plan<'a>>),
+    Or(Vec<Plan<'a>>),
+    /// The universe minus the inner plan.
+    Not { universe: Box<Plan<'a>>, inner: Box<Plan<'a>> },
+}
+
+/// The windows (`id >> 16`) `objects` has members in.
+fn windows_of(objects: &RoaringTreemap) -> Vec<u64> {
+    let mut windows = Vec::new();
+    for (high32, bitmap) in objects.bitmaps() {
+        let mut ids = bitmap.iter();
+        while let Some(id) = ids.next() {
+            let window = id >> 16;
+            windows.push(u64::from(high32) << 16 | u64::from(window));
+            if window == 0xFFFF {
+                break;
+            }
+            ids.advance_to((window + 1) << 16);
+        }
+    }
+    windows
+}
+
+/// The low 16 bits of `objects`' members in window `window`.
+fn window_bits(objects: &RoaringTreemap, window: u64) -> RoaringBitmap {
+    let high32 = (window >> 16) as u32;
+    let start = ((window & 0xFFFF) as u32) << 16;
+    objects
+        .bitmaps()
+        .find(|(key, _)| *key == high32)
+        .map(|(_, bitmap)| bitmap.range(start..=start | 0xFFFF).map(|id| id & 0xFFFF).collect())
+        .unwrap_or_default()
+}
+
+/// One window's members while it is held; counts itself in `live`.
+struct Window<'live> {
+    bits: RoaringBitmap,
+    live: &'live LiveWindows,
+}
+
+impl Drop for Window<'_> {
+    fn drop(&mut self) {
+        self.live.current.set(self.live.current.get() - 1);
+    }
+}
+
+/// How many windows evaluation holds at once.
+#[derive(Default)]
+struct LiveWindows {
+    current: Cell<usize>,
+    peak: Cell<usize>,
+}
+
+impl LiveWindows {
+    fn hold(&self, bits: RoaringBitmap) -> Window<'_> {
+        let current = self.current.get() + 1;
+        self.current.set(current);
+        self.peak.set(self.peak.get().max(current));
+        Window { bits, live: self }
+    }
+}
+
+/// The query evaluator. Borrows the indexes and the ontology state.
 pub struct QueryExecutor<'a> {
-    /// Term dictionary and postings — tag terms serve `HasTag` and the
-    /// denominator of `Not` / `Ne`; attribute terms serve
-    /// `HasAttr { op: Eq | Ne | Lt | Le | Gt | Ge | Prefix, .. }`.
+    /// Term dictionary and postings — tag terms serve `HasTag`, `IsA` and the
+    /// universe; attribute terms serve `HasAttr`.
     pub terms: &'a TermIndex,
-    /// Forward index — used by `Related` (linear scan) and to enumerate the
-    /// distinct values an attribute key takes (`Ne`).
+    /// Forward index — used by `Related` and `Ne` scans.
     pub forward_index: &'a ForwardIndex,
-    /// Ontology state — used by `IsA` to expand into the closure of
-    /// implied tags.
+    /// Ontology state — used by `IsA` to find the tags implying a tag.
     pub ontology: &'a OntologyState,
+    live: LiveWindows,
 }
 
 impl<'a> QueryExecutor<'a> {
-    /// Convenience constructor.
     pub fn new(terms: &'a TermIndex, forward_index: &'a ForwardIndex, ontology: &'a OntologyState) -> Self {
-        Self {
-            terms,
-            forward_index,
-            ontology,
-        }
+        Self { terms, forward_index, ontology, live: LiveWindows::default() }
     }
 
-    /// Walk the [`Query`] tree and return the matching object set as a
-    /// `RoaringBitmap` keyed by the low 32 bits of `ObjectId.local`.
-    pub fn evaluate(&self, query: &Query) -> Result<RoaringBitmap, QueryError> {
+    /// The objects matching `query`, by full id.
+    pub fn evaluate(&self, query: &Query) -> Result<RoaringTreemap, QueryError> {
         trace!("query::evaluate {query:?}");
-        match query {
-            Query::HasTag(tag) => Ok(self.eval_has_tag(*tag)),
-            Query::HasAttr { key, op, value } => self.eval_has_attr(*key, *op, value),
-            Query::Related { predicate, target } => Ok(self.eval_related(*predicate, *target)),
-            Query::And(qs) => self.eval_and(qs),
-            Query::Or(qs) => self.eval_or(qs),
-            Query::Not(q) => self.eval_not(q),
-            Query::IsA(tag) => Ok(self.eval_isa(*tag)),
+        let plan = self.compile(query)?;
+        let mut result = RoaringTreemap::new();
+        for window in windows(&plan) {
+            let bits = self.eval_window(&plan, window);
+            result.append(bits.bits.iter().map(|low| window << 16 | u64::from(low))).expect("windows ascend");
         }
+        Ok(result)
     }
 
-    /// Evaluate and reconstruct full [`ObjectId`]s.
-    ///
-    /// Bitmap entries are the low 32 bits of the local sequence; this method
-    /// rebuilds [`ObjectId`]s by zero-extending them to 48 bits and treating
-    /// the node id as 0.
-    ///
-    /// TODO(INDEX16): once the bitmap representation grows beyond 32
-    /// bits, plumb the node id through (likely via a side `objid_table` the
-    /// engine maintains).
+    /// The objects matching `query`, as ids.
     pub fn evaluate_full(&self, query: &Query) -> Result<Vec<ObjectId>, QueryError> {
-        let bm = self.evaluate(query)?;
-        let mut out = Vec::with_capacity(bm.len() as usize);
-        for entry in bm.iter() {
-            // Single-node assumption: node = 0, local = entry as u64.
-            out.push(ObjectId::from_parts(0, entry as u64));
-        }
-        Ok(out)
+        Ok(self.evaluate(query)?.iter().map(ObjectId::from_u64).collect())
     }
 
-    // ---------- Leaf operators ----------
-
-    fn eval_has_tag(&self, tag: TagId) -> RoaringBitmap {
-        self.terms.tag_members(tag)
+    /// The most windows evaluation has held at once.
+    pub fn peak_windows(&self) -> usize {
+        self.live.peak.get()
     }
 
-    fn eval_has_attr(
-        &self,
-        key: TagId,
-        op: CmpOp,
-        value: &Value,
-    ) -> Result<RoaringBitmap, QueryError> {
-        match op {
-            CmpOp::Eq => Ok(self.terms.lookup(key, value)),
+    fn compile(&self, query: &Query) -> Result<Plan<'a>, QueryError> {
+        Ok(match query {
+            Query::HasTag(tag) => Plan::Postings(self.terms.tag_objects(*tag).into_iter().collect()),
+            Query::HasAttr { key, op, value } => self.compile_attr(*key, *op, value)?,
+            Query::Related { predicate, target } => Plan::Owned(self.related(*predicate, *target)),
+            Query::And(queries) => Plan::And(queries.iter().map(|query| self.compile(query)).collect::<Result<_, _>>()?),
+            Query::Or(queries) => Plan::Or(queries.iter().map(|query| self.compile(query)).collect::<Result<_, _>>()?),
+            Query::Not(inner) => Plan::Not { universe: Box::new(self.universe()), inner: Box::new(self.compile(inner)?) },
+            Query::IsA(tag) => Plan::Postings(
+                self.terms
+                    .tags()
+                    .filter(|store_tag| self.ontology.materialise(&[*store_tag]).contains(tag))
+                    .filter_map(|store_tag| self.terms.tag_objects(store_tag))
+                    .collect(),
+            ),
+        })
+    }
+
+    fn compile_attr(&self, key: TagId, op: CmpOp, value: &Value) -> Result<Plan<'a>, QueryError> {
+        Ok(match op {
+            CmpOp::Eq => Plan::Postings(self.terms.lookup_postings(key, value).into_iter().collect()),
             CmpOp::Ne => {
-                // Universe of objects with *any* assertion `Attr { key, .. }`,
-                // minus the Eq set. We walk the forward index to build the
-                // "any assertion for this key" bitmap. Linear in the number of
-                // (object, assertion) pairs; replaced by a per-key reverse
-                // index in a later phase.
-                //
-                // TODO(QUERY3): replace the forward-index scan with a
-                // dedicated `tag_id → bitmap-of-objects-with-this-attr-key`
-                // index.
-                let any_with_key = self.objects_with_attr_key(key);
-                let eq = self.terms.lookup(key, value);
-                Ok(any_with_key - eq)
+                // TODO(QUERY3): a per-key index in place of the forward scan.
+                Plan::Owned(self.objects_with_attr_key(key) - self.terms.lookup(key, value))
             }
-            CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge => self.eval_range(key, op, value),
-            CmpOp::Prefix => Ok(match value {
-                Value::Text(prefix) => self.terms.prefix(key, prefix),
-                _ => RoaringBitmap::new(),
-            }),
-            CmpOp::Contains => {
-                // Substring search needs a substring index we don't have yet.
-                // The spec's fallback is a forward-index scan;
-                // we deliberately surface this as an error rather than do a
-                // silent O(N) linear scan that would mask the missing
-                // capability.
-                //
-                // TODO(QUERY1): replace with a substring index or a
-                // documented opt-in linear scan over `forward_index`.
-                Err(QueryError::UnsupportedCmpOp { op: "Contains" })
+            CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge => {
+                if matches!(value, Value::Blob(_)) {
+                    return Err(QueryError::UnsupportedCmpOp { op: "range over Blob values" });
+                }
+                let (lower, upper) = match op {
+                    CmpOp::Lt => (Bound::Unbounded, Bound::Excluded(value)),
+                    CmpOp::Le => (Bound::Unbounded, Bound::Included(value)),
+                    CmpOp::Gt => (Bound::Excluded(value), Bound::Unbounded),
+                    _ => (Bound::Included(value), Bound::Unbounded),
+                };
+                Plan::Postings(self.terms.range_postings(key, lower, upper))
+            }
+            CmpOp::Prefix => match value {
+                Value::Text(prefix) => Plan::Postings(self.terms.prefix_postings(key, prefix)),
+                _ => Plan::Postings(Vec::new()),
+            },
+            // TODO(QUERY1): a substring index or a scan of the key's dictionary entries.
+            CmpOp::Contains => return Err(QueryError::UnsupportedCmpOp { op: "Contains" }),
+        })
+    }
+
+    /// Every tag term's postings.
+    fn universe(&self) -> Plan<'a> {
+        Plan::Postings(self.terms.tags().filter_map(|tag| self.terms.tag_objects(tag)).collect())
+    }
+
+    fn eval_window(&self, plan: &Plan<'_>, window: u64) -> Window<'_> {
+        match plan {
+            Plan::Postings(postings) => {
+                let mut bits = RoaringBitmap::new();
+                for objects in postings {
+                    bits |= window_bits(objects, window);
+                }
+                self.live.hold(bits)
+            }
+            Plan::Owned(objects) => self.live.hold(window_bits(objects, window)),
+            Plan::And(plans) => {
+                let mut plans = plans.iter();
+                let Some(first) = plans.next() else {
+                    return self.live.hold(RoaringBitmap::new());
+                };
+                let mut acc = self.eval_window(first, window);
+                for plan in plans {
+                    if acc.bits.is_empty() {
+                        break;
+                    }
+                    let operand = self.eval_window(plan, window);
+                    acc.bits &= &operand.bits;
+                }
+                acc
+            }
+            Plan::Or(plans) => {
+                let mut acc = self.live.hold(RoaringBitmap::new());
+                for plan in plans {
+                    let operand = self.eval_window(plan, window);
+                    acc.bits |= &operand.bits;
+                }
+                acc
+            }
+            Plan::Not { universe, inner } => {
+                let mut acc = self.eval_window(universe, window);
+                let excluded = self.eval_window(inner, window);
+                acc.bits -= &excluded.bits;
+                acc
             }
         }
     }
 
-    /// `Lt | Le | Gt | Ge` as a term dictionary scan (INDEX-DESIGN§4.2).
-    /// Blob values are equality-only.
-    fn eval_range(&self, key: TagId, op: CmpOp, value: &Value) -> Result<RoaringBitmap, QueryError> {
-        if matches!(value, Value::Blob(_)) {
-            return Err(QueryError::UnsupportedCmpOp { op: "range over Blob values" });
-        }
-        let (lower, upper) = match op {
-            CmpOp::Lt => (Bound::Unbounded, Bound::Excluded(value)),
-            CmpOp::Le => (Bound::Unbounded, Bound::Included(value)),
-            CmpOp::Gt => (Bound::Excluded(value), Bound::Unbounded),
-            _ => (Bound::Included(value), Bound::Unbounded),
-        };
-        Ok(self.terms.range(key, lower, upper))
-    }
-
-    /// Linear forward-index scan for `Related { predicate, target }`. Cost
-    /// is O(forward index size); replaced by a relation-targeted reverse
-    /// index in a later phase.
-    ///
-    /// TODO(QUERY4): replace with a `(predicate, target) → bitmap`
-    /// reverse relation index.
-    fn eval_related(&self, predicate: TagId, target: ObjectId) -> RoaringBitmap {
-        let mut acc = RoaringBitmap::new();
+    /// Objects with relation term `(predicate, target)`, from forward entries.
+    /// TODO(QUERY4): through the relation term's postings.
+    fn related(&self, predicate: TagId, target: ObjectId) -> RoaringTreemap {
         let Some(term_id) = self.terms.relation_term_id(predicate, target) else {
-            return acc;
+            return RoaringTreemap::new();
         };
-        for (oid, entry) in self.forward_index.iter() {
-            if entry.terms.contains(&term_id)
-                && let Some(local32) = oid_low32(oid.to_u64())
-            {
-                acc.insert(local32);
-            }
-        }
-        acc
-    }
-
-    /// `IsA(tag)` per SPECIFICATION-DESIGN§3.3 / SPECIFICATION-DESIGN§2.3.
-    ///
-    /// Although materialised tags are inserted at write time (so
-    /// `HasTag(vehicle)` already covers cars), `IsA` is the explicit form:
-    /// we expand `tag` via `OntologyState::materialise(&[tag])` (which
-    /// returns the closure of implied tags) and union the membership
-    /// bitmaps. The closure includes `tag` itself, so any object directly
-    /// tagged with `tag` is included too.
-    fn eval_isa(&self, tag: TagId) -> RoaringBitmap {
-        let mut acc = RoaringBitmap::new();
-        // `IsA(tag)` matches any object directly tagged with `tag` *or*
-        // any of its descendants — i.e. tags whose closure includes
-        // `tag`. We enumerate every tag the index has membership for and
-        // consult `OntologyState::materialise` on it; if its closure
-        // contains `tag`, its membership bitmap contributes to the
-        // result. Per SPECIFICATION-DESIGN§3.3, materialisation already happens at
-        // write time, so `HasTag(vehicle)` would normally cover cars
-        // already; `IsA(vehicle)` is the explicit form for queries
-        // against pools whose ontology was installed *after* writes.
-        for store_tag in self.terms.tags() {
-            if self.ontology.materialise(&[store_tag]).contains(&tag) {
-                acc |= self.terms.tag_members(store_tag);
-            }
-        }
-        acc
-    }
-
-    // ---------- Combinators ----------
-
-    fn eval_and(&self, qs: &[Query]) -> Result<RoaringBitmap, QueryError> {
-        if qs.is_empty() {
-            return Ok(RoaringBitmap::new());
-        }
-        // Smallest-first heuristic to keep the running intersection small.
-        let mut bitmaps: Vec<RoaringBitmap> = qs
+        self.forward_index
             .iter()
-            .map(|q| self.evaluate(q))
-            .collect::<Result<Vec<_>, _>>()?;
-        bitmaps.sort_by_key(|b| b.len());
-        let mut acc = bitmaps.swap_remove(0);
-        for other in bitmaps {
-            acc &= &other;
-            if acc.is_empty() {
-                break;
-            }
-        }
-        Ok(acc)
+            .filter(|(_, entry)| entry.terms.contains(&term_id))
+            .map(|(oid, _)| oid.to_u64())
+            .collect()
     }
 
-    fn eval_or(&self, qs: &[Query]) -> Result<RoaringBitmap, QueryError> {
-        let mut acc = RoaringBitmap::new();
-        for q in qs {
-            acc |= self.evaluate(q)?;
-        }
-        Ok(acc)
-    }
-
-    fn eval_not(&self, q: &Query) -> Result<RoaringBitmap, QueryError> {
-        let universe = self.universe();
-        let inner = self.evaluate(q)?;
-        Ok(universe - inner)
-    }
-
-    // ---------- Universe ----------
-
-    /// "Universe of all objects" — the union of every membership bitmap the
-    /// tag index knows about.
-    ///
-    /// Choice: we use the tag index rather than the forward index. They
-    /// have the same conceptual coverage (every live object is tagged with
-    /// at least one core tag like `file`), but the tag index is materialised
-    /// as bitmaps already, so the union is roaring-fast (microseconds for
-    /// thousands of tags). The forward index, in contrast, is keyed by
-    /// `ObjectId` and would need a per-object iteration.
-    fn universe(&self) -> RoaringBitmap {
-        let mut acc = RoaringBitmap::new();
-        for tag in self.terms.tags() {
-            acc |= self.terms.tag_members(tag);
-        }
-        acc
-    }
-
-    /// Build the bitmap of all objects that carry an `Attr` assertion with
-    /// `key = key`. Walks the forward index; cost is O(forward index size).
-    fn objects_with_attr_key(&self, key: TagId) -> RoaringBitmap {
-        let mut acc = RoaringBitmap::new();
-        for (oid, entry) in self.forward_index.iter() {
-            let asserts_key = entry.terms.iter().any(|term_id| self.terms.term(*term_id).is_some_and(|(k, _)| k == key));
-            if asserts_key && let Some(local32) = oid_low32(oid.to_u64()) {
-                acc.insert(local32);
-            }
-        }
-        acc
+    /// Objects asserting any value of `key`, from forward entries.
+    fn objects_with_attr_key(&self, key: TagId) -> RoaringTreemap {
+        self.forward_index
+            .iter()
+            .filter(|(_, entry)| entry.terms.iter().any(|term_id| self.terms.term(*term_id).is_some_and(|(k, _)| k == key)))
+            .map(|(oid, _)| oid.to_u64())
+            .collect()
     }
 }
 
-/// Pack the low 32 bits of an `ObjectId.to_u64()` (which masks node into bits
-/// 48..64) into a roaring entry. Returns `None` if the ID's low 32 bits would
-/// alias the high 16 bits of the local sequence, signalling truncation.
-fn oid_low32(oid_raw: u64) -> Option<u32> {
-    // Local sequence occupies bits 0..48; the bitmap entry is bits 0..32.
-    // Single-node clusters never set bits 32..48, so the cast is faithful.
-    let local48 = oid_raw & 0x0000_ffff_ffff_ffff;
-    if local48 > u32::MAX as u64 {
-        // Caller-side TODO(INDEX16): widen the bitmap.
-        None
-    } else {
-        Some(local48 as u32)
+/// The windows `plan` can have members in, ascending.
+fn windows(plan: &Plan<'_>) -> BTreeSet<u64> {
+    match plan {
+        Plan::Postings(postings) => postings.iter().flat_map(|objects| windows_of(objects)).collect(),
+        Plan::Owned(objects) => windows_of(objects).into_iter().collect(),
+        Plan::And(plans) => {
+            let mut sets = plans.iter().map(windows);
+            let first = sets.next().unwrap_or_default();
+            sets.fold(first, |acc, set| acc.intersection(&set).copied().collect())
+        }
+        Plan::Or(plans) => plans.iter().flat_map(windows).collect(),
+        Plan::Not { universe, .. } => windows(universe),
     }
 }
 
@@ -367,8 +348,8 @@ mod tests {
         state.install(module).unwrap();
     }
 
-    fn bm_to_vec(bm: &RoaringBitmap) -> Vec<u32> {
-        bm.iter().collect()
+    fn bm_to_vec(objects: &RoaringTreemap) -> Vec<u32> {
+        objects.iter().map(|id| id as u32).collect()
     }
 
     #[test]
@@ -469,10 +450,7 @@ mod tests {
             value: Value::Int(2024),
         };
         let r = f.exec().evaluate(&q).unwrap();
-        // 2020,2021,2022,2023 — bitmap entries equal those years.
-        let mut got = bm_to_vec(&r);
-        got.sort();
-        assert_eq!(got, vec![2020, 2021, 2022, 2023]);
+        assert_eq!(bm_to_vec(&r), vec![2020, 2021, 2022, 2023]);
     }
 
     #[test]
@@ -488,9 +466,7 @@ mod tests {
             value: Value::Int(2022),
         };
         let r = f.exec().evaluate(&q).unwrap();
-        let mut got = bm_to_vec(&r);
-        got.sort();
-        assert_eq!(got, vec![2023, 2024]);
+        assert_eq!(bm_to_vec(&r), vec![2023, 2024]);
     }
 
     #[test]
@@ -537,9 +513,7 @@ mod tests {
 
         // IsA(vehicle) => {1, 2} — obj1 is_a vehicle via car, obj2 directly.
         let r = f.exec().evaluate(&Query::IsA(vehicle)).unwrap();
-        let mut got = bm_to_vec(&r);
-        got.sort();
-        assert_eq!(got, vec![1, 2]);
+        assert_eq!(bm_to_vec(&r), vec![1, 2]);
     }
 
     #[test]
@@ -599,8 +573,41 @@ mod tests {
             Query::Not(Box::new(Query::HasTag(discontinued))),
         ]);
         let r = f.exec().evaluate(&q).unwrap();
-        let mut got = bm_to_vec(&r);
-        got.sort();
-        assert_eq!(got, vec![5, 8]);
+        assert_eq!(bm_to_vec(&r), vec![5, 8]);
+    }
+
+    #[test]
+    fn full_width_ids_from_two_nodes_match_exactly() {
+        let mut f = Fixture::new();
+        let far = [
+            ObjectId::from_parts(0, 7),
+            ObjectId::from_parts(0, (1 << 32) + 7),
+            ObjectId::from_parts(3, 7),
+            ObjectId::from_parts(3, (1 << 40) + 9),
+        ];
+        for object in far {
+            f.tag.add_member(t(1), object);
+        }
+        f.tag.add_member(t(2), far[1]);
+        f.tag.add_member(t(2), far[3]);
+        f.tag.add_member(t(2), ObjectId::from_parts(1, 7));
+        let both = f.exec().evaluate_full(&Query::And(vec![Query::HasTag(t(1)), Query::HasTag(t(2))])).unwrap();
+        assert_eq!(both, [far[1], far[3]]);
+        let not_two = f.exec().evaluate_full(&Query::And(vec![Query::HasTag(t(1)), Query::Not(Box::new(Query::HasTag(t(2))))])).unwrap();
+        assert_eq!(not_two, [far[0], far[2]]);
+    }
+
+    #[test]
+    fn intersecting_two_million_object_terms_holds_a_bounded_number_of_containers() {
+        let mut f = Fixture::new();
+        for local in 0..1_000_000u64 {
+            f.tag.add_member(t(1), oid(local * 2));
+            f.tag.add_member(t(2), oid(local * 3));
+        }
+        let exec = f.exec();
+        let result = exec.evaluate(&Query::And(vec![Query::HasTag(t(1)), Query::HasTag(t(2))])).unwrap();
+        // Multiples of 6 below 2 000 000.
+        assert_eq!(result.len(), 333_334);
+        assert!(exec.peak_windows() <= 2, "held {} windows at once", exec.peak_windows());
     }
 }

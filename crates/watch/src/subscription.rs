@@ -4,7 +4,7 @@
 //! B+ tree (SUBSCRIPTIONS-DESIGN§1); see `SubscriptionEngine` for the flush.
 
 use mimisbrunnr_types::{ChangeInterest, Query, SubscriptionId, SubscriptionState};
-use roaring::RoaringBitmap;
+use roaring::RoaringTreemap;
 use serde::{Deserialize, Serialize};
 
 /// Retention policy for an offline (or slow) consumer's pending events.
@@ -46,7 +46,7 @@ pub struct Subscription {
     // TODO(SUBSCRIPTION4): wire full debounce flush in `tick()`.
     pub debounce_ms: Option<u32>,
     /// Current member set. Maintained by the engine on every mutation hook.
-    pub cached_result: RoaringBitmap,
+    pub cached_result: RoaringTreemap,
 }
 
 impl Subscription {
@@ -61,7 +61,7 @@ impl Subscription {
         interest: ChangeInterest,
         retention: Retention,
         cursor: u64,
-        cached_result: RoaringBitmap,
+        cached_result: RoaringTreemap,
     ) -> Self {
         Self {
             id,

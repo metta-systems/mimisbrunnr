@@ -2,22 +2,10 @@
 //!
 //! Walks the [`mimisbrunnr_types::Query`] tree, consulting the in-memory
 //! mirrors exposed by `mimisbrunnr-index` and the
-//! [`mimisbrunnr_ontology::OntologyState`] for `IsA` resolution. Result sets
-//! are represented as `roaring::RoaringBitmap` while bitmap algebra runs;
-//! [`QueryExecutor::evaluate_full`] reconstructs full [`ObjectId`] vectors
-//! from a side mapping the engine maintains.
-//!
-//! ## Bitmap encoding
-//!
-//! Roaring bitmaps are 32-bit. We pack the *low 32 bits* of an
-//! [`ObjectId`]'s 48-bit local sequence into the bitmap. For workloads with
-//! up to ~33 M objects on a single node this is unambiguous;
-//! [`mimisbrunnr-index`]'s `TermIndex` query helpers use the same convention. Cluster /
-//! large-pool support requires either a wider bitmap or sharding by a
-//! high-order key — see the TODO below.
-//!
-//! TODO(INDEX16): replace the 32-bit bitmap with a sharded encoding
-//! that covers the full 48-bit local-id space and the 16-bit node prefix.
+//! [`mimisbrunnr_ontology::OntologyState`] for `IsA` resolution. Queries are
+//! evaluated one 65 536-id window at a time; result sets are
+//! `roaring::RoaringTreemap`s of full 64-bit object ids, and
+//! [`QueryExecutor::evaluate_full`] returns them as [`ObjectId`]s.
 //!
 //! ## DSL
 //!

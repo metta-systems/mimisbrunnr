@@ -199,7 +199,7 @@ fn deleting_an_object_removes_it_from_exactly_the_postings_of_its_closure() {
     e.delete_object(doomed).unwrap();
     assert!(!e.terms.tag_contains(car, doomed));
     assert!(!e.terms.tag_contains(vehicle, doomed));
-    assert_eq!(e.terms.lookup(year, &Value::Int(2020)).iter().collect::<Vec<_>>(), [other.local_seq() as u32]);
+    assert_eq!(e.terms.lookup(year, &Value::Int(2020)).iter().collect::<Vec<_>>(), [other.to_u64()]);
     assert!(e.terms.term_objects(relation).unwrap().is_empty());
     assert!(e.terms.tag_contains(vehicle, other), "other objects keep their postings");
     assert!(e.forward_index.entry(doomed).is_none());
@@ -313,6 +313,37 @@ fn subscribe_then_add_tag_drains_entered_event() {
     e.add_tag(oid, tag).unwrap();
     let events = e.subscriptions.drain(id);
     assert!(events.iter().any(|ev| matches!(ev, WatchEvent::Entered { .. })));
+}
+
+#[test]
+fn far_ids_from_two_nodes_appear_in_a_query_a_facet_and_a_subscription() {
+    let mut e = Engine::new(1);
+    let photo = e.register_tag("photo");
+    let travel = e.register_tag("travel");
+    let far: Vec<ObjectId> =
+        [ObjectId::from_parts(0, (1 << 32) + 5), ObjectId::from_parts(3, 7), ObjectId::from_parts(3, (1 << 40) + 1)].into();
+    // Ids equal in their low 32 bits must stay apart.
+    let alias = ObjectId::from_parts(0, 5);
+    for oid in far.iter().chain([&alias]) {
+        e.ensure_oid_exists(*oid).unwrap();
+        e.add_tag(*oid, photo).unwrap();
+    }
+    e.add_tag(far[0], travel).unwrap();
+    e.add_tag(far[2], travel).unwrap();
+
+    let both = e.query_full(&Query::And(vec![Query::HasTag(photo), Query::HasTag(travel)])).unwrap();
+    assert_eq!(both, [far[0], far[2]]);
+
+    let executor = mimisbrunnr_query::QueryExecutor::new(&e.terms, &e.forward_index, &e.ontology);
+    let facets = mimisbrunnr_query::FacetedExplorer::new(&executor).explore(&Query::HasTag(travel), 10).unwrap();
+    let photo_facet = facets.iter().find(|facet| facet.tag == photo).unwrap();
+    assert_eq!(photo_facet.count, 2);
+
+    let id = e.subscribe("far".into(), Query::HasTag(travel), ChangeInterest::ALL, Retention::default()).unwrap();
+    e.add_tag(far[1], travel).unwrap();
+    let members = &e.subscriptions.subscriptions[&id].cached_result;
+    assert_eq!(members.iter().collect::<Vec<_>>(), far.iter().map(|oid| oid.to_u64()).collect::<Vec<_>>());
+    assert!(!members.contains(alias.to_u64()));
 }
 
 #[test]

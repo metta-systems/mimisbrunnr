@@ -66,4 +66,4 @@ pub use {
 };
 
 // Re-export a few hot deps so callers don't have to depend on them directly.
-pub use roaring::RoaringBitmap;
+pub use roaring::{RoaringBitmap, RoaringTreemap};
