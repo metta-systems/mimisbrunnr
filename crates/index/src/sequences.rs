@@ -9,7 +9,7 @@
 //!
 //! One key shape serves both flavours, `(term_id, order, oid, snapshot)` with
 //! an empty value; the INDEX-DESIGN§3.3 text gives the two flavours different
-//! key shapes in one tree.
+//! key shapes in one tree (open as INDEX-D5).
 
 use std::collections::BTreeSet;
 
