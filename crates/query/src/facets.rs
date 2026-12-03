@@ -60,7 +60,7 @@ impl<'a> FacetedExplorer<'a> {
 mod tests {
     use {
         super::*,
-        mimisbrunnr_index::{ForwardIndex, KvIndex, RangeIndex, TagIndex},
+        mimisbrunnr_index::{ForwardIndex, TagIndex, TermIndex},
         mimisbrunnr_ontology::OntologyState,
         mimisbrunnr_types::{ObjectId, Query, TagId},
     };
@@ -85,11 +85,10 @@ mod tests {
         // favourite: 3
         tag.add_member(t(3), oid(3));
 
-        let kv = KvIndex::new();
-        let range = RangeIndex::new();
+        let terms = TermIndex::new();
         let fwd = ForwardIndex::new();
         let ont = OntologyState::new();
-        let exec = QueryExecutor::new(&tag, &kv, &range, &fwd, &ont);
+        let exec = QueryExecutor::new(&tag, &terms, &fwd, &ont);
 
         let explorer = FacetedExplorer::new(&exec);
         let groups = explorer.explore(&Query::HasTag(t(1)), 10).unwrap();
@@ -114,11 +113,10 @@ mod tests {
         tag.add_member(t(3), oid(1));
         tag.add_member(t(4), oid(1));
 
-        let kv = KvIndex::new();
-        let range = RangeIndex::new();
+        let terms = TermIndex::new();
         let fwd = ForwardIndex::new();
         let ont = OntologyState::new();
-        let exec = QueryExecutor::new(&tag, &kv, &range, &fwd, &ont);
+        let exec = QueryExecutor::new(&tag, &terms, &fwd, &ont);
         let explorer = FacetedExplorer::new(&exec);
 
         let groups = explorer.explore(&Query::HasTag(t(1)), 2).unwrap();
@@ -128,11 +126,10 @@ mod tests {
     #[test]
     fn explore_empty_selection() {
         let tag = TagIndex::new();
-        let kv = KvIndex::new();
-        let range = RangeIndex::new();
+        let terms = TermIndex::new();
         let fwd = ForwardIndex::new();
         let ont = OntologyState::new();
-        let exec = QueryExecutor::new(&tag, &kv, &range, &fwd, &ont);
+        let exec = QueryExecutor::new(&tag, &terms, &fwd, &ont);
         let explorer = FacetedExplorer::new(&exec);
         let groups = explorer.explore(&Query::HasTag(t(99)), 5).unwrap();
         assert!(groups.is_empty());

@@ -186,9 +186,8 @@ op! { RemoveTag { oid: u64, tag: u32 } }
 op! { SetAttr { oid: u64, key: u32; value: Value, max UNBOUNDED } }
 
 op! {
-    /// Removes one attribute value.
-    // TODO(INDEX12): `{ oid, term_id: u64 }`, the attribute term (INDEX-DESIGN§1.2).
-    RemoveAttr { oid: u64, key: u32, value_hash: u64 }
+    /// Removes one attribute value: its term (INDEX-DESIGN§1.2).
+    RemoveAttr { oid: u64, term_id: u64 }
 }
 
 op! { AddRelation { oid: u64, predicate: u32, target: u64 } }
@@ -508,8 +507,7 @@ pub(crate) mod tests {
             }),
             WalOp::RemoveAttr(RemoveAttr {
                 oid: 5,
-                key: 6,
-                value_hash: 7,
+                term_id: 1 << 32,
             }),
             WalOp::AddRelation(AddRelation {
                 oid: 1,

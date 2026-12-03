@@ -34,12 +34,12 @@ use {
         BlobRef, BlockDevice, BlockRef, BtreeKind, BtreeNodeHeader, DiskAddressing, StorageError,
         region::{FieldKind, Region, RegionKey, RegionParams, RunEntry},
     },
-    mimisbrunnr_types::{Assertion, ObjectId, TagId, TagOrigin, Value, value_hash},
+    mimisbrunnr_types::{Assertion, ObjectId, TagId, TagOrigin},
     serde::{Deserialize, Serialize},
     static_assertions::const_assert_eq,
 };
 
-use crate::error::IndexError;
+use crate::{error::IndexError, terms::TermIndex};
 
 /// 256 KiB region size in bytes (matches the spec's 18-bit
 /// `region_size_log2`). Engine code sizes the on-disk slot from this.
@@ -73,7 +73,7 @@ pub const PACKED_ASSERTION_SIZE: usize = 16;
 /// [1..2]   origin (Direct=0, Materialized=1)
 /// [2..4]   _pad
 /// [4..8]   a — tag id (Tag/Attr) or predicate (Relation)
-/// [8..16]  b — value_hash (Attr), target oid (Relation), 0 (Tag)
+/// [8..16]  b — term id (Attr), target oid (Relation), 0 (Tag)
 /// ```
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, Debug, PartialEq, Eq)]
@@ -90,13 +90,12 @@ const_assert_eq!(core::mem::size_of::<PackedAssertion>(), PACKED_ASSERTION_SIZE)
 
 impl PackedAssertion {
     /// Build a `PackedAssertion` from the in-memory (`Assertion`, `TagOrigin`)
-    /// pair. `value_hash` is the SipHash-keyed hash for `Attr` entries (see
-    /// `mimisbrunnr_types::value_hash`). For `Tag` and `Relation` it is
-    /// ignored.
+    /// pair. `term_id` is the attribute's term (INDEX-DESIGN§1.2) for `Attr`
+    /// entries; for `Tag` and `Relation` it is ignored.
     pub fn from_logical(
         assertion: &Assertion,
         origin: TagOrigin,
-        value_hash: u64,
+        term_id: u64,
     ) -> Self {
         let origin_byte = match origin {
             TagOrigin::Direct => PACKED_ASSERTION_ORIGIN_DIRECT,
@@ -115,7 +114,7 @@ impl PackedAssertion {
                 origin: origin_byte,
                 _pad: 0,
                 a: key.raw(),
-                b: value_hash,
+                b: term_id,
             },
             Assertion::Relation { predicate, target } => Self {
                 kind: PACKED_ASSERTION_KIND_RELATION,
@@ -141,26 +140,21 @@ impl PackedAssertion {
     }
 
     /// Convert back to the logical pair. The full `Relation` target is
-    /// recovered from `b` (now 64-bit). For `Attr` entries the
-    /// actual `Value` is **not** recoverable from the wire form (only
-    /// its `value_hash` lives on disk); callers either supply it via
-    /// `attr_value` or accept the `Value::Int(0)` placeholder. INDEX7's
-    /// value-spill table will round-trip the full `Value` via the
-    /// `value_hash` index.
-    pub fn to_logical(
-        &self,
-        attr_value: Option<Value>,
-    ) -> Result<(Assertion, TagOrigin), IndexError> {
+    /// recovered from `b`; an `Attr`'s value is its term's (`b`) in `terms`.
+    pub fn to_logical(&self, terms: &TermIndex) -> Result<(Assertion, TagOrigin), IndexError> {
         let origin = self.origin()?;
         let kind = self.kind;
         let a = self.a;
         let b = self.b;
         let assertion = match kind {
             PACKED_ASSERTION_KIND_TAG => Assertion::Tag(TagId::new(a)),
-            PACKED_ASSERTION_KIND_ATTR => Assertion::Attr {
-                key: TagId::new(a),
-                value: attr_value.unwrap_or(Value::Int(0)),
-            },
+            PACKED_ASSERTION_KIND_ATTR => {
+                let (key, value) = terms.term(b).ok_or(IndexError::UnknownTerm(b))?;
+                if key.raw() != a {
+                    return Err(IndexError::CorruptTermRecord("forward entry key differs from its term's"));
+                }
+                Assertion::Attr { key, value: value.clone() }
+            }
             PACKED_ASSERTION_KIND_RELATION => Assertion::Relation {
                 predicate: TagId::new(a),
                 target: ObjectId::from_u64(b),
@@ -496,6 +490,8 @@ impl ForwardIndex {
     /// - `addressing` names `device`'s disk and bucket size, so each
     ///   overflow region's byte offset becomes a bucket-relative `BlockRef`.
     ///
+    /// - `terms` gives each attribute value's `TermId`.
+    ///
     /// Returns the count of overflow regions written so callers can
     /// record the live extent (and for tests).
     pub fn flush_to_region<D: BlockDevice>(
@@ -505,6 +501,7 @@ impl ForwardIndex {
         dir_offset: u64,
         overflow_area_offset: u64,
         overflow_area_cap_regions: usize,
+        terms: &TermIndex,
     ) -> Result<usize, IndexError> {
         // 1. Sort by oid so the run is ascending.
         let mut sorted: Vec<(u64, &Vec<(Assertion, TagOrigin)>)> =
@@ -517,19 +514,18 @@ impl ForwardIndex {
         // 2. For each (oid, asserts), pack assertions, then either write
         //    the inline body or spill to an overflow chain.
         for (oid, asserts) in sorted {
-            let packed: Vec<PackedAssertion> = asserts
+            let packed = asserts
                 .iter()
-                .map(|(a, o)| {
-                    // INDEX-DESIGN§2.1: `b` carries the value_hash for Attr; we use a
-                    // zero SipHash key here. ENCRYPTION6 will wire the per-pool
-                    // secret.
-                    let h = match a {
-                        Assertion::Attr { value, .. } => value_hash(value, &[0u8; 16]),
+                .map(|(assertion, origin)| {
+                    let term_id = match assertion {
+                        Assertion::Attr { key, value } => {
+                            terms.term_id_of(*key, value).ok_or(IndexError::UninternedValue(*key))?
+                        }
                         _ => 0,
                     };
-                    PackedAssertion::from_logical(a, *o, h)
+                    Ok(PackedAssertion::from_logical(assertion, *origin, term_id))
                 })
-                .collect();
+                .collect::<Result<Vec<_>, IndexError>>()?;
 
             if packed.len() > LEAF_ENTRY_TOTAL_MASK as usize {
                 return Err(IndexError::AssertionCountOverflow { count: packed.len() });
@@ -595,6 +591,7 @@ impl ForwardIndex {
         device: &D,
         addressing: DiskAddressing,
         dir_offset: u64,
+        terms: &TermIndex,
     ) -> Result<Self, IndexError> {
         let mut probe = [0u8; 8];
         device.read_at(dir_offset, &mut probe)?;
@@ -642,7 +639,7 @@ impl ForwardIndex {
             };
 
             let assertions: Result<Vec<_>, IndexError> =
-                packed.iter().map(|pa| pa.to_logical(None)).collect();
+                packed.iter().map(|pa| pa.to_logical(terms)).collect();
             entries.insert(key.oid, assertions?);
         }
         Ok(Self { entries })
@@ -839,7 +836,7 @@ impl RegionKey for ForwardIndexKey {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mimisbrunnr_types::{value_hash, NodeId};
+    use mimisbrunnr_types::{NodeId, Value};
 
     fn oid(local: u64) -> ObjectId {
         ObjectId::from_parts(0 as NodeId, local)
@@ -868,7 +865,7 @@ mod tests {
         let pa = PackedAssertion::from_logical(&a, TagOrigin::Direct, 0);
         assert_eq!(pa.kind, PACKED_ASSERTION_KIND_TAG);
         assert_eq!(pa.a, 42);
-        let (back, origin) = pa.to_logical(None).unwrap();
+        let (back, origin) = pa.to_logical(&TermIndex::new()).unwrap();
         assert_eq!(back, a);
         assert_eq!(origin, TagOrigin::Direct);
     }
@@ -876,17 +873,18 @@ mod tests {
     #[test]
     fn packed_assertion_round_trip_attr() {
         let v = Value::Text("Aphex".into());
-        let h = value_hash(&v, &[0u8; 16]);
+        let terms = test_terms();
+        let term_id = terms.term_id_of(tag(7), &v).unwrap();
         let a = Assertion::Attr {
             key: tag(7),
             value: v.clone(),
         };
-        let pa = PackedAssertion::from_logical(&a, TagOrigin::Materialized, h);
+        let pa = PackedAssertion::from_logical(&a, TagOrigin::Materialized, term_id);
         assert_eq!(pa.kind, PACKED_ASSERTION_KIND_ATTR);
         assert_eq!(pa.a, 7);
-        // Full 64-bit value_hash preserved.
-        assert_eq!(pa.b, h);
-        let (back, origin) = pa.to_logical(Some(v.clone())).unwrap();
+        assert_eq!(pa.b, term_id);
+        assert!(matches!(pa.to_logical(&TermIndex::new()), Err(IndexError::UnknownTerm(id)) if id == term_id));
+        let (back, origin) = pa.to_logical(&terms).unwrap();
         if let Assertion::Attr { key, value } = back {
             assert_eq!(key, tag(7));
             assert_eq!(value, v);
@@ -910,7 +908,7 @@ mod tests {
         assert_eq!(pa.a, 13);
         // Full 64-bit target oid preserved.
         assert_eq!(pa.b, target.to_u64());
-        let (back, origin) = pa.to_logical(None).unwrap();
+        let (back, origin) = pa.to_logical(&TermIndex::new()).unwrap();
         assert_eq!(back, a);
         assert_eq!(origin, TagOrigin::Direct);
     }
@@ -1087,6 +1085,17 @@ mod tests {
         bucket_size_log2: 20,
     };
 
+    /// Every attribute value the tests below assert, interned in a fixed order.
+    fn test_terms() -> TermIndex {
+        let mut terms = TermIndex::new();
+        terms.intern(tag(5), &Value::Int(42)).unwrap();
+        terms.intern(tag(7), &Value::Text("Aphex".into())).unwrap();
+        for i in 0u32..50 {
+            terms.intern(tag(i + 1000), &Value::Int(i64::from(i) * 7)).unwrap();
+        }
+        terms
+    }
+
     fn flush(idx: &ForwardIndex, dev: &FileBlockDevice) -> Result<usize, IndexError> {
         idx.flush_to_region(
             dev,
@@ -1094,11 +1103,20 @@ mod tests {
             TEST_DIR_OFFSET,
             TEST_OVERFLOW_AREA_OFFSET,
             TEST_OVERFLOW_AREA_REGIONS,
+            &test_terms(),
         )
     }
 
     fn load(dev: &FileBlockDevice) -> Result<ForwardIndex, IndexError> {
-        ForwardIndex::load_from_region(dev, TEST_ADDRESSING, TEST_DIR_OFFSET)
+        ForwardIndex::load_from_region(dev, TEST_ADDRESSING, TEST_DIR_OFFSET, &test_terms())
+    }
+
+    #[test]
+    fn an_attribute_value_without_a_term_fails_the_flush() {
+        let (_dir, dev) = fresh_device();
+        let mut fi = ForwardIndex::new();
+        fi.add_assertion(oid(1), Assertion::Attr { key: tag(5), value: Value::Int(43) }, TagOrigin::Direct);
+        assert!(matches!(flush(&fi, &dev), Err(IndexError::UninternedValue(key)) if key == tag(5)));
     }
 
     #[test]
@@ -1142,7 +1160,7 @@ mod tests {
         assert_eq!(back.materialized_tags(oid(1)), vec![tag(11)]);
         let a2 = back.assertions_of(oid(2));
         assert_eq!(a2.len(), 1);
-        assert!(matches!(&a2[0].0, Assertion::Attr { .. }));
+        assert_eq!(a2[0].0, Assertion::Attr { key: tag(7), value: Value::Text("Aphex".into()) });
         let a3 = back.assertions_of(oid(3));
         assert_eq!(a3.len(), 1);
         // Relation target should round-trip exactly (b: u64 carries the
@@ -1248,10 +1266,10 @@ mod tests {
         let mut fi = ForwardIndex::new();
         fi.add_assertion(oid(1), Assertion::Tag(tag(10)), TagOrigin::Direct);
         flush(&fi, &dev).unwrap();
-        let err = Region::open(&dev, TEST_DIR_OFFSET, BtreeKind::Range).err();
+        let err = Region::open(&dev, TEST_DIR_OFFSET, BtreeKind::TermTable).err();
         assert!(matches!(
             err,
-            Some(StorageError::RegionKindMismatch { expected: 0x8002, actual: 4 })
+            Some(StorageError::RegionKindMismatch { expected: 7, actual: 4 })
         ));
         mimisbrunnr_storage::FreespaceLru::new()
             .flush_to_region(&dev, TEST_DIR_OFFSET)
@@ -1387,6 +1405,7 @@ mod tests {
                 TEST_DIR_OFFSET,
                 TEST_OVERFLOW_AREA_OFFSET,
                 TEST_OVERFLOW_AREA_REGIONS,
+                &test_terms(),
             )
             .unwrap_err();
         assert!(matches!(err, IndexError::OverflowAreaExhausted { .. }));

@@ -21,9 +21,11 @@
 //!
 //! [`ObjectId`]: mimisbrunnr_types::ObjectId
 
+use std::ops::Bound;
+
 use {
     log::trace,
-    mimisbrunnr_index::{ForwardIndex, KvIndex, RangeIndex, TagIndex},
+    mimisbrunnr_index::{ForwardIndex, TagIndex, TermIndex},
     mimisbrunnr_ontology::OntologyState,
     mimisbrunnr_types::{Assertion, CmpOp, ObjectId, Query, TagId, Value},
     roaring::RoaringBitmap,
@@ -37,10 +39,8 @@ pub struct QueryExecutor<'a> {
     /// Tag inverted index — primary source for `HasTag`, denominator for
     /// `Not` / `Ne`.
     pub tag_index: &'a TagIndex,
-    /// KV equality index — services `HasAttr { op: Eq | Ne, .. }`.
-    pub kv_index: &'a KvIndex,
-    /// Range index — services `HasAttr { op: Lt | Le | Gt | Ge | Prefix, .. }`.
-    pub range_index: &'a RangeIndex,
+    /// Term dictionary — services `HasAttr { op: Eq | Ne | Lt | Le | Gt | Ge | Prefix, .. }`.
+    pub terms: &'a TermIndex,
     /// Forward index — used by `Related` (linear scan) and to enumerate the
     /// distinct values an attribute key takes (`Ne`).
     pub forward_index: &'a ForwardIndex,
@@ -53,15 +53,13 @@ impl<'a> QueryExecutor<'a> {
     /// Convenience constructor.
     pub fn new(
         tag_index: &'a TagIndex,
-        kv_index: &'a KvIndex,
-        range_index: &'a RangeIndex,
+        terms: &'a TermIndex,
         forward_index: &'a ForwardIndex,
         ontology: &'a OntologyState,
     ) -> Self {
         Self {
             tag_index,
-            kv_index,
-            range_index,
+            terms,
             forward_index,
             ontology,
         }
@@ -117,7 +115,7 @@ impl<'a> QueryExecutor<'a> {
         value: &Value,
     ) -> Result<RoaringBitmap, QueryError> {
         match op {
-            CmpOp::Eq => Ok(self.kv_index.lookup(key, value)),
+            CmpOp::Eq => Ok(self.terms.lookup(key, value)),
             CmpOp::Ne => {
                 // Universe of objects with *any* assertion `Attr { key, .. }`,
                 // minus the Eq set. We walk the forward index to build the
@@ -129,13 +127,14 @@ impl<'a> QueryExecutor<'a> {
                 // dedicated `tag_id → bitmap-of-objects-with-this-attr-key`
                 // index.
                 let any_with_key = self.objects_with_attr_key(key);
-                let eq = self.kv_index.lookup(key, value);
+                let eq = self.terms.lookup(key, value);
                 Ok(any_with_key - eq)
             }
-            CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge => {
-                Ok(self.eval_range(key, op, value))
-            }
-            CmpOp::Prefix => Ok(self.eval_prefix(key, value)),
+            CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge => self.eval_range(key, op, value),
+            CmpOp::Prefix => Ok(match value {
+                Value::Text(prefix) => self.terms.prefix(key, prefix),
+                _ => RoaringBitmap::new(),
+            }),
             CmpOp::Contains => {
                 // Substring search needs a substring index we don't have yet.
                 // The spec's fallback is a forward-index scan;
@@ -150,69 +149,19 @@ impl<'a> QueryExecutor<'a> {
         }
     }
 
-    /// Range-index scan for `Lt | Le | Gt | Ge`. Built on top of
-    /// [`RangeIndex::range_scan`] (which is half-open `low ≤ k < high`).
-    ///
-    /// We use type-specific min/max sentinels for the unbounded side and
-    /// an extra [`RangeIndex::lookup`] to land on inclusive boundaries.
-    /// To handle the boundary case where `value` itself equals the type's
-    /// max sentinel (e.g. `i64::MAX`), the sentinel is one step past the
-    /// observable max; see [`type_max`] for the choice per `Value`
-    /// variant.
-    fn eval_range(&self, key: TagId, op: CmpOp, value: &Value) -> RoaringBitmap {
-        let min = type_min(value);
-        let max = type_max(value);
-        let eq = self.range_index.lookup(key, value);
-        match op {
-            // [min, value) — strict `<`
-            CmpOp::Lt => self.range_index.range_scan(key, &min, value),
-            // [min, value) ∪ {value} — inclusive `<=`
-            CmpOp::Le => {
-                let mut acc = self.range_index.range_scan(key, &min, value);
-                acc |= &eq;
-                acc
-            }
-            // [value, max) ∖ {value} — strict `>`
-            CmpOp::Gt => {
-                let scan = self.range_index.range_scan(key, value, &max);
-                scan - &eq
-            }
-            // [value, max) ∪ {value} — inclusive `>=`. Including `eq`
-            // explicitly so an exact-`MAX` value still matches.
-            CmpOp::Ge => {
-                let mut acc = self.range_index.range_scan(key, value, &max);
-                acc |= &eq;
-                acc
-            }
-            _ => RoaringBitmap::new(),
+    /// `Lt | Le | Gt | Ge` as a term dictionary scan (INDEX-DESIGN§4.2).
+    /// Blob values are equality-only.
+    fn eval_range(&self, key: TagId, op: CmpOp, value: &Value) -> Result<RoaringBitmap, QueryError> {
+        if matches!(value, Value::Blob(_)) {
+            return Err(QueryError::UnsupportedCmpOp { op: "range over Blob values" });
         }
-    }
-
-    /// Prefix-match for `Value::Text`. Implemented as a forward-index linear
-    /// scan: cheap for small pools, replaced by a dedicated index later.
-    ///
-    /// TODO(QUERY2): replace with a prefix-aware sub-index.
-    fn eval_prefix(&self, key: TagId, value: &Value) -> RoaringBitmap {
-        let needle = match value {
-            Value::Text(s) => s.as_str(),
-            _ => return RoaringBitmap::new(),
+        let (lower, upper) = match op {
+            CmpOp::Lt => (Bound::Unbounded, Bound::Excluded(value)),
+            CmpOp::Le => (Bound::Unbounded, Bound::Included(value)),
+            CmpOp::Gt => (Bound::Excluded(value), Bound::Unbounded),
+            _ => (Bound::Included(value), Bound::Unbounded),
         };
-        let mut acc = RoaringBitmap::new();
-        for (oid, assertions) in self.forward_index.iter() {
-            for (assertion, _origin) in assertions {
-                if let Assertion::Attr {
-                    key: k,
-                    value: Value::Text(haystack),
-                } = &assertion
-                    && *k == key
-                    && haystack.starts_with(needle)
-                    && let Some(local32) = oid_low32(oid.to_u64())
-                {
-                    acc.insert(local32);
-                }
-            }
-        }
-        acc
+        Ok(self.terms.range(key, lower, upper))
     }
 
     /// Linear forward-index scan for `Related { predicate, target }`. Cost
@@ -358,51 +307,11 @@ fn oid_low32(oid_raw: u64) -> Option<u32> {
     }
 }
 
-// ---------- Type-extreme sentinels for range scans ----------
-//
-// The half-open `RangeIndex::range_scan(low, high)` covers `low ≤ k < high`.
-// We need a bound that's strictly greater than any *observable* value of the
-// requested type so that `>= value` and `> value` cover the entire upper
-// tail. The encoding via `NormalisedKey` is what matters — numeric types
-// embed an unsigned big-endian byte image, so picking `MAX` of the rust
-// type gives a normalised key that's strictly greater than any observable
-// value's NormalisedKey.
-//
-// For `Text` / `Blob` we pick a 13-byte string of `0xFF` and rely on the
-// continuation flag in `NormalisedKey` (byte 14 = 1) to land above any
-// real-world finite-length string.
-
-fn type_min(value: &Value) -> Value {
-    match value {
-        Value::Int(_) => Value::Int(i64::MIN),
-        Value::Float(_) => Value::Float(f64::NEG_INFINITY),
-        Value::Timestamp(_) => Value::Timestamp(i64::MIN),
-        Value::Text(_) => Value::Text(String::new()),
-        Value::Blob(_) => Value::Blob(Vec::new()),
-    }
-}
-
-fn type_max(value: &Value) -> Value {
-    // For numeric types we use the rust max. The NormalisedKey encoding of
-    // these maxes is the all-ones key, which compares strictly greater than
-    // any observable value's key.
-    match value {
-        Value::Int(_) => Value::Int(i64::MAX),
-        Value::Float(_) => Value::Float(f64::INFINITY),
-        Value::Timestamp(_) => Value::Timestamp(i64::MAX),
-        // For variable-length types pick a 0xFF-padded 13-byte payload;
-        // continuation flag (byte 14 of NormalisedKey) is 1, which sorts
-        // above any short / unflagged string.
-        Value::Text(_) => Value::Text(String::from_utf8_lossy(&[0xFF; 32]).into_owned()),
-        Value::Blob(_) => Value::Blob(vec![0xFF; 32]),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use {
         super::*,
-        mimisbrunnr_index::{ForwardIndex, KvIndex, RangeIndex, TagIndex},
+        mimisbrunnr_index::{ForwardIndex, TagIndex, TermIndex},
         mimisbrunnr_ontology::{OntologyModule, OntologyState},
         mimisbrunnr_types::{ObjectId, TagId, TagOrigin, Value},
     };
@@ -417,8 +326,7 @@ mod tests {
     /// A bag of mock indices + ontology backing the executor.
     struct Fixture {
         tag: TagIndex,
-        kv: KvIndex,
-        range: RangeIndex,
+        terms: TermIndex,
         fwd: ForwardIndex,
         ont: OntologyState,
     }
@@ -427,14 +335,17 @@ mod tests {
         fn new() -> Self {
             Self {
                 tag: TagIndex::new(),
-                kv: KvIndex::new(),
-                range: RangeIndex::new(),
+                terms: TermIndex::new(),
                 fwd: ForwardIndex::new(),
                 ont: OntologyState::new(),
             }
         }
         fn exec(&self) -> QueryExecutor<'_> {
-            QueryExecutor::new(&self.tag, &self.kv, &self.range, &self.fwd, &self.ont)
+            QueryExecutor::new(&self.tag, &self.terms, &self.fwd, &self.ont)
+        }
+        fn set(&mut self, key: TagId, value: Value, local: u64) {
+            let term_id = self.terms.intern(key, &value).unwrap();
+            self.terms.add_posting(term_id, oid(local)).unwrap();
         }
     }
 
@@ -539,9 +450,9 @@ mod tests {
     fn has_attr_eq_round_trip() {
         let mut f = Fixture::new();
         let year = t(10);
-        f.kv.insert(year, &Value::Int(2024), 1);
-        f.kv.insert(year, &Value::Int(2024), 2);
-        f.kv.insert(year, &Value::Int(2023), 3);
+        f.set(year, Value::Int(2024), 1);
+        f.set(year, Value::Int(2024), 2);
+        f.set(year, Value::Int(2023), 3);
 
         let q = Query::HasAttr {
             key: year,
@@ -553,11 +464,11 @@ mod tests {
     }
 
     #[test]
-    fn has_attr_lt_via_range_index() {
+    fn has_attr_lt_via_the_term_dictionary() {
         let mut f = Fixture::new();
         let year = t(10);
         for y in 2020..2025i64 {
-            f.range.insert(year, &Value::Int(y), y as u32);
+            f.set(year, Value::Int(y), y as u64);
         }
         let q = Query::HasAttr {
             key: year,
@@ -572,11 +483,11 @@ mod tests {
     }
 
     #[test]
-    fn has_attr_gt_via_range_index() {
+    fn has_attr_gt_via_the_term_dictionary() {
         let mut f = Fixture::new();
         let year = t(10);
         for y in 2020..2025i64 {
-            f.range.insert(year, &Value::Int(y), y as u32);
+            f.set(year, Value::Int(y), y as u64);
         }
         let q = Query::HasAttr {
             key: year,
@@ -619,10 +530,10 @@ mod tests {
             },
             TagOrigin::Direct,
         );
-        // KV index has matching state for the Eq part:
-        f.kv.insert(key, &Value::Int(2024), 1);
-        f.kv.insert(key, &Value::Int(2024), 2);
-        f.kv.insert(key, &Value::Int(2023), 3);
+        // The term dictionary has matching state for the Eq part:
+        f.set(key, Value::Int(2024), 1);
+        f.set(key, Value::Int(2024), 2);
+        f.set(key, Value::Int(2023), 3);
 
         let q = Query::HasAttr {
             key,
@@ -719,8 +630,8 @@ mod tests {
         for id in [3u64, 5, 7, 8] {
             f.tag.add_member(portable, oid(id));
         }
-        for id in [5u32, 7, 8, 9] {
-            f.kv.insert(year, &Value::Int(2024), id);
+        for id in [5u64, 7, 8, 9] {
+            f.set(year, Value::Int(2024), id);
         }
         f.tag.add_member(discontinued, oid(7));
 

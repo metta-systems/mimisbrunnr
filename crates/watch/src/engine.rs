@@ -1313,12 +1313,12 @@ mod tests {
             0,
         );
         e.flush_to_region(&dev, 0).unwrap();
-        let err = Region::open(&dev, 0, BtreeKind::Range).unwrap_err();
+        let err = Region::open(&dev, 0, BtreeKind::TermTable).unwrap_err();
         assert!(
             matches!(
                 err,
                 StorageError::RegionKindMismatch { expected, actual }
-                    if expected == BtreeKind::Range as u16
+                    if expected == BtreeKind::TermTable as u16
                         && actual == BtreeKind::Subscriptions as u16
             ),
             "unexpected error: {err:?}"

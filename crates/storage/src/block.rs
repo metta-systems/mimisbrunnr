@@ -104,8 +104,8 @@ impl BlockHeader {
 
 // ---------- BlockKind ----------
 
-/// `BlockKind` enumerates the legacy 4 KiB block types behind a [`BlockHeader`],
-/// numbered contiguously from 0. The format names structures by their
+/// `BlockKind` enumerates the legacy 4 KiB block types behind a [`BlockHeader`].
+/// The format names structures by their
 /// [`crate::Preamble`] magic instead (FORMAT-DESIGN§1.3); these go with
 /// `BlockHeader` (ENGINE4).
 #[repr(u16)]
@@ -117,8 +117,6 @@ pub enum BlockKind {
     TagBitmapPage = 3,
     SequencePage = 4,
     RankedPage = 5,
-    KvHashDirectory = 6,
-    KvHashBucket = 7,
     OverflowRecord = 8,
 }
 
@@ -133,8 +131,6 @@ impl BlockKind {
             3 => Self::TagBitmapPage,
             4 => Self::SequencePage,
             5 => Self::RankedPage,
-            6 => Self::KvHashDirectory,
-            7 => Self::KvHashBucket,
             8 => Self::OverflowRecord,
             other => return Err(StorageError::InvalidBlockKind(other)),
         })
@@ -146,7 +142,7 @@ impl BlockKind {
 /// The tree a region belongs to, carried in its preamble's `kind`.
 /// **Discriminants 0–26 are pinned by FORMAT-DESIGN§1.3.**
 ///
-/// The four kinds from `0x8000` up are not in the format: their trees are
+/// The kinds from `0x8000` up are not in the format: their trees are
 /// replaced by the spec's own, and each kind goes with its tree.
 #[repr(u16)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -190,10 +186,6 @@ pub enum BtreeKind {
     LocationTable = 0x8000,
     /// TODO(INDEX13): goes with the tag index, replaced by `Postings`.
     TagDirectory = 0x8001,
-    /// TODO(INDEX12): goes with the range index, replaced by `TermDictionary`.
-    Range = 0x8002,
-    /// TODO(INDEX12): goes with the kv index, replaced by `TermDictionary`.
-    KvDirectory = 0x8003,
 }
 
 impl BtreeKind {
@@ -229,8 +221,6 @@ impl BtreeKind {
             26 => Self::ReconcileScan,
             0x8000 => Self::LocationTable,
             0x8001 => Self::TagDirectory,
-            0x8002 => Self::Range,
-            0x8003 => Self::KvDirectory,
             other => return Err(StorageError::InvalidBtreeKind(other)),
         })
     }
@@ -252,21 +242,22 @@ mod tests {
 
     #[test]
     fn block_kind_round_trips() {
-        for raw in 0u16..=8 {
+        for raw in [0u16, 1, 2, 3, 4, 5, 8] {
             let k = BlockKind::from_u16(raw).unwrap();
             assert_eq!(k as u16, raw);
         }
+        assert!(BlockKind::from_u16(6).is_err());
         assert!(BlockKind::from_u16(9).is_err());
     }
 
     #[test]
     fn btree_kind_round_trips() {
-        for raw in (0u16..=26).chain(0x8000..=0x8003) {
+        for raw in (0u16..=26).chain(0x8000..=0x8001) {
             let k = BtreeKind::from_u16(raw).unwrap();
             assert_eq!(k as u16, raw);
         }
         assert!(BtreeKind::from_u16(27).is_err());
-        assert!(BtreeKind::from_u16(0x8004).is_err());
+        assert!(BtreeKind::from_u16(0x8002).is_err());
     }
 
     #[test]

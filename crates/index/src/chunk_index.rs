@@ -624,7 +624,7 @@ mod tests {
         ));
     }
 
-    // ----- Two-region independence (ChunkIndex + KvIndex side-by-side) -----
+    // ----- Two-region independence -----
 
     #[test]
     fn two_regions_at_distinct_offsets_dont_interfere() {

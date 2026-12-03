@@ -69,6 +69,34 @@ pub enum IndexError {
     #[error("forward-overflow chain corrupt: {0}")]
     CorruptOverflowChain(&'static str),
 
+    /// A `TermId` names no attribute term in the term table.
+    #[error("unknown term {0:#x}")]
+    UnknownTerm(u64),
+
+    /// An attribute value of this key has no term in the term dictionary.
+    #[error("attribute value of key {0:?} is not interned")]
+    UninternedValue(mimisbrunnr_types::TagId),
+
+    /// NaN is not an attribute value (INDEX-DESIGN§1.1).
+    #[error("NaN is not an attribute value")]
+    NanValue,
+
+    /// A stored term's id is at or above the restored counter.
+    #[error("term {term_id:#x} is at or above the term counter {next_term_id:#x}")]
+    TermIdAboveCounter { term_id: u64, next_term_id: u64 },
+
+    /// A term dictionary value is inconsistent.
+    #[error("corrupt term dictionary entry: {0}")]
+    CorruptDictEntry(&'static str),
+
+    /// A term table record is not one this build reads.
+    #[error("corrupt term record: {0}")]
+    CorruptTermRecord(&'static str),
+
+    /// A stored value failed to decode.
+    #[error("value: {0}")]
+    Value(#[from] mimisbrunnr_types::TypesError),
+
     /// Forward-overflow region area ran beyond its cap (fixed-offset area until ENGINE4).
     #[error("forward overflow area exhausted: needed region slot {needed}, cap {cap}")]
     OverflowAreaExhausted { needed: usize, cap: usize },

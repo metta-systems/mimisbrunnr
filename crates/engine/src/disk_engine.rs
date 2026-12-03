@@ -15,10 +15,10 @@
 //!
 //! ```text
 //! [zone.offset + 0]                  ChunkIndex region        (256 KiB)
-//! [zone.offset + 256 KiB]            KvIndex region           (256 KiB)
+//! [zone.offset + 256 KiB]            TermDictionary region    (256 KiB)
 //! [zone.offset + 512 KiB]            ForwardIndex region      (256 KiB)
 //! [zone.offset + 768 KiB]            TagIndex region          (256 KiB)
-//! [zone.offset + 1024 KiB]           RangeIndex region        (256 KiB)
+//! [zone.offset + 1024 KiB]           TermTable region         (256 KiB)
 //! [zone.offset + 1280 KiB]           ObjectTable region       (256 KiB)
 //! [zone.offset + 1536 KiB]           LocationTable region     (256 KiB)
 //! [zone.offset + 1792 KiB]           Ontology region          (256 KiB)
@@ -75,7 +75,7 @@ use std::{
 
 use ciborium::{de::from_reader, ser::into_writer};
 use log::trace;
-use mimisbrunnr_index::{ChunkIndex, ForwardIndex, KvIndex, RangeIndex, TagIndex};
+use mimisbrunnr_index::{ChunkIndex, ForwardIndex, TagIndex, TermIndex};
 use mimisbrunnr_meta::{BackpointerTable, LocationTable, ObjectTable};
 
 /// Per-index slot offsets within the index zone: twelve
@@ -83,13 +83,13 @@ use mimisbrunnr_meta::{BackpointerTable, LocationTable, ObjectTable};
 /// to offset 3.0 MiB.
 pub(crate) const CHUNK_INDEX_REGION_OFFSET: u64 = 0;
 /// See [`CHUNK_INDEX_REGION_OFFSET`].
-pub(crate) const KV_INDEX_REGION_OFFSET: u64 = 256 * 1024;
+pub(crate) const TERM_DICTIONARY_REGION_OFFSET: u64 = 256 * 1024;
 /// See [`CHUNK_INDEX_REGION_OFFSET`].
 pub(crate) const FORWARD_INDEX_REGION_OFFSET: u64 = 512 * 1024;
 /// See [`CHUNK_INDEX_REGION_OFFSET`].
 pub(crate) const TAG_INDEX_REGION_OFFSET: u64 = 768 * 1024;
 /// See [`CHUNK_INDEX_REGION_OFFSET`].
-pub(crate) const RANGE_INDEX_REGION_OFFSET: u64 = 1024 * 1024;
+pub(crate) const TERM_TABLE_REGION_OFFSET: u64 = 1024 * 1024;
 /// See [`CHUNK_INDEX_REGION_OFFSET`].
 pub(crate) const OBJECT_TABLE_REGION_OFFSET: u64 = 1280 * 1024;
 /// See [`CHUNK_INDEX_REGION_OFFSET`].
@@ -168,10 +168,10 @@ fn seed_root_pointer(
     zone_offset: u64,
 ) -> Result<(), EngineError> {
     root.chunk_index_root = root_ref_for(addressing, zone_offset, CHUNK_INDEX_REGION_OFFSET)?;
-    root.kv_index_root = root_ref_for(addressing, zone_offset, KV_INDEX_REGION_OFFSET)?;
+    root.term_dictionary_root = root_ref_for(addressing, zone_offset, TERM_DICTIONARY_REGION_OFFSET)?;
     root.forward_index_root = root_ref_for(addressing, zone_offset, FORWARD_INDEX_REGION_OFFSET)?;
     root.tag_index_root = root_ref_for(addressing, zone_offset, TAG_INDEX_REGION_OFFSET)?;
-    root.range_index_root = root_ref_for(addressing, zone_offset, RANGE_INDEX_REGION_OFFSET)?;
+    root.term_table_root = root_ref_for(addressing, zone_offset, TERM_TABLE_REGION_OFFSET)?;
     root.object_table_root = root_ref_for(addressing, zone_offset, OBJECT_TABLE_REGION_OFFSET)?;
     root.location_table_root = root_ref_for(addressing, zone_offset, LOCATION_TABLE_REGION_OFFSET)?;
     root.ontology_root = root_ref_for(addressing, zone_offset, ONTOLOGY_REGION_OFFSET)?;
@@ -213,8 +213,7 @@ pub struct EngineStatus {
     pub pool: PoolStatus,
     pub object_count: usize,
     pub tag_count: usize,
-    pub kv_entries: usize,
-    pub range_entries: usize,
+    pub term_count: usize,
     pub chunk_count: usize,
     pub forward_objects: usize,
     pub oplog_len: usize,
@@ -306,7 +305,7 @@ impl DiskEngine {
         // either don't yet exist (cluster_peers, CLUSTER1) or
         // are populated only when the pool exceeds 12 disks
         // (disks_overflow). The reconcile (RECONCILE1), snapshot (SNAPSHOT1),
-        // value_spill (INDEX7) and *_history (SNAPSHOT3) slots stay zero too.
+        // and *_history (SNAPSHOT3) slots stay zero too.
         let zone_offset = superblock.index_zone.offset;
         let active = *superblock.active_root_pointer();
         let mut new_root = active;
@@ -497,8 +496,8 @@ impl DiskEngine {
 
     /// Save the engine's index state to the index zone:
     ///
-    /// 1. Flush the migrated indices ([`ChunkIndex`], [`KvIndex`],
-    ///    [`ForwardIndex`], [`TagIndex`], [`RangeIndex`]) to their
+    /// 1. Flush the migrated indices ([`ChunkIndex`], [`TermIndex`],
+    ///    [`ForwardIndex`], [`TagIndex`]) to their
     ///    dedicated 256 KiB BTREE-DESIGN§1 B+ tree regions at fixed slot offsets.
     /// 2. Write the remaining indices as a length-prefixed CBOR blob at
     ///    [`LEGACY_CBOR_BLOB_OFFSET`] within the zone.
@@ -534,8 +533,12 @@ impl DiskEngine {
             .flush_to_region(dev, block_ref_offset(active.chunk_index_root, addressing)?)
             .map_err(EngineError::from)?;
         self.engine
-            .kv_index
-            .flush_to_region(dev, addressing, block_ref_offset(active.kv_index_root, addressing)?)
+            .terms
+            .flush_to_regions(
+                dev,
+                block_ref_offset(active.term_dictionary_root, addressing)?,
+                block_ref_offset(active.term_table_root, addressing)?,
+            )
             .map_err(EngineError::from)?;
         self.engine
             .forward_index
@@ -545,6 +548,7 @@ impl DiskEngine {
                 block_ref_offset(active.forward_index_root, addressing)?,
                 zone_offset + FORWARD_OVERFLOW_AREA_OFFSET,
                 FORWARD_OVERFLOW_AREA_REGIONS,
+                &self.engine.terms,
             )
             .map_err(EngineError::from)?;
         // TagIndex needs a bitmap-area reservation in addition to the
@@ -559,10 +563,6 @@ impl DiskEngine {
                 zone_offset + TAG_BITMAP_AREA_OFFSET,
                 TAG_BITMAP_AREA_PAGES,
             )
-            .map_err(EngineError::from)?;
-        self.engine
-            .range_index
-            .flush_to_region(dev, block_ref_offset(active.range_index_root, addressing)?)
             .map_err(EngineError::from)?;
         self.engine
             .object_table
@@ -769,6 +769,7 @@ impl DiskEngine {
         // created before the slots were populated.
         let zone_offset = self.superblock.index_zone.offset;
         seed_root_pointer(&mut new_root, primary_addressing(&self.superblock), zone_offset)?;
+        new_root.next_term_id = self.engine.terms.next_term_id();
         new_root.recompute_crc();
 
         // 3. Append checkpoint WAL entry.
@@ -829,8 +830,7 @@ impl DiskEngine {
             pool: self.pool.status(),
             object_count: self.engine.object_count(),
             tag_count: self.engine.tag_index.tag_count(),
-            kv_entries: self.engine.kv_index.entry_count(),
-            range_entries: self.engine.range_index.entry_count(),
+            term_count: self.engine.terms.term_count(),
             chunk_count: self.engine.chunk_index.chunk_count(),
             forward_objects: self.engine.forward_index.object_count(),
             oplog_len: self.engine.oplog.len(),
@@ -894,21 +894,17 @@ impl DiskEngine {
         Ok(())
     }
 
-    pub fn remove_attr(
-        &mut self,
-        oid: ObjectId,
-        key: TagId,
-        value_hash: u64,
-    ) -> Result<(), EngineError> {
+    /// Remove the attribute `(key, value)`; journaled by its term
+    /// (JOURNAL-DESIGN§1.3). A value never interned is no attribute of anything.
+    pub fn remove_attr(&mut self, oid: ObjectId, key: TagId, value: &Value) -> Result<(), EngineError> {
         if self.read_only {
             return Err(EngineError::ReadOnly);
         }
-        self.engine.remove_attr(oid, key, value_hash)?;
-        self.append_wal(&OpKind::RemoveAttr {
-            oid,
-            key,
-            value_hash,
-        })?;
+        let Some(term_id) = self.engine.terms.term_id_of(key, value) else {
+            return Ok(());
+        };
+        self.engine.remove_attr(oid, term_id)?;
+        self.append_wal(&OpKind::RemoveAttr { oid, term_id })?;
         Ok(())
     }
 
@@ -1106,25 +1102,25 @@ fn load_all_regions<D: BlockDevice>(
     } else {
         ChunkIndex::load_from_region(device, offset(root.chunk_index_root)?)?
     };
-    engine.kv_index = if root.kv_index_root.is_null() {
-        KvIndex::default()
+    engine.terms = if root.term_dictionary_root.is_null() || root.term_table_root.is_null() {
+        TermIndex::default()
     } else {
-        KvIndex::load_from_region(device, addressing, offset(root.kv_index_root)?)?
+        TermIndex::load_from_regions(
+            device,
+            offset(root.term_dictionary_root)?,
+            offset(root.term_table_root)?,
+            root.next_term_id,
+        )?
     };
     engine.forward_index = if root.forward_index_root.is_null() {
         ForwardIndex::default()
     } else {
-        ForwardIndex::load_from_region(device, addressing, offset(root.forward_index_root)?)?
+        ForwardIndex::load_from_region(device, addressing, offset(root.forward_index_root)?, &engine.terms)?
     };
     engine.tag_index = if root.tag_index_root.is_null() {
         TagIndex::default()
     } else {
         TagIndex::load_from_region(device, addressing, offset(root.tag_index_root)?)?
-    };
-    engine.range_index = if root.range_index_root.is_null() {
-        RangeIndex::default()
-    } else {
-        RangeIndex::load_from_region(device, offset(root.range_index_root)?)?
     };
     engine.object_table = if root.object_table_root.is_null() {
         ObjectTable::default()

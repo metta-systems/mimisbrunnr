@@ -9,7 +9,6 @@ license.workspace = true
 arbitrary-int = { workspace = true }
 bitbybit = { workspace = true }
 serde = { workspace = true }
-siphasher = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]

@@ -34,14 +34,8 @@ pub const BLOCK_KIND_POOL_STATE_ROOT:   u16 = 2;
 pub const BLOCK_KIND_TAG_BITMAP_PAGE:   u16 = 3;
 pub const BLOCK_KIND_SEQUENCE_PAGE:     u16 = 4;   // INDEX-DESIGN§3.3 OrderedStore page
 pub const BLOCK_KIND_RANKED_PAGE:       u16 = 5;   // INDEX-DESIGN§3.3 RankedStore page
-// KV equality pages
-pub const BLOCK_KIND_KV_HASH_DIRECTORY: u16 = 6;
-pub const BLOCK_KIND_KV_HASH_BUCKET:    u16 = 7;
 // Per-object metadata overflow
 pub const BLOCK_KIND_OVERFLOW_RECORD:   u16 = 8;
-pub const BLOCK_KIND_COUNT:             u16 = 9;
-// Sanity: every BlockKind must be unique and densely numbered from 0.
-const _: () = assert!(BLOCK_KIND_OVERFLOW_RECORD + 1 == BLOCK_KIND_COUNT);
 
 // BtreeKind (Preamble.kind of a "BREG" region), FORMAT-DESIGN§1.3 — contiguous 0–26
 // Object metadata
@@ -427,10 +421,11 @@ pub struct RootPointer {
     pub location_history_root: BlockRef,
     pub forward_index_root: BlockRef,
     pub tag_index_root: BlockRef,
-    pub kv_index_root: BlockRef,
-    pub range_index_root: BlockRef,
+    pub term_dictionary_root: BlockRef,
+    pub term_table_root: BlockRef,
     pub chunk_index_root: BlockRef,
-    pub value_spill_root: BlockRef,
+    pub next_term_id: u64,
+    pub _reserved_counter: u64,
     pub backpointer_root: BlockRef,
     pub ontology_root: BlockRef,
     pub subscriptions_root: BlockRef,
@@ -449,6 +444,9 @@ pub struct RootPointer {
     pub crc: u32,
 }
 const _: () = assert!(size_of::<RootPointer>() == 408);
+const _: () = assert!(std::mem::offset_of!(RootPointer, term_dictionary_root) == 112);
+const _: () = assert!(std::mem::offset_of!(RootPointer, term_table_root) == 128);
+const _: () = assert!(std::mem::offset_of!(RootPointer, next_term_id) == 160);
 
 // =====================================================================
 // ENGINE-DESIGN§1.1 Superblock — 4096 B
@@ -759,48 +757,33 @@ const _: () = assert!(std::mem::offset_of!(TagIndexLeafEntry, snapshot) == 28);
 const _: () = assert!(std::mem::offset_of!(TagIndexLeafEntry, tag_id) == 24);
 
 // =====================================================================
-// INDEX-DESIGN§4.1 KvDirectory — 4096 B (was [BlockRef; 512] which overflowed)
-// Capacity: 252 entries; supports global_depth ≤ 7 (128 active buckets).
-// Larger pools spill via spillover_root (next-level BTREE-DESIGN§1 region).
+// INDEX-DESIGN§4.1 DictEntry — 56 B, TermRecord head — 8 B
 // =====================================================================
 #[repr(C)]
-pub struct KvDirectory {
-    pub header: BlockHeader,                    //  32
-    pub global_depth: u8,                       //   1
-    pub _pad0: [u8; 3],                         //   3
-    pub bucket_count: u32,                      //   4
-    pub entries: [BlockRef; 252],               // 252*16 = 4032
-    pub spillover_root: BlockRef,               //  16
-    pub _pad_tail: [u8; 4],                     //   4
-    pub trailing_crc: u32,                      //   4
+pub struct DictEntry {
+    pub cardinality: u64,                       //  [0..8]
+    pub last_modify_lsn: u64,                   //  [8..16]
+    pub generation: u32,                        // [16..20]
+    pub flags: u8,                              // [20..21]  DICT_FLAG_*
+    pub inline_count: u8,                       // [21..22]
+    pub _pad: u16,                              // [22..24]
+    pub inline: [u64; 4],                       // [24..56]
 }
-const _: () = assert!(size_of::<KvDirectory>() == 4096);
+const _: () = assert!(size_of::<DictEntry>() == 56);
+const _: () = assert!(std::mem::offset_of!(DictEntry, generation) == 16);
+const _: () = assert!(std::mem::offset_of!(DictEntry, flags) == 20);
+const _: () = assert!(std::mem::offset_of!(DictEntry, inline_count) == 21);
+const _: () = assert!(std::mem::offset_of!(DictEntry, inline) == 24);
 
-// =====================================================================
-// INDEX-DESIGN§4.1 KvBucket — 4096 B
-// =====================================================================
 #[repr(C)]
-pub struct KvBucketEntry {
-    pub tag_id: u32,
-    pub value_hash: [u8; 8],     // little-endian u64 at offset 4
-    pub bitmap_ref: BlockRef,
+pub struct TermRecordHead {
+    pub kind: u8,                               // [0..1]
+    pub flags: u8,                              // [1..2]  TERM_FLAG_OUT_OF_LINE
+    pub _pad: u16,                              // [2..4]
+    pub key: u32,                               // [4..8]
 }
-const _: () = assert!(size_of::<KvBucketEntry>() == 28);
-
-// 4096 - 32 (header) - 1 (local_depth) - 2 (entry_count) - 1 (_pad) - 4 (trailing CRC) = 4056
-// 4056 / 28 = 144 entries
-// Let's use 144 to maximise.
-#[repr(C)]
-pub struct KvBucket {
-    pub header: BlockHeader,                    //  32
-    pub local_depth: u8,                        //   1
-    pub entry_count: [u8; 2],                   //   2  little-endian u16 at offset 33
-    pub _pad: u8,                               //   1
-    pub entries: [KvBucketEntry; 144],          // 144*28 = 4032
-    pub _pad_tail: [u8; 24],                    //  24
-    pub trailing_crc: u32,                      //   4
-}
-const _: () = assert!(size_of::<KvBucket>() == 4096);
+const _: () = assert!(size_of::<TermRecordHead>() == 8);
+const _: () = assert!(std::mem::offset_of!(TermRecordHead, key) == 4);
 
 // =====================================================================
 // INDEX-DESIGN§3.3 SequencePage / RankedPage — 4096 B each
@@ -839,31 +822,6 @@ pub struct RankedPage {
     pub trailing_crc: u32,                   //    4
 }
 const _: () = assert!(size_of::<RankedPage>() == 4096);
-
-// =====================================================================
-// INDEX-DESIGN§4.1 KvBucket explicit packing — assert the 144-entry calculation
-// matches the 4 KiB block budget exactly. The overall size_of assertion
-// already proves it indirectly; this version pins the arithmetic so the
-// doc's 144 figure stays load-bearing.
-// =====================================================================
-pub const KV_BUCKET_HEADER:           usize = size_of::<BlockHeader>();      // 32
-pub const KV_BUCKET_LOCAL_DEPTH:      usize = 1;
-pub const KV_BUCKET_ENTRY_COUNT:      usize = 2;
-pub const KV_BUCKET_PAD_PRE_ENTRIES:  usize = 1;
-pub const KV_BUCKET_PAD_TAIL:         usize = 24;
-pub const KV_BUCKET_TRAILING_CRC:     usize = 4;
-pub const KV_BUCKET_OVERHEAD:         usize =
-    KV_BUCKET_HEADER
-        + KV_BUCKET_LOCAL_DEPTH
-        + KV_BUCKET_ENTRY_COUNT
-        + KV_BUCKET_PAD_PRE_ENTRIES
-        + KV_BUCKET_PAD_TAIL
-        + KV_BUCKET_TRAILING_CRC;
-pub const KV_BUCKET_ENTRIES:          usize =
-    (BLOCK_SIZE - KV_BUCKET_OVERHEAD) / size_of::<KvBucketEntry>();
-const _: () = assert!(KV_BUCKET_ENTRIES == 144);
-const _: () =
-    assert!(KV_BUCKET_OVERHEAD + KV_BUCKET_ENTRIES * size_of::<KvBucketEntry>() == BLOCK_SIZE);
 
 // =====================================================================
 // POOL-DESIGN§1 inline-disks limit — must match Superblock's PoolStateRoot.inline_disks
@@ -1202,21 +1160,6 @@ pub const CHUNK_LIST_ENTRIES: usize =
     CHUNK_LIST_PAYLOAD / size_of::<ChunkListEntry>();
 const _: () = assert!(CHUNK_LIST_PAYLOAD == 262_064);
 const _: () = assert!(CHUNK_LIST_ENTRIES == 6_551);
-
-// =====================================================================
-// INDEX-DESIGN§4.1 KvDirectory inline capacity: 252 entries supports global_depth ≤ 7.
-// At global_depth ≥ 8 the directory spills into a region of 16 380 BlockRef entries,
-// supporting global_depth ≤ 13. TODO(INDEX12): goes with the extendible hash.
-// =====================================================================
-const KV_SPILLOVER_ENTRIES: usize = 16_380;
-pub const KV_INLINE_ENTRIES: usize = 252;
-pub const KV_INLINE_GLOBAL_DEPTH_MAX: u32 = 7;
-const _: () = assert!((1u32 << KV_INLINE_GLOBAL_DEPTH_MAX) <= KV_INLINE_ENTRIES as u32);
-// One step further would overflow:
-const _: () = assert!((1u32 << (KV_INLINE_GLOBAL_DEPTH_MAX + 1)) > KV_INLINE_ENTRIES as u32);
-pub const KV_SPILLOVER_GLOBAL_DEPTH_MAX: u32 = 13;
-const _: () = assert!((1usize << KV_SPILLOVER_GLOBAL_DEPTH_MAX) <= KV_SPILLOVER_ENTRIES);
-const _: () = assert!((1usize << (KV_SPILLOVER_GLOBAL_DEPTH_MAX + 1)) > KV_SPILLOVER_ENTRIES);
 
 // =====================================================================
 // ALLOCATION-DESIGN§1.4 Freespace LRU fragmentation_band: ⌈255 × live / sectors⌉

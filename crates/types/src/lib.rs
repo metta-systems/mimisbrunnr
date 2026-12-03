@@ -44,6 +44,6 @@ pub use storage_policy::StoragePolicy;
 pub use transform::{CompressionAlgo, EncryptionMode};
 pub use value::{
     VALUE_INLINE_THRESHOLD, Value, decode_cbor as decode_value_cbor,
-    encode_cbor as encode_value_cbor, value_hash,
+    encode_cbor as encode_value_cbor,
 };
 pub use watch::{ChangeInterest, SubscriptionState, WatchEvent};

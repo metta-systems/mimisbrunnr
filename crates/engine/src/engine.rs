@@ -6,7 +6,7 @@
 //! mirrors first; the durable WAL append happens at the [`crate::DiskEngine`]
 //! layer.
 
-use mimisbrunnr_index::{ChunkIndex, ForwardIndex, KvIndex, RangeIndex, TagIndex};
+use mimisbrunnr_index::{ChunkIndex, ForwardIndex, TagIndex, TermIndex};
 use mimisbrunnr_meta::{
     BackpointerTable, LocationTable, OBJECT_RECORD_SIZE, ObjectRecord, ObjectTable,
 };
@@ -23,7 +23,6 @@ use mimisbrunnr_watch::{Retention, SubscriptionEngine};
 use roaring::RoaringBitmap;
 
 use crate::{EngineError, OpKind, OpLog, clock::HybridClock, oplog::DEFAULT_OPLOG_CAPACITY};
-use crate::wal_proj::engine_value_hash;
 
 /// Result of [`Engine::write_blob`]: the post-transform metadata. The engine
 /// itself does not own the blob bytes — those land in
@@ -65,8 +64,8 @@ pub struct Engine {
     pub freespace_lru: FreespaceLru,
     pub forward_index: ForwardIndex,
     pub tag_index: TagIndex,
-    pub kv_index: KvIndex,
-    pub range_index: RangeIndex,
+    /// Term dictionary and term table (INDEX-DESIGN§4.1).
+    pub terms: TermIndex,
     pub chunk_index: ChunkIndex,
     pub ontology: OntologyState,
     pub subscriptions: SubscriptionEngine,
@@ -106,8 +105,7 @@ impl Engine {
             freespace_lru: FreespaceLru::new(),
             forward_index: ForwardIndex::new(),
             tag_index: TagIndex::new(),
-            kv_index: KvIndex::new(),
-            range_index: RangeIndex::new(),
+            terms: TermIndex::new(),
             chunk_index: ChunkIndex::new(),
             ontology: OntologyState::new(),
             subscriptions: SubscriptionEngine::new(),
@@ -170,16 +168,7 @@ impl Engine {
 
         // Drop from indices.
         self.tag_index.remove_object_from_all(oid);
-        // KV / range index entries are keyed by `(tag, value_hash)` — strip
-        // every Attr assertion observed in the forward index.
-        let assertions = self.forward_index.assertions_of(oid).to_vec();
-        for (a, _origin) in &assertions {
-            if let Assertion::Attr { key, value } = a {
-                let local32 = (raw & 0xffff_ffff) as u32;
-                self.kv_index.remove(*key, value, local32);
-                self.range_index.remove(*key, value, local32);
-            }
-        }
+        self.remove_attr_postings(oid);
         let _ = self.forward_index.remove_object(oid);
         self.location_table.remove(raw);
 
@@ -188,6 +177,17 @@ impl Engine {
         self.subscriptions
             .on_object_deleted(oid, 0, ts.physical_ns);
         Ok(())
+    }
+
+    /// Drop `oid` from the postings of every attribute term it asserts.
+    fn remove_attr_postings(&mut self, oid: ObjectId) {
+        for (assertion, _origin) in self.forward_index.assertions_of(oid) {
+            if let Assertion::Attr { key, value } = assertion
+                && let Some(term_id) = self.terms.term_id_of(*key, value)
+            {
+                self.terms.remove_posting(term_id, oid);
+            }
+        }
     }
 
     /// Add a Direct tag and apply the ontology's implication closure as
@@ -306,7 +306,8 @@ impl Engine {
             return Err(EngineError::ObjectNotFound(oid));
         }
         let ts = self.clock.now();
-        let local32 = (raw & 0xffff_ffff) as u32;
+        let term_id = self.terms.intern(key, &value)?;
+        self.terms.add_posting(term_id, oid)?;
         self.forward_index.add_assertion(
             oid,
             Assertion::Attr {
@@ -315,8 +316,6 @@ impl Engine {
             },
             TagOrigin::Direct,
         );
-        self.kv_index.insert(key, &value, local32);
-        self.range_index.insert(key, &value, local32);
 
         if let Some(rec) = self.object_table.get_mut(raw) {
             rec.attr_count = rec.attr_count.saturating_add(1);
@@ -330,59 +329,37 @@ impl Engine {
         Ok(())
     }
 
-    /// Remove an attribute by `(key, value_hash)`.
-    pub fn remove_attr(
-        &mut self,
-        oid: ObjectId,
-        key: TagId,
-        value_hash: u64,
-    ) -> Result<(), EngineError> {
+    /// Remove the attribute whose term is `term_id` (INDEX-DESIGN§1.2).
+    pub fn remove_attr(&mut self, oid: ObjectId, term_id: u64) -> Result<(), EngineError> {
         let raw = oid.to_u64();
         if self.object_table.get(raw).is_none() {
             return Err(EngineError::ObjectNotFound(oid));
         }
         let ts = self.clock.now();
-        let local32 = (raw & 0xffff_ffff) as u32;
-
-        let assertions = self.forward_index.assertions_of(oid).to_vec();
-        let mut to_remove: Option<Value> = None;
-        for (a, _) in &assertions {
-            if let Assertion::Attr { key: k, value } = a
-                && *k == key
-                && engine_value_hash(value) == value_hash
-            {
-                to_remove = Some(value.clone());
-                break;
-            }
-        }
-        if let Some(value) = to_remove {
-            self.forward_index.remove_assertion(
-                oid,
-                &Assertion::Attr {
-                    key,
-                    value: value.clone(),
-                },
-            );
-            self.kv_index.remove(key, &value, local32);
-            self.range_index.remove(key, &value, local32);
-            if let Some(rec) = self.object_table.get_mut(raw) {
-                rec.attr_count = rec.attr_count.saturating_sub(1);
-                rec.modified_ns = ts.physical_ns;
-            }
+        if self.drop_attr_term(oid, term_id)?
+            && let Some(rec) = self.object_table.get_mut(raw)
+        {
+            rec.attr_count = rec.attr_count.saturating_sub(1);
+            rec.modified_ns = ts.physical_ns;
         }
 
         self.subscriptions
             .on_content_changed(oid, 0, ts.physical_ns);
-        self.oplog.record(
-            OpKind::RemoveAttr {
-                oid,
-                key,
-                value_hash,
-            },
-            0,
-            ts,
-        );
+        self.oplog.record(OpKind::RemoveAttr { oid, term_id }, 0, ts);
         Ok(())
+    }
+
+    /// Remove `oid`'s assertion of attribute term `term_id` and its posting.
+    /// Returns whether the object asserted it.
+    fn drop_attr_term(&mut self, oid: ObjectId, term_id: u64) -> Result<bool, EngineError> {
+        let (key, value) = self
+            .terms
+            .term(term_id)
+            .ok_or(mimisbrunnr_index::IndexError::UnknownTerm(term_id))?;
+        let assertion = Assertion::Attr { key, value: value.clone() };
+        let removed = self.forward_index.remove_assertion(oid, &assertion);
+        self.terms.remove_posting(term_id, oid);
+        Ok(removed)
     }
 
     /// Add a `(predicate, target)` relation.
@@ -497,8 +474,7 @@ impl Engine {
     pub fn query(&self, query: &Query) -> Result<RoaringBitmap, EngineError> {
         let exec = QueryExecutor::new(
             &self.tag_index,
-            &self.kv_index,
-            &self.range_index,
+            &self.terms,
             &self.forward_index,
             &self.ontology,
         );
@@ -509,8 +485,7 @@ impl Engine {
     pub fn query_full(&self, query: &Query) -> Result<Vec<ObjectId>, EngineError> {
         let exec = QueryExecutor::new(
             &self.tag_index,
-            &self.kv_index,
-            &self.range_index,
+            &self.terms,
             &self.forward_index,
             &self.ontology,
         );
@@ -539,8 +514,7 @@ impl Engine {
         let initial = {
             let exec = QueryExecutor::new(
                 &self.tag_index,
-                &self.kv_index,
-                &self.range_index,
+                &self.terms,
                 &self.forward_index,
                 &self.ontology,
             );
@@ -728,46 +702,25 @@ impl Engine {
             rec.set_state(ObjectState::Active);
             self.object_table.insert(rec);
         }
-        let local32 = (oid.to_u64() & 0xffff_ffff) as u32;
+        // Replay interns in LSN order from the checkpoint's counter, so the
+        // value gets the `TermId` it had (INDEX-DESIGN§1.2).
+        let term_id = self.terms.intern(key, &value)?;
+        self.terms.add_posting(term_id, oid)?;
         self.forward_index.add_assertion(
             oid,
-            Assertion::Attr {
-                key,
-                value: value.clone(),
-            },
+            Assertion::Attr { key, value },
             TagOrigin::Direct,
         );
-        self.kv_index.insert(key, &value, local32);
-        self.range_index.insert(key, &value, local32);
         Ok(())
     }
 
-    pub(crate) fn replay_remove_attr_by_hash(
+    pub(crate) fn replay_remove_attr(
         &mut self,
         oid: ObjectId,
-        key: TagId,
-        value_hash: u64,
+        term_id: u64,
         _lsn: u64,
     ) -> Result<(), EngineError> {
-        let local32 = (oid.to_u64() & 0xffff_ffff) as u32;
-        let assertions = self.forward_index.assertions_of(oid).to_vec();
-        for (a, _) in &assertions {
-            if let Assertion::Attr { key: k, value } = a
-                && *k == key
-                && engine_value_hash(value) == value_hash
-            {
-                self.forward_index.remove_assertion(
-                    oid,
-                    &Assertion::Attr {
-                        key,
-                        value: value.clone(),
-                    },
-                );
-                self.kv_index.remove(key, value, local32);
-                self.range_index.remove(key, value, local32);
-                break;
-            }
-        }
+        self.drop_attr_term(oid, term_id)?;
         Ok(())
     }
 

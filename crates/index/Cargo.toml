@@ -12,7 +12,6 @@ ciborium = { workspace = true }
 log = { workspace = true }
 roaring = { workspace = true }
 serde = { workspace = true }
-siphasher = { workspace = true }
 static_assertions = { workspace = true }
 thiserror = { workspace = true }
 

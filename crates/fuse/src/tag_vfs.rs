@@ -16,7 +16,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex;
 
 use log::trace;
-use mimisbrunnr_index::{ForwardIndex, KvIndex, TagIndex};
+use mimisbrunnr_index::{ForwardIndex, TagIndex, TermIndex};
 use mimisbrunnr_ontology::OntologyState;
 use mimisbrunnr_types::{ObjectId, TagId};
 use mimisbrunnr_unix::PathProjection;
@@ -36,10 +36,10 @@ use crate::inode::{INODE_FIRST_DYNAMIC, INODE_PATHS_ROOT, INODE_ROOT, INODE_TAGS
 pub struct TagVfs<'a> {
     /// Tag inverted index — primary source for `HasTag`, faceted refinement.
     pub tag_index: &'a TagIndex,
-    /// KV equality index (kept for parity; not used yet but listed
+    /// Term dictionary (kept for parity; not used yet but listed
     /// in the spec so the engine can reuse the same handle when it adds
     /// attribute-driven views).
-    pub kv_index: &'a KvIndex,
+    pub terms: &'a TermIndex,
     /// Forward index (kept for parity with the engine's handles).
     pub forward_index: &'a ForwardIndex,
     /// Ontology — the source of truth for tag id ↔ name mappings.
@@ -58,7 +58,7 @@ impl<'a> TagVfs<'a> {
     /// well-known inodes (root, `/tags`, `/paths`).
     pub fn new(
         tag_index: &'a TagIndex,
-        kv_index: &'a KvIndex,
+        terms: &'a TermIndex,
         forward_index: &'a ForwardIndex,
         ontology: &'a OntologyState,
         unix_paths: &'a PathProjection,
@@ -97,7 +97,7 @@ impl<'a> TagVfs<'a> {
 
         Self {
             tag_index,
-            kv_index,
+            terms,
             forward_index,
             ontology,
             unix_paths,
@@ -526,7 +526,7 @@ fn low32_of(oid: ObjectId) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use mimisbrunnr_index::{ForwardIndex, KvIndex, TagIndex};
+    use mimisbrunnr_index::{ForwardIndex, TagIndex, TermIndex};
     use mimisbrunnr_ontology::{OntologyModule, OntologyState};
     use mimisbrunnr_types::{ObjectId, TagDefinition, TagId, TagSemantics};
 
@@ -556,7 +556,7 @@ mod tests {
     fn build_state() -> (
         OntologyState,
         TagIndex,
-        KvIndex,
+        TermIndex,
         ForwardIndex,
         PathProjection,
     ) {
@@ -598,7 +598,7 @@ mod tests {
         (
             state,
             tag_index,
-            KvIndex::default(),
+            TermIndex::default(),
             ForwardIndex::default(),
             PathProjection::new(),
         )
@@ -755,7 +755,7 @@ mod tests {
 
     // ----- /paths/ tests -----
 
-    fn build_state_with_paths() -> (OntologyState, TagIndex, KvIndex, ForwardIndex, PathProjection)
+    fn build_state_with_paths() -> (OntologyState, TagIndex, TermIndex, ForwardIndex, PathProjection)
     {
         let mut unix_paths = PathProjection::new();
         unix_paths.add(oid(100), "boot/vesper".into()).unwrap();
@@ -764,7 +764,7 @@ mod tests {
         (
             OntologyState::new(),
             TagIndex::default(),
-            KvIndex::default(),
+            TermIndex::default(),
             ForwardIndex::default(),
             unix_paths,
         )

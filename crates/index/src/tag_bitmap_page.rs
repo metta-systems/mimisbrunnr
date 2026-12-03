@@ -16,10 +16,8 @@
 //! [4092..4096] crc           u32        (low 32 bits of checksum64 over bytes [0..4092] with crc=0)
 //! ```
 //!
-//! Used by both KvIndex (INDEX-DESIGN§4.1; one page per `(tag_id, value_hash)`, always
-//! `next_page == ZERO` because typical KV bitmaps fit in a single page) and
-//! TagIndex (INDEX-DESIGN§3.1; one chain per tag, the head reachable via the directory
-//! leaf's `store_root`).
+//! Used by TagIndex (INDEX-DESIGN§3.1; one chain per tag, the head reachable via
+//! the directory leaf's `store_root`).
 
 use {
     bytemuck::{Pod, Zeroable},

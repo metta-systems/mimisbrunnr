@@ -3,7 +3,7 @@
 //! Forward-index inspection in tests goes through `assertions_of(oid)` per
 //! object or the public `ForwardIndex::iter()` (added in phase R0).
 
-use std::path::PathBuf;
+use std::{ops::Bound, path::PathBuf};
 
 use mimisbrunnr_engine::{
     DiskEngine, Engine, EngineError, HybridClock, OpKind, OpLog, project_op, replay_wal_op,
@@ -172,29 +172,30 @@ fn remove_tag_keeps_materialised_when_another_direct_implies_it() {
 }
 
 #[test]
-fn set_attr_round_trips_through_kv_and_range() {
+fn set_attr_round_trips_through_the_term_dictionary() {
     let mut e = Engine::new(1);
     let oid = e.create_object();
     let key = e.register_tag("year");
     e.set_attr(oid, key, Value::Int(2024)).unwrap();
-    let bm = e.kv_index.lookup(key, &Value::Int(2024));
+    let bm = e.terms.lookup(key, &Value::Int(2024));
     assert_eq!(bm.len(), 1);
     let scan = e
-        .range_index
-        .range_scan(key, &Value::Int(2020), &Value::Int(2025));
+        .terms
+        .range(key, Bound::Included(&Value::Int(2020)), Bound::Excluded(&Value::Int(2025)));
     assert_eq!(scan.len(), 1);
 }
 
 #[test]
-fn remove_attr_by_value_hash_scrubs_indices() {
+fn remove_attr_by_term_scrubs_indices() {
     let mut e = Engine::new(1);
     let oid = e.create_object();
     let key = e.register_tag("name");
     let v = Value::Text("Aphex".into());
     e.set_attr(oid, key, v.clone()).unwrap();
-    let h = mimisbrunnr_engine::engine_value_hash(&v);
-    e.remove_attr(oid, key, h).unwrap();
-    assert_eq!(e.kv_index.lookup(key, &v).len(), 0);
+    let term_id = e.terms.term_id_of(key, &v).unwrap();
+    e.remove_attr(oid, term_id).unwrap();
+    assert_eq!(e.terms.lookup(key, &v).len(), 0);
+    assert!(e.forward_index.assertions_of(oid).is_empty());
 }
 
 #[test]
@@ -622,6 +623,43 @@ fn disk_engine_replays_wal_past_last_checkpoint() {
 }
 
 #[test]
+fn term_ids_are_identical_after_reopen_and_after_journal_replay() {
+    let tmp = TempDir::new().unwrap();
+    let (cfg, cfg_path) = small_pool(&tmp);
+    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let key = de.engine.register_tag("name");
+    let oid = de.create_object().unwrap();
+    let committed = Value::Text("committed".into());
+    let removed = Value::Text("set then removed".into());
+    let journaled = Value::Text("journaled after the checkpoint".into());
+    de.set_attr(oid, key, committed.clone()).unwrap();
+    de.set_attr(oid, key, removed.clone()).unwrap();
+    de.remove_attr(oid, key, &removed).unwrap();
+    de.commit().unwrap();
+    de.set_attr(oid, key, journaled.clone()).unwrap();
+    de.remove_attr(oid, key, &committed).unwrap();
+    let ids: Vec<Option<u64>> =
+        [&committed, &removed, &journaled].map(|value| de.engine.terms.term_id_of(key, value)).into();
+    let next_term_id = de.engine.terms.next_term_id();
+    drop(de);
+
+    let mut de2 = DiskEngine::open(&cfg_path).unwrap();
+    let reopened: Vec<Option<u64>> =
+        [&committed, &removed, &journaled].map(|value| de2.engine.terms.term_id_of(key, value)).into();
+    assert_eq!(reopened, ids);
+    assert!(ids.iter().all(Option::is_some));
+    assert_eq!(de2.engine.terms.next_term_id(), next_term_id);
+    // The journaled removal replays by its term; the journaled value is found.
+    assert!(de2.engine.terms.lookup(key, &committed).is_empty());
+    assert_eq!(de2.engine.terms.lookup(key, &journaled).len(), 1);
+    assert!(de2.engine.terms.lookup(key, &removed).is_empty());
+    // A new value continues from the counter, never reusing an id.
+    let fresh = de2.create_object().unwrap();
+    de2.set_attr(fresh, key, Value::Int(1)).unwrap();
+    assert_eq!(de2.engine.terms.term_id_of(key, &Value::Int(1)), Some(next_term_id));
+}
+
+#[test]
 fn disk_engine_add_remove_disk_proxies_to_pool() {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
@@ -689,8 +727,11 @@ fn disk_engine_persists_attr_through_round_trip() {
 
     let de2 = DiskEngine::open(&cfg_path).unwrap();
     let key2 = de2.engine.resolve_tag_name("year").unwrap();
-    let bm = de2.engine.kv_index.lookup(key2, &Value::Int(2024));
+    let bm = de2.engine.terms.lookup(key2, &Value::Int(2024));
     assert_eq!(bm.len(), 1);
+    // The forward entry reads its value back through the term table.
+    let asserts = de2.engine.forward_index.assertions_of(oid);
+    assert_eq!(asserts[0].0, Assertion::Attr { key: key2, value: Value::Int(2024) });
 }
 
 #[test]
@@ -839,7 +880,7 @@ fn fresh_pool_open_before_first_commit_sees_empty_migrated_indices() {
     }
     let de = DiskEngine::open(&cfg_path).unwrap();
     assert_eq!(de.engine.chunk_index.chunk_count(), 0);
-    assert_eq!(de.engine.kv_index.entry_count(), 0);
+    assert_eq!(de.engine.terms.term_count(), 0);
 }
 
 // ----------------------------------------------------------------------
@@ -860,7 +901,7 @@ fn fresh_pool_open_before_first_commit_sees_empty_r1b2_indices() {
     let de = DiskEngine::open(&cfg_path).unwrap();
     assert_eq!(de.engine.forward_index.object_count(), 0);
     assert_eq!(de.engine.tag_index.tag_count(), 0);
-    assert_eq!(de.engine.range_index.entry_count(), 0);
+    assert_eq!(de.engine.terms.term_count(), 0);
 }
 
 #[test]
@@ -911,7 +952,7 @@ fn r1b2_forward_tag_range_persist_across_commit_drop_open() {
     let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
 
     // Tag mutations exercise tag_index + forward_index; set_attr exercises
-    // kv_index + range_index + forward_index.
+    // the term dictionary + forward_index.
     let watched = de.engine.register_tag("watched");
     let year = de.engine.register_tag("year");
     let oid1 = de.create_object().unwrap();
@@ -923,7 +964,7 @@ fn r1b2_forward_tag_range_persist_across_commit_drop_open() {
 
     let pre_forward = de.engine.forward_index.object_count();
     let pre_tags = de.engine.tag_index.tag_count();
-    let pre_range = de.engine.range_index.entry_count();
+    let pre_terms = de.engine.terms.term_count();
     de.commit().unwrap();
     drop(de);
 
@@ -939,13 +980,13 @@ fn r1b2_forward_tag_range_persist_across_commit_drop_open() {
     assert!(de2.engine.tag_index.contains(watched2, oid1));
     assert!(de2.engine.tag_index.contains(watched2, oid2));
 
-    // Range index round-trip — equality + half-open scan.
-    assert_eq!(de2.engine.range_index.entry_count(), pre_range);
+    // Term dictionary round-trip — half-open scan.
+    assert_eq!(de2.engine.terms.term_count(), pre_terms);
     let year2 = de2.engine.resolve_tag_name("year").unwrap();
     let scan = de2
         .engine
-        .range_index
-        .range_scan(year2, &Value::Int(2024), &Value::Int(2026));
+        .terms
+        .range(year2, Bound::Included(&Value::Int(2024)), Bound::Excluded(&Value::Int(2026)));
     assert_eq!(scan.len(), 2);
 }
 
@@ -984,14 +1025,13 @@ fn all_five_migrated_indices_round_trip_together() {
     // Tag.
     let red2 = de2.engine.resolve_tag_name("red").unwrap();
     assert!(de2.engine.tag_index.contains(red2, oid));
-    // KV (via kv_index).
+    // Term dictionary: equality and range.
     let year2 = de2.engine.resolve_tag_name("year").unwrap();
-    assert_eq!(de2.engine.kv_index.lookup(year2, &Value::Int(2026)).len(), 1);
-    // Range.
+    assert_eq!(de2.engine.terms.lookup(year2, &Value::Int(2026)).len(), 1);
     let bm = de2
         .engine
-        .range_index
-        .range_scan(year2, &Value::Int(2025), &Value::Int(2027));
+        .terms
+        .range(year2, Bound::Included(&Value::Int(2025)), Bound::Excluded(&Value::Int(2027)));
     assert_eq!(bm.len(), 1);
 }
 
@@ -1022,9 +1062,9 @@ fn migrated_indices_persist_across_commit_drop_open() {
     assert_eq!(de2.engine.chunk_index.ref_count(&[0xa1u8; 32]), 2);
     assert_eq!(de2.engine.chunk_index.ref_count(&[0xb2u8; 32]), 1);
 
-    // KvIndex round-trip via set_attr.
+    // Term dictionary round-trip via set_attr.
     let key2 = de2.engine.resolve_tag_name("yr").unwrap();
-    let bm = de2.engine.kv_index.lookup(key2, &Value::Int(2026));
+    let bm = de2.engine.terms.lookup(key2, &Value::Int(2026));
     assert_eq!(bm.len(), 1);
 }
 
@@ -1207,14 +1247,13 @@ fn all_ten_migrated_structures_round_trip_together() {
     // TagIndex.
     let red2 = de2.engine.resolve_tag_name("red").unwrap();
     assert!(de2.engine.tag_index.contains(red2, oid));
-    // KvIndex.
+    // Term dictionary: equality and range.
     let year2 = de2.engine.resolve_tag_name("year").unwrap();
-    assert_eq!(de2.engine.kv_index.lookup(year2, &Value::Int(2026)).len(), 1);
-    // RangeIndex.
+    assert_eq!(de2.engine.terms.lookup(year2, &Value::Int(2026)).len(), 1);
     let bm = de2
         .engine
-        .range_index
-        .range_scan(year2, &Value::Int(2025), &Value::Int(2027));
+        .terms
+        .range(year2, Bound::Included(&Value::Int(2025)), Bound::Excluded(&Value::Int(2027)));
     assert_eq!(bm.len(), 1);
     // BackpointerTable.
     assert_eq!(de2.engine.backpointer_table.len(), 1);
@@ -1381,11 +1420,11 @@ fn all_twelve_migrated_structures_round_trip_together() {
     let red2 = de2.engine.resolve_tag_name("red").unwrap();
     assert!(de2.engine.tag_index.contains(red2, oid));
     let year2 = de2.engine.resolve_tag_name("year").unwrap();
-    assert_eq!(de2.engine.kv_index.lookup(year2, &Value::Int(2026)).len(), 1);
+    assert_eq!(de2.engine.terms.lookup(year2, &Value::Int(2026)).len(), 1);
     let bm = de2
         .engine
-        .range_index
-        .range_scan(year2, &Value::Int(2025), &Value::Int(2027));
+        .terms
+        .range(year2, Bound::Included(&Value::Int(2025)), Bound::Excluded(&Value::Int(2027)));
     assert_eq!(bm.len(), 1);
     assert_eq!(de2.engine.backpointer_table.len(), 1);
     assert!(de2.engine.backpointer_table.get(&bk).is_some());
@@ -1410,10 +1449,10 @@ fn rootpointer_slots_populated_post_create() {
     // The 10 region-backed trees must all have non-zero BlockRefs.
     let r = *de.superblock.active_root_pointer();
     assert!(!r.chunk_index_root.is_null(), "chunk_index_root");
-    assert!(!r.kv_index_root.is_null(), "kv_index_root");
+    assert!(!r.term_dictionary_root.is_null(), "term_dictionary_root");
     assert!(!r.forward_index_root.is_null(), "forward_index_root");
     assert!(!r.tag_index_root.is_null(), "tag_index_root");
-    assert!(!r.range_index_root.is_null(), "range_index_root");
+    assert!(!r.term_table_root.is_null(), "term_table_root");
     assert!(!r.object_table_root.is_null(), "object_table_root");
     assert!(!r.location_table_root.is_null(), "location_table_root");
     assert!(!r.ontology_root.is_null(), "ontology_root");
@@ -1422,17 +1461,17 @@ fn rootpointer_slots_populated_post_create() {
 
     // Each slot's generation is set (1 while trees stay at fixed offsets).
     assert_eq!(r.chunk_index_root.generation, 1);
-    assert_eq!(r.kv_index_root.generation, 1);
+    assert_eq!(r.term_dictionary_root.generation, 1);
 
     // The slots are bucket-relative, built from the primary disk's bucket
-    // size: the chunk index sits at the index zone's start and the kv
-    // index 256 KiB after it.
+    // size: the chunk index sits at the index zone's start and the term
+    // dictionary 256 KiB after it.
     let bucket_size_log2 = de.superblock.bucket_size_log2;
     let zone_offset = de.superblock.index_zone.offset;
     let chunk_index_root = r.chunk_index_root;
-    let kv_index_root = r.kv_index_root;
+    let term_dictionary_root = r.term_dictionary_root;
     assert_eq!(chunk_index_root.byte_offset(bucket_size_log2), zone_offset);
-    assert_eq!(kv_index_root.byte_offset(bucket_size_log2), zone_offset + 256 * 1024);
+    assert_eq!(term_dictionary_root.byte_offset(bucket_size_log2), zone_offset + 256 * 1024);
     assert_eq!(
         u64::from(chunk_index_root.bucket_no),
         zone_offset >> bucket_size_log2,
@@ -1516,12 +1555,9 @@ fn small_pool_disk_path(tmp: &TempDir) -> std::path::PathBuf {
 }
 
 #[test]
-fn kv_index_on_disk_uses_native_extendible_hash_layout() {
-    // KvIndex now writes a 4 KiB KvDirectory at the kv_index_root
-    // offset; the directory's BlockHeader carries kind=KvHashDirectory
-    // and magic="MIMR". One bucket and one bitmap page should follow.
-    use mimisbrunnr_storage::{BLOCK_PREAMBLE_MAGIC_BLOCK, BlockKind};
-    use mimisbrunnr_types::Value;
+fn term_regions_carry_their_tree_kinds_and_the_root_carries_the_counter() {
+    use mimisbrunnr_index::FIRST_ALLOCATED_TERM_ID;
+    use mimisbrunnr_storage::{BtreeKind, region::Region};
 
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
@@ -1530,30 +1566,15 @@ fn kv_index_on_disk_uses_native_extendible_hash_layout() {
     let oid = de.create_object().unwrap();
     de.set_attr(oid, key, Value::Int(2025)).unwrap();
     de.commit().unwrap();
-    let kv_index_root = de.superblock.active_root_pointer().kv_index_root;
-    let kv_dir_offset = kv_index_root.byte_offset(de.superblock.bucket_size_log2);
+    let root = *de.superblock.active_root_pointer();
+    let bucket_size_log2 = de.superblock.bucket_size_log2;
     drop(de);
 
-    let dev = mimisbrunnr_storage::FileBlockDevice::open_read_only(
-        small_pool_disk_path(&tmp),
-    )
-    .unwrap();
-
-    let preamble_at = |offset| -> mimisbrunnr_storage::BlockPreamble {
-        let words = mimisbrunnr_storage::read_aligned(&dev, offset, 8).unwrap();
-        *mimisbrunnr_storage::view(bytemuck::cast_slice(&words)).unwrap()
-    };
-
-    // Directory header.
-    let preamble = preamble_at(kv_dir_offset);
-    assert_eq!(preamble.magic, BLOCK_PREAMBLE_MAGIC_BLOCK);
-    assert_eq!(preamble.kind, BlockKind::KvHashDirectory as u16);
-
-    // Bucket 0 sits at kv_dir_offset + 4 KiB.
-    assert_eq!(preamble_at(kv_dir_offset + 4096).kind, BlockKind::KvHashBucket as u16);
-
-    // Bitmap page sits at kv_dir_offset + 2 × 4 KiB.
-    assert_eq!(preamble_at(kv_dir_offset + 8192).kind, BlockKind::TagBitmapPage as u16);
+    assert_eq!(root.next_term_id, FIRST_ALLOCATED_TERM_ID + 1);
+    let dev = mimisbrunnr_storage::FileBlockDevice::open_read_only(small_pool_disk_path(&tmp)).unwrap();
+    Region::open(&dev, root.term_dictionary_root.byte_offset(bucket_size_log2), BtreeKind::TermDictionary)
+        .unwrap();
+    Region::open(&dev, root.term_table_root.byte_offset(bucket_size_log2), BtreeKind::TermTable).unwrap();
 }
 
 #[test]

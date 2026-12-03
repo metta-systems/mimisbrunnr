@@ -17,8 +17,7 @@ use mimisbrunnr::{
     query::{QueryParser, explain as explain_query, to_sexpr},
     sql::{SqlEngine, SqlError, SqlOutput, explain as explain_sql},
     types::{
-        Assertion, ChangeInterest, ObjectId, Query, TagId, TagSemantics, Value,
-        value_hash,
+        Assertion, ChangeInterest, ObjectId, Query, TagId, TagSemantics,
     },
     unix::{Importer, build_path_attr},
     watch::Retention,
@@ -242,8 +241,7 @@ pub fn run_query_sql<W: Write>(
     }
     let executor = mimisbrunnr::query::QueryExecutor::new(
         &engine.engine.tag_index,
-        &engine.engine.kv_index,
-        &engine.engine.range_index,
+        &engine.engine.terms,
         &engine.engine.forward_index,
         &engine.engine.ontology,
     );
@@ -362,8 +360,7 @@ pub fn run_explore<W: Write>(
 
     let executor = mimisbrunnr::query::QueryExecutor::new(
         &engine.engine.tag_index,
-        &engine.engine.kv_index,
-        &engine.engine.range_index,
+        &engine.engine.terms,
         &engine.engine.forward_index,
         &engine.engine.ontology,
     );
@@ -776,11 +773,4 @@ fn sub_id_by_name(engine: &DiskEngine, name: &str) -> Option<u64> {
         .values()
         .find(|s| s.name == name)
         .map(|s| s.id)
-}
-
-// `value_hash` is re-exported in `mimisbrunnr::types`, but not used yet —
-// suppress the unused-import without disabling the convenience.
-#[doc(hidden)]
-pub fn _force_use_value_hash(v: &Value) -> u64 {
-    value_hash(v, &[0u8; 16])
 }

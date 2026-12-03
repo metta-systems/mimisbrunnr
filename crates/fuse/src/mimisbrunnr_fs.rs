@@ -303,14 +303,14 @@ impl Filesystem for MimisbrunnrFs<'static> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mimisbrunnr_index::{ForwardIndex, KvIndex, TagIndex};
+    use mimisbrunnr_index::{ForwardIndex, TagIndex, TermIndex};
     use mimisbrunnr_ontology::OntologyState;
     use mimisbrunnr_unix::PathProjection;
 
-    fn empty_vfs() -> (TagIndex, KvIndex, ForwardIndex, OntologyState, PathProjection) {
+    fn empty_vfs() -> (TagIndex, TermIndex, ForwardIndex, OntologyState, PathProjection) {
         (
             TagIndex::new(),
-            KvIndex::new(),
+            TermIndex::new(),
             ForwardIndex::new(),
             OntologyState::default(),
             PathProjection::new(),

@@ -56,25 +56,28 @@ const_assert_eq!(core::mem::offset_of!(BlobRef, length), 8);
 
 /// 408-byte root pointer. ENGINE-DESIGN§1.2.
 ///
-/// Holds two scalars (`seq`, `lsn`), 24 `BlockRef` slots, a `flags` word and
-/// a trailing checksum (low 32 bits of `checksum64`) over bytes `[0..404]`.
+/// Holds two scalars (`seq`, `lsn`), 23 `BlockRef` slots and the term counter,
+/// a `flags` word and a trailing checksum (low 32 bits of `checksum64`) over
+/// bytes `[0..404]`.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, Debug, Default, PartialEq, Eq)]
 pub struct RootPointer {
     pub seq: u64, // [0..8]   monotonic; larger seq wins
     pub lsn: u64, // [8..16]  WAL LSN this root corresponds to
 
-    // 24 logical/data btree roots (16 B each = 384 B). Offsets [16..400].
+    // 23 logical/data btree roots and the term counter (16 B each = 384 B). Offsets [16..400].
     pub object_table_root: BlockRef,            // [16..32]
     pub object_history_root: BlockRef,          // [32..48]
     pub location_table_root: BlockRef,          // [48..64]
     pub location_history_root: BlockRef,        // [64..80]
     pub forward_index_root: BlockRef,           // [80..96]
     pub tag_index_root: BlockRef,               // [96..112]
-    pub kv_index_root: BlockRef,                // [112..128]
-    pub range_index_root: BlockRef,             // [128..144]
+    pub term_dictionary_root: BlockRef,         // [112..128]
+    pub term_table_root: BlockRef,              // [128..144]
     pub chunk_index_root: BlockRef,             // [144..160]
-    pub value_spill_root: BlockRef,             // [160..176]
+    /// TODO(ENGINE12): the `Term` id counter of the root list head.
+    pub next_term_id: u64,                      // [160..168]
+    pub _reserved_counter: u64,                 // [168..176]
     pub backpointer_root: BlockRef,             // [176..192]
     pub ontology_root: BlockRef,                // [192..208]
     pub subscriptions_root: BlockRef,           // [208..224]

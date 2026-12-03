@@ -26,7 +26,7 @@
 //! subsystems when they land. Replay nevertheless tolerates them by ignoring
 //! entries whose kind has no engine analogue.
 
-use mimisbrunnr_types::{ObjectId, ObjectState, TagId, value_hash};
+use mimisbrunnr_types::{ObjectId, ObjectState, TagId};
 use mimisbrunnr_journal::{
     AddRelation as WalAddRelation, AddTag as WalAddTag, CreateObject as WalCreateObject,
     DeleteObject as WalDeleteObject, RemoveAttr as WalRemoveAttr,
@@ -63,14 +63,9 @@ pub fn project_op(op: &OpKind) -> WalOp {
             key: key.raw(),
             value: value.clone(),
         }),
-        OpKind::RemoveAttr {
-            oid,
-            key,
-            value_hash: vh,
-        } => WalOp::RemoveAttr(WalRemoveAttr {
+        OpKind::RemoveAttr { oid, term_id } => WalOp::RemoveAttr(WalRemoveAttr {
             oid: oid.to_u64(),
-            key: key.raw(),
-            value_hash: *vh,
+            term_id: *term_id,
         }),
         OpKind::AddRelation {
             oid,
@@ -149,7 +144,7 @@ pub fn replay_wal_op(
         }
         WalOp::RemoveAttr(p) => {
             let oid = ObjectId::from_u64(p.oid);
-            engine.replay_remove_attr_by_hash(oid, TagId::new(p.key), p.value_hash, lsn)?;
+            engine.replay_remove_attr(oid, p.term_id, lsn)?;
         }
         WalOp::AddRelation(p) => {
             let oid = ObjectId::from_u64(p.oid);
@@ -205,13 +200,4 @@ pub fn replay_wal_op(
     }
     engine.last_applied_lsn = engine.last_applied_lsn.max(lsn);
     Ok(())
-}
-
-/// Helper: compute the `value_hash` the engine and the WAL agree on for
-/// `Attr` payloads. Wraps [`mimisbrunnr_types::value_hash`] so callers don't
-/// have to plumb the per-pool secret. Today we use the all-zero secret per
-/// the INDEX-DESIGN§1.2 TODO; replace once the per-pool secret is wired.
-// TODO(INDEX12): the term dictionary replaces hashed values and this secret.
-pub fn engine_value_hash(value: &mimisbrunnr_types::Value) -> u64 {
-    value_hash(value, &[0u8; 16])
 }

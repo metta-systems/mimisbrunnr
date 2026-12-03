@@ -329,10 +329,9 @@ fn root_pointer_view(rp: &RootPointer) -> RootPointerView {
         ("location_history_root", fmt(&rp.location_history_root)),
         ("forward_index_root", fmt(&rp.forward_index_root)),
         ("tag_index_root", fmt(&rp.tag_index_root)),
-        ("kv_index_root", fmt(&rp.kv_index_root)),
-        ("range_index_root", fmt(&rp.range_index_root)),
+        ("term_dictionary_root", fmt(&rp.term_dictionary_root)),
+        ("term_table_root", fmt(&rp.term_table_root)),
         ("chunk_index_root", fmt(&rp.chunk_index_root)),
-        ("value_spill_root", fmt(&rp.value_spill_root)),
         ("backpointer_root", fmt(&rp.backpointer_root)),
         ("ontology_root", fmt(&rp.ontology_root)),
         ("subscriptions_root", fmt(&rp.subscriptions_root)),
@@ -490,8 +489,8 @@ fn opkind_summary(op: &OpKind) -> String {
             key.raw(),
             format_value(value)
         ),
-        OpKind::RemoveAttr { oid, key, .. } => {
-            format!("RemoveAttr(#{}, k={})", oid.local_seq(), key.raw())
+        OpKind::RemoveAttr { oid, term_id } => {
+            format!("RemoveAttr(#{}, term={term_id:#x})", oid.local_seq())
         }
         OpKind::AddRelation {
             oid,

@@ -12,14 +12,11 @@
 //!   to a `BlobZone` extent. The threshold const lives here; the spill
 //!   mechanic itself is `mimisbrunnr-storage`'s job.
 
-use std::hash::Hasher;
-
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
     de::{SeqAccess, Visitor},
     ser::SerializeTuple,
 };
-use siphasher::sip::SipHasher24;
 
 use crate::{
     TypesError,
@@ -30,13 +27,7 @@ use crate::{
 /// smaller values inline directly into the index leaf (INDEX-DESIGN§1.1).
 pub const VALUE_INLINE_THRESHOLD: usize = 96;
 
-/// SipHash-2-4 domain tag (INDEX-DESIGN§1.2). Mixed in before the type prefix and
-/// payload so that identical bytes hashed in unrelated KV indices cannot
-/// collide.
-const KV_HASH_DOMAIN: &[u8] = b"mimir-kv";
-
-// Type tags (INDEX-DESIGN§1). These travel with the hash input — *not* with the CBOR
-// payload, which carries its own `serde` discriminant.
+// Type tags (INDEX-DESIGN§1.1).
 const TYPE_TAG_TEXT: u8 = 0;
 const TYPE_TAG_INT: u8 = 1;
 const TYPE_TAG_FLOAT: u8 = 2;
@@ -115,7 +106,7 @@ impl Value {
         }
     }
 
-    /// Numeric type tag used by [`value_hash`] and by the on-wire encoding
+    /// Numeric type tag used by the on-wire encoding
     /// preamble. Pinned by INDEX-DESIGN§1.
     #[inline]
     pub const fn type_tag(&self) -> u8 {
@@ -341,31 +332,6 @@ pub fn decode_cbor(bytes: &[u8]) -> Result<Value, TypesError> {
     Ok(value)
 }
 
-/// SipHash-2-4 keyed by a per-pool secret, truncated to 64 bits (INDEX-DESIGN§1.2).
-///
-/// The hash mixes in:
-///
-/// 1. The 8-byte domain `"mimir-kv"`,
-/// 2. The single-byte numeric type tag (so `Int(42)` ≠ `Text("42")`),
-/// 3. The CBOR encoding of the value.
-///
-/// Stable across runs given the same `secret`. The plumbing for *which*
-/// secret to use lives in storage / pool layers — this function takes it as
-/// an explicit parameter so we don't depend on global state.
-pub fn value_hash(value: &Value, secret: &[u8; 16]) -> u64 {
-    let key0 = u64::from_le_bytes(secret[0..8].try_into().expect("16-byte secret"));
-    let key1 = u64::from_le_bytes(secret[8..16].try_into().expect("16-byte secret"));
-    let mut hasher = SipHasher24::new_with_keys(key0, key1);
-    hasher.write(KV_HASH_DOMAIN);
-    hasher.write_u8(value.type_tag());
-    match encode_cbor(value) {
-        Ok(bytes) => hasher.write(&bytes),
-        // NaN has no encoding; hash its bit pattern so the function stays total.
-        Err(_) => hasher.write(&value.as_float().unwrap_or_default().to_bits().to_le_bytes()),
-    }
-    hasher.finish()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -534,52 +500,6 @@ mod tests {
         assert_eq!(Value::Float(0.0).type_tag(), 2);
         assert_eq!(Value::Timestamp(0).type_tag(), 3);
         assert_eq!(Value::Blob(vec![]).type_tag(), 4);
-    }
-
-    #[test]
-    fn value_hash_distinguishes_int_and_text_42() {
-        let secret = [0u8; 16];
-        let h_int = value_hash(&Value::Int(42), &secret);
-        let h_str = value_hash(&Value::Text("42".into()), &secret);
-        assert_ne!(h_int, h_str);
-    }
-
-    #[test]
-    fn value_hash_stable_golden() {
-        // Golden vector: with an all-zero key the hash is a fixed 64-bit
-        // value. If this test fails, either the SipHash key/inputs changed
-        // or the CBOR encoding changed — both are breaking on-disk changes
-        // and need a coordinated bump.
-        let secret = [0u8; 16];
-        let h = value_hash(&Value::Int(42), &secret);
-        // Recompute by hand: this is the fixed value we get today; locking it
-        // protects every later phase from accidental encoding drift.
-        let expected = {
-            let mut hasher = SipHasher24::new_with_keys(0, 0);
-            hasher.write(KV_HASH_DOMAIN);
-            hasher.write_u8(TYPE_TAG_INT);
-            // [1, 42]
-            hasher.write(&[0x82, 0x01, 0x18, 0x2a]);
-            hasher.finish()
-        };
-        assert_eq!(h, expected);
-    }
-
-    #[test]
-    fn value_hash_stable_across_calls() {
-        let secret = *b"abcdefghijklmnop";
-        let v = Value::Text("Aphex Twin".into());
-        let a = value_hash(&v, &secret);
-        let b = value_hash(&v, &secret);
-        assert_eq!(a, b);
-    }
-
-    #[test]
-    fn value_hash_secret_changes_output() {
-        let v = Value::Int(7);
-        let h0 = value_hash(&v, &[0u8; 16]);
-        let h1 = value_hash(&v, &[1u8; 16]);
-        assert_ne!(h0, h1);
     }
 
     #[test]

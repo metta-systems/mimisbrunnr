@@ -31,12 +31,8 @@ pub enum OpKind {
         key: TagId,
         value: Value,
     },
-    /// Remove an attribute by `(key, value_hash)`.
-    RemoveAttr {
-        oid: ObjectId,
-        key: TagId,
-        value_hash: u64,
-    },
+    /// Remove an attribute by its term (INDEX-DESIGN§1.2).
+    RemoveAttr { oid: ObjectId, term_id: u64 },
     /// Add a `(predicate, target)` relation.
     AddRelation {
         oid: ObjectId,

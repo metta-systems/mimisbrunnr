@@ -93,7 +93,7 @@ impl<'a> SqlEngine<'a> {
 
 #[cfg(test)]
 mod tests {
-    use mimisbrunnr_index::{ForwardIndex, KvIndex, RangeIndex, TagIndex};
+    use mimisbrunnr_index::{ForwardIndex, TagIndex, TermIndex};
     use mimisbrunnr_ontology::{OntologyModule, OntologyState};
     use mimisbrunnr_query::QueryExecutor;
     use mimisbrunnr_types::{ObjectId, TagDefinition, TagId, TagSemantics, Value};
@@ -130,8 +130,7 @@ mod tests {
 
     struct Fixture {
         tag: TagIndex,
-        kv: KvIndex,
-        range: RangeIndex,
+        terms: TermIndex,
         fwd: ForwardIndex,
         ont: OntologyState,
     }
@@ -140,17 +139,20 @@ mod tests {
         fn new(tag_names: &[&str]) -> Self {
             Self {
                 tag: TagIndex::new(),
-                kv: KvIndex::new(),
-                range: RangeIndex::new(),
+                terms: TermIndex::new(),
                 fwd: ForwardIndex::new(),
                 ont: ontology_with(tag_names),
             }
         }
 
         fn engine(&self) -> SqlEngine<'_> {
-            let executor =
-                QueryExecutor::new(&self.tag, &self.kv, &self.range, &self.fwd, &self.ont);
+            let executor = QueryExecutor::new(&self.tag, &self.terms, &self.fwd, &self.ont);
             SqlEngine::new(executor, &self.ont)
+        }
+
+        fn set(&mut self, key: TagId, value: Value, local: u64) {
+            let term_id = self.terms.intern(key, &value).unwrap();
+            self.terms.add_posting(term_id, oid(local)).unwrap();
         }
     }
 
@@ -190,9 +192,9 @@ mod tests {
     fn end_to_end_attr_eq() {
         let mut f = Fixture::new(&["artist"]);
         let artist = f.ont.names["artist"];
-        f.kv.insert(artist, &Value::Text("Aphex".into()), 1);
-        f.kv.insert(artist, &Value::Text("Aphex".into()), 2);
-        f.kv.insert(artist, &Value::Text("Eno".into()), 3);
+        f.set(artist, Value::Text("Aphex".into()), 1);
+        f.set(artist, Value::Text("Aphex".into()), 2);
+        f.set(artist, Value::Text("Eno".into()), 3);
 
         let out = f
             .engine()
