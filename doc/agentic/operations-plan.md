@@ -47,7 +47,7 @@ The term dictionary, postings and forward index replace every index structure, s
 
 ### 3. Live tree machinery
 
-1. [JOURNAL2](journal-implementation-plan.md) — trim respects pins; [JOURNAL10](journal-implementation-plan.md) — group commit and durability levels.
+1. [JOURNAL10](journal-implementation-plan.md) — group commit and durability levels.
 2. [BTREE5](btree-implementation-plan.md) — append-on-flush with whiteouts.
 3. [ENGINE1](engine-implementation-plan.md) — long-lived nodes per tree.
 4. [JOURNAL4](journal-implementation-plan.md) — checkpoint cadence driver; then [ENGINE13](engine-implementation-plan.md) — step-driven engine.

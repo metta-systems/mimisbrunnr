@@ -7,7 +7,7 @@
 
 use {
     log::trace,
-    mimisbrunnr_storage::{BLOCK_SIZE, BlockDevice, read_aligned},
+    mimisbrunnr_storage::{BLOCK_SIZE, BlockDevice, JournalPin, read_aligned},
     mimisbrunnr_types::HybridTimestamp,
 };
 
@@ -38,8 +38,10 @@ pub struct Wal {
     /// Next unwritten sector of the current bucket.
     next_sector: u32,
     next_seq: u64,
-    /// `last_seq` the next jset records: the seq of the newest committed checkpoint.
-    trim_seq: u64,
+    /// Seq of the jset holding the newest committed checkpoint.
+    checkpoint_seq: u64,
+    /// Seq of the lowest live pin's `lsn_min`, if any node holds one.
+    pinned_seq: Option<u64>,
     /// `last_seq` of the newest jset written; buckets wholly older than it are free.
     durable_last_seq: u64,
     read_only: bool,
@@ -62,7 +64,8 @@ impl Wal {
             current: 0,
             next_sector: 0,
             next_seq: 1,
-            trim_seq: 0,
+            checkpoint_seq: 0,
+            pinned_seq: None,
             durable_last_seq: 0,
             read_only,
         })
@@ -151,7 +154,7 @@ impl Wal {
         wal.current = tail_bucket;
         wal.next_sector = tail_sector;
         wal.next_seq = next_seq;
-        wal.trim_seq = last_header.last_seq;
+        wal.checkpoint_seq = last_header.last_seq;
         wal.durable_last_seq = last_header.last_seq;
         trace!(
             "journal::open start={start} tail=({tail_bucket}, {tail_sector}) next_seq={next_seq} last_seq={}",
@@ -243,7 +246,21 @@ impl Wal {
 
     /// LSN of the first entry of the jset holding the newest committed checkpoint.
     pub fn last_checkpoint_lsn(&self) -> u64 {
-        jset::lsn(self.trim_seq, 0)
+        jset::lsn(self.checkpoint_seq, 0)
+    }
+
+    /// `last_seq` the next jset records (JOURNAL-DESIGN§1.4): the newest checkpoint's seq,
+    /// or the lowest live pin's if that is older.
+    // TODO(JOURNAL13): or the oldest retained history's.
+    fn trim_seq(&self) -> u64 {
+        self.pinned_seq.map_or(self.checkpoint_seq, |pinned| pinned.min(self.checkpoint_seq))
+    }
+
+    /// Hold back the journal for the nodes' pins: no jset at or after the lowest live
+    /// `lsn_min` is freed until the pins move past it. Pins live in memory; the next jset
+    /// written records the trim point they set.
+    pub fn set_pins<'pin>(&mut self, pins: impl IntoIterator<Item = &'pin JournalPin>) {
+        self.pinned_seq = pins.into_iter().filter(|pin| pin.is_active()).map(|pin| pin.lsn_min >> 16).min();
     }
 
     /// Buckets in the journal list.
@@ -302,7 +319,8 @@ impl Wal {
         if seq > MAX_SEQ {
             return Err(WalError::LsnOverflow);
         }
-        let words = jset::encode(seq, self.trim_seq, entries, timestamp)?;
+        let trim_seq = self.trim_seq();
+        let words = jset::encode(seq, trim_seq, entries, timestamp)?;
         let bytes: &[u8] = bytemuck::cast_slice(&words);
         let sectors = (bytes.len() / BLOCK_SIZE) as u32;
         if sectors > self.sectors_per_bucket() {
@@ -324,7 +342,7 @@ impl Wal {
         bucket.seqs = Some((bucket.seqs.map_or(seq, |(first, _)| first), seq));
         self.next_sector += sectors;
         self.next_seq = seq + 1;
-        self.durable_last_seq = self.trim_seq;
+        self.durable_last_seq = trim_seq;
         trace!("journal::append seq={seq} entries={}", entries.len());
         Ok(seq)
     }
@@ -338,7 +356,7 @@ impl Wal {
         if self.read_only {
             return Err(WalError::ReadOnly);
         }
-        self.trim_seq = self.trim_seq.max(lsn >> 16);
+        self.checkpoint_seq = self.checkpoint_seq.max(lsn >> 16);
         Ok(())
     }
 
@@ -546,6 +564,33 @@ mod tests {
             reopened.checkpoint(lsn).unwrap();
         }
         assert_eq!(oids(&reopen(&device), &device).last(), Some(&299));
+    }
+
+    #[test]
+    fn a_pinned_entry_keeps_its_jset_past_later_checkpoints() {
+        let (_file, device) = device();
+        let mut wal = format(&device);
+        // An entry whose node is not flushed: its pin holds it.
+        let pinned_lsn = wal.append(&device, &create_object(0), timestamp()).unwrap();
+        let mut pin = JournalPin::default();
+        pin.record(pinned_lsn);
+        wal.set_pins([&pin]);
+        // 20 more sets, each checkpointed, run into the second bucket.
+        for oid in 1..=20u64 {
+            let lsn = wal.append(&device, &create_object(oid), timestamp()).unwrap();
+            wal.checkpoint(lsn).unwrap();
+        }
+        assert_eq!(wal.live_bucket_count(), 2, "the pinned set's bucket is not freed");
+        assert_eq!(wal.entries_from(&device, pinned_lsn).unwrap()[0].lsn, pinned_lsn);
+        // Replay after a crash still starts at the pinned set.
+        assert_eq!(oids(&reopen(&device), &device), (0..=20).collect::<Vec<_>>());
+
+        // Once the node is flushed its pin clears, and the next set frees the bucket.
+        wal.set_pins([&JournalPin::default()]);
+        wal.append(&device, &create_object(21), timestamp()).unwrap();
+        assert_eq!(wal.live_bucket_count(), 1);
+        // Replay starts at the bucket holding the checkpoint, seqs 17 on.
+        assert_eq!(oids(&reopen(&device), &device), (16..=21).collect::<Vec<_>>());
     }
 
     #[test]
