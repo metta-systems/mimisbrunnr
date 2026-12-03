@@ -44,7 +44,7 @@ impl<'a> FacetedExplorer<'a> {
         max_facets: usize,
     ) -> Result<Vec<FacetGroup>, QueryError> {
         let selection = self.executor.evaluate(base)?;
-        let rows = IndexFacetedExplorer::facets_for(self.executor.tag_index, &selection);
+        let rows = IndexFacetedExplorer::facets_for(self.executor.terms, &selection);
         Ok(rows
             .into_iter()
             .take(max_facets)
@@ -60,7 +60,7 @@ impl<'a> FacetedExplorer<'a> {
 mod tests {
     use {
         super::*,
-        mimisbrunnr_index::{ForwardIndex, TagIndex, TermIndex},
+        mimisbrunnr_index::{ForwardIndex, TermIndex},
         mimisbrunnr_ontology::OntologyState,
         mimisbrunnr_types::{ObjectId, Query, TagId},
     };
@@ -74,21 +74,20 @@ mod tests {
 
     #[test]
     fn explore_orders_by_count_desc() {
-        let mut tag = TagIndex::new();
+        let mut tag = TermIndex::new();
         // electronics: 1..=5
         for i in 1..=5u64 {
-            tag.add_member(t(1), oid(i));
+            tag.add_tag_member(t(1), oid(i));
         }
         // portable: 2,3
-        tag.add_member(t(2), oid(2));
-        tag.add_member(t(2), oid(3));
+        tag.add_tag_member(t(2), oid(2));
+        tag.add_tag_member(t(2), oid(3));
         // favourite: 3
-        tag.add_member(t(3), oid(3));
+        tag.add_tag_member(t(3), oid(3));
 
-        let terms = TermIndex::new();
         let fwd = ForwardIndex::new();
         let ont = OntologyState::new();
-        let exec = QueryExecutor::new(&tag, &terms, &fwd, &ont);
+        let exec = QueryExecutor::new(&tag, &fwd, &ont);
 
         let explorer = FacetedExplorer::new(&exec);
         let groups = explorer.explore(&Query::HasTag(t(1)), 10).unwrap();
@@ -105,18 +104,17 @@ mod tests {
 
     #[test]
     fn explore_respects_max_facets() {
-        let mut tag = TagIndex::new();
+        let mut tag = TermIndex::new();
         for i in 1..=10u64 {
-            tag.add_member(t(1), oid(i));
+            tag.add_tag_member(t(1), oid(i));
         }
-        tag.add_member(t(2), oid(1));
-        tag.add_member(t(3), oid(1));
-        tag.add_member(t(4), oid(1));
+        tag.add_tag_member(t(2), oid(1));
+        tag.add_tag_member(t(3), oid(1));
+        tag.add_tag_member(t(4), oid(1));
 
-        let terms = TermIndex::new();
         let fwd = ForwardIndex::new();
         let ont = OntologyState::new();
-        let exec = QueryExecutor::new(&tag, &terms, &fwd, &ont);
+        let exec = QueryExecutor::new(&tag, &fwd, &ont);
         let explorer = FacetedExplorer::new(&exec);
 
         let groups = explorer.explore(&Query::HasTag(t(1)), 2).unwrap();
@@ -125,11 +123,10 @@ mod tests {
 
     #[test]
     fn explore_empty_selection() {
-        let tag = TagIndex::new();
-        let terms = TermIndex::new();
+        let tag = TermIndex::new();
         let fwd = ForwardIndex::new();
         let ont = OntologyState::new();
-        let exec = QueryExecutor::new(&tag, &terms, &fwd, &ont);
+        let exec = QueryExecutor::new(&tag, &fwd, &ont);
         let explorer = FacetedExplorer::new(&exec);
         let groups = explorer.explore(&Query::HasTag(t(99)), 5).unwrap();
         assert!(groups.is_empty());

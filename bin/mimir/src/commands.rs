@@ -240,7 +240,6 @@ pub fn run_query_sql<W: Write>(
         return Ok(());
     }
     let executor = mimisbrunnr::query::QueryExecutor::new(
-        &engine.engine.tag_index,
         &engine.engine.terms,
         &engine.engine.forward_index,
         &engine.engine.ontology,
@@ -359,7 +358,6 @@ pub fn run_explore<W: Write>(
     let tag_id = resolve_existing_tag(engine, tag_name)?;
 
     let executor = mimisbrunnr::query::QueryExecutor::new(
-        &engine.engine.tag_index,
         &engine.engine.terms,
         &engine.engine.forward_index,
         &engine.engine.ontology,

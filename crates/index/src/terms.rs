@@ -22,7 +22,11 @@ use {
     static_assertions::const_assert_eq,
 };
 
-use crate::{error::IndexError, normalised_value::NormalisedValue};
+use crate::{
+    error::IndexError,
+    normalised_value::NormalisedValue,
+    postings::{PersistedPostings, PostingsArea, PostingsKey, containers_of, decode_container},
+};
 
 /// The first `TermId` the counter hands out; tags keep their `TagId`s below it.
 pub const FIRST_ALLOCATED_TERM_ID: u64 = 1 << 32;
@@ -97,6 +101,18 @@ pub struct DictKey {
 }
 
 impl DictKey {
+    /// A tag term: `key` and `term_id` are the tag, the value zero.
+    fn tag(tag: TagId) -> Self {
+        Self {
+            kind: TERM_KIND_TAG,
+            key: tag.raw(),
+            parent: 0,
+            value: NormalisedValue::default(),
+            term_id: u64::from(tag.raw()),
+            snapshot: 0,
+        }
+    }
+
     fn attr(key: TagId, value: NormalisedValue, term_id: u64) -> Self {
         Self { kind: TERM_KIND_ATTR, key: key.raw(), parent: 0, value, term_id, snapshot: 0 }
     }
@@ -140,12 +156,48 @@ impl RegionKey for DictKey {
     }
 }
 
-/// One attribute term's postings and statistics.
-#[derive(Debug, Clone, Default, PartialEq)]
+/// One term's postings and statistics.
+#[derive(Debug, Clone, PartialEq)]
 struct TermPostings {
     objects: RoaringTreemap,
     generation: u32,
+    /// Postings live in the dictionary entry, not the postings tree: from
+    /// creation until the fifth object, and again once back down to two.
+    inline: bool,
 }
+
+impl Default for TermPostings {
+    fn default() -> Self {
+        Self { objects: RoaringTreemap::new(), generation: 0, inline: true }
+    }
+}
+
+impl TermPostings {
+    fn add(&mut self, object: ObjectId) -> bool {
+        let added = self.objects.insert(object.to_u64());
+        if added {
+            self.generation = self.generation.wrapping_add(1);
+            if self.objects.len() > INLINE_POSTINGS_MAX as u64 {
+                self.inline = false;
+            }
+        }
+        added
+    }
+
+    fn remove(&mut self, object: ObjectId) -> bool {
+        let removed = self.objects.remove(object.to_u64());
+        if removed {
+            self.generation = self.generation.wrapping_add(1);
+            if self.objects.len() <= DEMOTE_AT {
+                self.inline = true;
+            }
+        }
+        removed
+    }
+}
+
+/// A tree-held list returns inline when it falls to this many objects.
+const DEMOTE_AT: u64 = 2;
 
 /// An attribute term's identity: its key and full value.
 #[derive(Debug, Clone, PartialEq)]
@@ -154,12 +206,14 @@ struct AttrTerm {
     value: Value,
 }
 
-/// The term dictionary and term table of attribute terms.
+/// The term dictionary, term table and postings of tag and attribute terms.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TermIndex {
     dictionary: BTreeMap<DictKey, TermPostings>,
     table: BTreeMap<u64, AttrTerm>,
     next_term_id: u64,
+    /// The postings tree as last written or read.
+    postings_tree: PersistedPostings,
 }
 
 impl Default for TermIndex {
@@ -171,7 +225,12 @@ impl Default for TermIndex {
 impl TermIndex {
     /// An empty index whose counter starts at [`FIRST_ALLOCATED_TERM_ID`].
     pub fn new() -> Self {
-        Self { dictionary: BTreeMap::new(), table: BTreeMap::new(), next_term_id: FIRST_ALLOCATED_TERM_ID }
+        Self {
+            dictionary: BTreeMap::new(),
+            table: BTreeMap::new(),
+            next_term_id: FIRST_ALLOCATED_TERM_ID,
+            postings_tree: PersistedPostings::default(),
+        }
     }
 
     /// The next `TermId` interning will hand out.
@@ -235,27 +294,62 @@ impl TermIndex {
         self.dictionary.get_mut(&DictKey::attr(term.key, normalised, term_id))
     }
 
-    /// Add `object` to the postings of `term_id`. Returns whether it was new.
+    /// Add `object` to the postings of attribute term `term_id`. Returns whether it was new.
     pub fn add_posting(&mut self, term_id: u64, object: ObjectId) -> Result<bool, IndexError> {
-        let postings = self.postings_mut(term_id).ok_or(IndexError::UnknownTerm(term_id))?;
-        let added = postings.objects.insert(object.to_u64());
-        if added {
-            postings.generation = postings.generation.wrapping_add(1);
-        }
-        Ok(added)
+        Ok(self.postings_mut(term_id).ok_or(IndexError::UnknownTerm(term_id))?.add(object))
     }
 
-    /// Remove `object` from the postings of `term_id`. Returns whether it was there.
-    /// The term stays until reclamation (INDEX-DESIGN§1.2).
+    /// Remove `object` from the postings of attribute term `term_id`. Returns
+    /// whether it was there. The term stays until reclamation (INDEX-DESIGN§1.2).
     pub fn remove_posting(&mut self, term_id: u64, object: ObjectId) -> bool {
-        let Some(postings) = self.postings_mut(term_id) else {
-            return false;
-        };
-        let removed = postings.objects.remove(object.to_u64());
-        if removed {
-            postings.generation = postings.generation.wrapping_add(1);
+        self.postings_mut(term_id).is_some_and(|postings| postings.remove(object))
+    }
+
+    // ---------- Tag terms ----------
+
+    /// Add `object` to tag `tag`'s postings, creating its dictionary entry
+    /// on first use. Returns whether it was new.
+    pub fn add_tag_member(&mut self, tag: TagId, object: ObjectId) -> bool {
+        self.dictionary.entry(DictKey::tag(tag)).or_default().add(object)
+    }
+
+    /// Remove `object` from tag `tag`'s postings. Returns whether it was there.
+    pub fn remove_tag_member(&mut self, tag: TagId, object: ObjectId) -> bool {
+        self.dictionary.get_mut(&DictKey::tag(tag)).is_some_and(|postings| postings.remove(object))
+    }
+
+    /// Whether `object` bears tag `tag`.
+    pub fn tag_contains(&self, tag: TagId, object: ObjectId) -> bool {
+        self.dictionary.get(&DictKey::tag(tag)).is_some_and(|postings| postings.objects.contains(object.to_u64()))
+    }
+
+    /// The objects bearing tag `tag`, as full ids.
+    pub fn tag_objects(&self, tag: TagId) -> Option<&RoaringTreemap> {
+        self.dictionary.get(&DictKey::tag(tag)).map(|postings| &postings.objects)
+    }
+
+    /// The objects bearing tag `tag`, as the low 32 bits of their ids.
+    pub fn tag_members(&self, tag: TagId) -> RoaringBitmap {
+        let mut result = RoaringBitmap::new();
+        if let Some(objects) = self.tag_objects(tag) {
+            add_low_ids(&mut result, objects);
         }
-        removed
+        result
+    }
+
+    /// Tags borne by at least one object, ascending.
+    pub fn tags(&self) -> impl Iterator<Item = TagId> + '_ {
+        let start = DictKey::tag(TagId::new(0));
+        let end = DictKey::tag(TagId::new(u32::MAX));
+        self.dictionary
+            .range(start..=end)
+            .filter(|(_, postings)| !postings.objects.is_empty())
+            .map(|(dict_key, _)| TagId::new(dict_key.key))
+    }
+
+    /// Number of tags borne by at least one object.
+    pub fn tag_count(&self) -> usize {
+        self.tags().count()
     }
 
     /// Objects asserting `(key, value)`, as the low 32 bits of their ids.
@@ -341,19 +435,34 @@ impl TermIndex {
     // ---------- Persistence ----------
 
     /// Write the dictionary and the table as the regions at `dictionary_offset`
-    /// and `table_offset`, replacing what was there. The counter is the
-    /// caller's to persist.
+    /// and `table_offset`, replacing what was there, and the postings tree in
+    /// `postings`, appending only the containers that changed. The counter is
+    /// the caller's to persist. Returns the postings entries written.
     pub fn flush_to_regions<D: BlockDevice>(
-        &self,
+        &mut self,
         device: &D,
         dictionary_offset: u64,
         table_offset: u64,
-    ) -> Result<(), IndexError> {
+        postings: PostingsArea,
+    ) -> Result<usize, IndexError> {
         let mut dictionary_values = Vec::with_capacity(self.dictionary.len());
-        for (dict_key, postings) in &self.dictionary {
-            let term = self.table.get(&dict_key.term_id).ok_or(IndexError::UnknownTerm(dict_key.term_id))?;
-            dictionary_values.push((*dict_key, encode_dict_entry(&term.value, postings)?));
+        let mut containers = BTreeMap::new();
+        for (dict_key, term_postings) in &self.dictionary {
+            let exact = match dict_key.kind {
+                TERM_KIND_TAG => true,
+                _ => {
+                    let term = self.table.get(&dict_key.term_id).ok_or(IndexError::UnknownTerm(dict_key.term_id))?;
+                    NormalisedValue::of(&term.value).1
+                }
+            };
+            dictionary_values.push((*dict_key, encode_dict_entry(exact, term_postings)));
+            if !term_postings.inline {
+                for (high, image) in containers_of(&term_postings.objects) {
+                    containers.insert(PostingsKey { term_id: dict_key.term_id, high, snapshot: 0 }, image);
+                }
+            }
         }
+        let postings_written = self.postings_tree.flush(device, postings, containers)?;
         let entries: Vec<(DictKey, RunEntry<'_>)> =
             dictionary_values.iter().map(|(key, bytes)| (*key, RunEntry::Value(bytes))).collect();
         let mut region = Region::create_in_place(device, dictionary_offset, region_params(BtreeKind::TermDictionary), &[])?;
@@ -367,20 +476,21 @@ impl TermIndex {
             table_values.iter().map(|(key, bytes)| (*key, RunEntry::Value(bytes))).collect();
         let mut region = Region::create_in_place(device, table_offset, region_params(BtreeKind::TermTable), &[])?;
         region.append_entries(device, 0, &entries)?;
-        Ok(())
+        Ok(postings_written)
     }
 
-    /// Read the regions written by [`Self::flush_to_regions`] and restore the
-    /// counter to `next_term_id`. Never-written regions are empty.
+    /// Read what [`Self::flush_to_regions`] wrote and restore the counter to
+    /// `next_term_id`. Never-written regions are empty.
     pub fn load_from_regions<D: BlockDevice>(
         device: &D,
         dictionary_offset: u64,
         table_offset: u64,
+        postings: PostingsArea,
         next_term_id: u64,
     ) -> Result<Self, IndexError> {
         let mut index = Self::new();
         index.set_next_term_id(next_term_id);
-        if region_is_blank(device, table_offset)? {
+        if region_is_blank(device, dictionary_offset)? {
             return Ok(index);
         }
         let table = Region::open(device, table_offset, BtreeKind::TermTable)?;
@@ -390,12 +500,36 @@ impl TermIndex {
             }
             index.table.insert(term_id, decode_term_record(&bytes)?);
         }
+        index.postings_tree = PersistedPostings::load(device, postings)?;
+        let mut tree_held: BTreeMap<u64, RoaringTreemap> = BTreeMap::new();
+        for (key, image) in index.postings_tree.images() {
+            let objects = tree_held.entry(key.term_id).or_default();
+            objects.extend(decode_container(image)?.into_iter().map(|low| key.high << 16 | u64::from(low)));
+        }
         let dictionary = Region::open(device, dictionary_offset, BtreeKind::TermDictionary)?;
         for (dict_key, bytes) in dictionary.entries::<D, DictKey>(device)? {
-            if !index.table.contains_key(&dict_key.term_id) {
+            let known = match dict_key.kind {
+                TERM_KIND_TAG => dict_key.term_id == u64::from(dict_key.key),
+                _ => index.table.contains_key(&dict_key.term_id),
+            };
+            if !known {
                 return Err(IndexError::UnknownTerm(dict_key.term_id));
             }
-            index.dictionary.insert(dict_key, decode_dict_entry(&bytes)?);
+            let (mut postings, cardinality) = decode_dict_entry(&bytes)?;
+            if !postings.inline {
+                postings.objects = tree_held.remove(&dict_key.term_id).unwrap_or_default();
+            }
+            if postings.objects.len() != cardinality {
+                return Err(IndexError::CorruptDictEntry("cardinality disagrees with postings"));
+            }
+            index.dictionary.insert(dict_key, postings);
+        }
+        if let Some(term_id) = tree_held.keys().next() {
+            return Err(IndexError::CorruptDictEntry(if index.table.contains_key(term_id) {
+                "postings in the tree for an inline term"
+            } else {
+                "postings in the tree for no term"
+            }));
         }
         Ok(index)
     }
@@ -416,10 +550,9 @@ fn region_is_blank<D: BlockDevice>(device: &D, offset: u64) -> Result<bool, Inde
     Ok(probe.iter().all(|&byte| byte == 0))
 }
 
-/// A `DictEntry`, followed — when its postings are not inline — by them in
-/// roaring treemap form.
-fn encode_dict_entry(value: &Value, postings: &TermPostings) -> Result<Vec<u8>, IndexError> {
-    let (_, exact) = NormalisedValue::of(value);
+/// A term's `DictEntry`: its postings inline, or the `INLINE` flag clear
+/// when they are in the postings tree.
+fn encode_dict_entry(exact: bool, postings: &TermPostings) -> Vec<u8> {
     let mut entry = DictEntry {
         cardinality: postings.objects.len(),
         // TODO(INDEX17): the LSN of the last change, which reclamation reads.
@@ -428,41 +561,34 @@ fn encode_dict_entry(value: &Value, postings: &TermPostings) -> Result<Vec<u8>, 
         flags: if exact { DICT_FLAG_EXACT } else { 0 },
         ..DictEntry::default()
     };
-    let inline = postings.objects.len() as usize <= INLINE_POSTINGS_MAX;
-    if inline {
+    if postings.inline {
         entry.flags |= DICT_FLAG_INLINE;
         entry.inline_count = postings.objects.len() as u8;
         for (slot, id) in entry.inline.iter_mut().zip(postings.objects.iter()) {
             *slot = id;
         }
     }
-    let mut bytes = bytemuck::bytes_of(&entry).to_vec();
-    if !inline {
-        // TODO(INDEX13): postings move to the postings tree.
-        postings.objects.serialize_into(&mut bytes).map_err(|error| IndexError::Roaring(error.to_string()))?;
-    }
-    Ok(bytes)
+    bytemuck::bytes_of(&entry).to_vec()
 }
 
-fn decode_dict_entry(bytes: &[u8]) -> Result<TermPostings, IndexError> {
-    if bytes.len() < DICT_ENTRY_SIZE {
-        return Err(IndexError::BufferTooSmall { need: DICT_ENTRY_SIZE, have: bytes.len() });
+/// The postings a `DictEntry` holds (empty when they are in the tree) and
+/// its cardinality.
+fn decode_dict_entry(bytes: &[u8]) -> Result<(TermPostings, u64), IndexError> {
+    if bytes.len() != DICT_ENTRY_SIZE {
+        return Err(IndexError::CorruptDictEntry("not a 56-byte entry"));
     }
-    let entry: DictEntry = bytemuck::pod_read_unaligned(&bytes[..DICT_ENTRY_SIZE]);
-    let objects = if entry.flags & DICT_FLAG_INLINE != 0 {
+    let entry: DictEntry = bytemuck::pod_read_unaligned(bytes);
+    let inline = entry.flags & DICT_FLAG_INLINE != 0;
+    let objects = if inline {
         let count = usize::from(entry.inline_count);
         if count > INLINE_POSTINGS_MAX {
             return Err(IndexError::CorruptDictEntry("inline count above four"));
         }
         entry.inline[..count].iter().copied().collect()
     } else {
-        RoaringTreemap::deserialize_from(&bytes[DICT_ENTRY_SIZE..])
-            .map_err(|error| IndexError::Roaring(error.to_string()))?
+        RoaringTreemap::new()
     };
-    if objects.len() != entry.cardinality {
-        return Err(IndexError::CorruptDictEntry("cardinality disagrees with postings"));
-    }
-    Ok(TermPostings { objects, generation: entry.generation })
+    Ok((TermPostings { objects, generation: entry.generation, inline }, entry.cardinality))
 }
 
 /// The head, then the value's INDEX-DESIGN§1.1 encoding padded to 8 bytes.
@@ -505,7 +631,7 @@ mod tests {
     }
 
     fn device(dir: &TempDir) -> FileBlockDevice {
-        FileBlockDevice::open(&dir.path().join("terms.img"), 512 * 1024).unwrap()
+        FileBlockDevice::open(&dir.path().join("terms.img"), 2 << 20).unwrap()
     }
 
     fn set(index: &mut TermIndex, key: TagId, value: Value, local: u64) -> u64 {
@@ -669,7 +795,7 @@ mod tests {
     }
 
     #[test]
-    fn regions_round_trip_with_inline_and_out_of_line_postings() {
+    fn regions_round_trip_with_inline_and_tree_held_postings() {
         let dir = TempDir::new().unwrap();
         let device = device(&dir);
         let mut index = TermIndex::new();
@@ -680,17 +806,65 @@ mod tests {
         }
         set(&mut index, KEY, Value::Blob(vec![9; 200]), 3);
         index.intern(KEY, &Value::Int(0)).unwrap();
-        index.flush_to_regions(&device, 0, TABLE_OFFSET).unwrap();
+        for local in 0..9 {
+            index.add_tag_member(TagId::new(3), ObjectId::from_parts(1, (1 << 33) + local));
+        }
+        index.add_tag_member(TagId::new(4), object(5));
+        index.flush_to_regions(&device, 0, TABLE_OFFSET, area()).unwrap();
 
-        let back = TermIndex::load_from_regions(&device, 0, TABLE_OFFSET, index.next_term_id()).unwrap();
+        let back = load(&device, index.next_term_id()).unwrap();
         assert_eq!(back, index);
+        assert_eq!(back.tags().collect::<Vec<_>>(), [TagId::new(3), TagId::new(4)]);
+        assert!(back.tag_contains(TagId::new(3), ObjectId::from_parts(1, (1 << 33) + 8)));
+    }
+
+    #[test]
+    fn promotion_at_the_fifth_object_and_demotion_at_two_move_postings() {
+        let dir = TempDir::new().unwrap();
+        let device = device(&dir);
+        let mut index = TermIndex::new();
+        let tag = TagId::new(9);
+        let in_tree = |index: &TermIndex| !index.dictionary[&DictKey::tag(tag)].inline;
+        for local in 1..=4 {
+            index.add_tag_member(tag, object(local));
+        }
+        assert!(!in_tree(&index), "four objects stay inline");
+        index.add_tag_member(tag, object(5));
+        assert!(in_tree(&index), "the fifth promotes");
+        index.flush_to_regions(&device, 0, TABLE_OFFSET, area()).unwrap();
+        assert_eq!(index.postings_tree.images().len(), 1);
+        index.remove_tag_member(tag, object(5));
+        index.remove_tag_member(tag, object(4));
+        assert!(in_tree(&index), "three stay in the tree");
+        index.remove_tag_member(tag, object(3));
+        assert!(!in_tree(&index), "two demote");
+        index.flush_to_regions(&device, 0, TABLE_OFFSET, area()).unwrap();
+        assert!(index.postings_tree.images().is_empty(), "the container is whited out");
+        let back = load(&device, index.next_term_id()).unwrap();
+        assert_eq!(back, index);
+        assert_eq!(back.tag_members(tag).iter().collect::<Vec<_>>(), [1, 2]);
+    }
+
+    fn area() -> PostingsArea {
+        PostingsArea {
+            addressing: mimisbrunnr_storage::DiskAddressing { disk_id: 0, bucket_size_log2: 20 },
+            root_offset: POSTINGS_ROOT,
+            leaf_area_offset: 1 << 20,
+            leaf_area_regions: 4,
+        }
+    }
+
+    const POSTINGS_ROOT: u64 = 512 * 1024;
+
+    fn load(device: &FileBlockDevice, next_term_id: u64) -> Result<TermIndex, IndexError> {
+        TermIndex::load_from_regions(device, 0, TABLE_OFFSET, area(), next_term_id)
     }
 
     #[test]
     fn blank_regions_load_empty_and_the_counter_never_drops_below_the_first_id() {
         let dir = TempDir::new().unwrap();
         let device = device(&dir);
-        let index = TermIndex::load_from_regions(&device, 0, TABLE_OFFSET, 0).unwrap();
+        let index = load(&device, 0).unwrap();
         assert_eq!(index, TermIndex::new());
     }
 
@@ -700,11 +874,8 @@ mod tests {
         let device = device(&dir);
         let mut index = TermIndex::new();
         set(&mut index, KEY, Value::Int(1), 1);
-        index.flush_to_regions(&device, 0, TABLE_OFFSET).unwrap();
-        assert!(matches!(
-            TermIndex::load_from_regions(&device, 0, TABLE_OFFSET, FIRST_ALLOCATED_TERM_ID),
-            Err(IndexError::TermIdAboveCounter { .. })
-        ));
+        index.flush_to_regions(&device, 0, TABLE_OFFSET, area()).unwrap();
+        assert!(matches!(load(&device, FIRST_ALLOCATED_TERM_ID), Err(IndexError::TermIdAboveCounter { .. })));
     }
 
     #[test]

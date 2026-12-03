@@ -127,8 +127,8 @@ fn add_tag_materialises_ontology_implications() {
     assert_eq!(direct, vec![car]);
     assert_eq!(materialised, vec![vehicle]);
     // Both tag bitmaps now contain the object.
-    assert!(e.tag_index.contains(car, oid));
-    assert!(e.tag_index.contains(vehicle, oid));
+    assert!(e.terms.tag_contains(car, oid));
+    assert!(e.terms.tag_contains(vehicle, oid));
 }
 
 #[test]
@@ -137,12 +137,12 @@ fn remove_tag_reverses_materialisation_when_unique_source() {
     let (car, vehicle) = install_car_vehicle(&mut e);
     let oid = e.create_object();
     e.add_tag(oid, car).unwrap();
-    assert!(e.tag_index.contains(vehicle, oid));
+    assert!(e.terms.tag_contains(vehicle, oid));
     e.remove_tag(oid, car).unwrap();
     let asserts = e.forward_index.assertions_of(oid).to_vec();
     assert!(asserts.is_empty(), "expected empty assertions, got {asserts:?}");
-    assert!(!e.tag_index.contains(car, oid));
-    assert!(!e.tag_index.contains(vehicle, oid));
+    assert!(!e.terms.tag_contains(car, oid));
+    assert!(!e.terms.tag_contains(vehicle, oid));
 }
 
 #[test]
@@ -165,12 +165,12 @@ fn remove_tag_keeps_materialised_when_another_direct_implies_it() {
     let oid = e.create_object();
     e.add_tag(oid, car).unwrap();
     e.add_tag(oid, truck).unwrap();
-    assert!(e.tag_index.contains(vehicle, oid));
+    assert!(e.terms.tag_contains(vehicle, oid));
     e.remove_tag(oid, car).unwrap();
     // truck still implies vehicle.
-    assert!(e.tag_index.contains(vehicle, oid));
-    assert!(e.tag_index.contains(truck, oid));
-    assert!(!e.tag_index.contains(car, oid));
+    assert!(e.terms.tag_contains(vehicle, oid));
+    assert!(e.terms.tag_contains(truck, oid));
+    assert!(!e.terms.tag_contains(car, oid));
 }
 
 #[test]
@@ -231,9 +231,9 @@ fn delete_object_tombstones_and_strips_indices() {
     let oid = e.create_object();
     let tag = e.register_tag("doomed");
     e.add_tag(oid, tag).unwrap();
-    assert!(e.tag_index.contains(tag, oid));
+    assert!(e.terms.tag_contains(tag, oid));
     e.delete_object(oid).unwrap();
-    assert!(!e.tag_index.contains(tag, oid));
+    assert!(!e.terms.tag_contains(tag, oid));
     let bm = e.query(&Query::HasTag(tag)).unwrap();
     assert!(bm.is_empty());
     assert_eq!(e.object_count(), 1); // tombstone keeps the slot
@@ -399,8 +399,8 @@ fn wal_projection_round_trip_add_tag() {
     replay_wal_op(&mut fresh, cknd, &cpl, 1).unwrap();
     replay_wal_op(&mut fresh, kind, &payload, 2).unwrap();
 
-    assert!(fresh.tag_index.contains(car, oid));
-    assert!(fresh.tag_index.contains(vehicle, oid));
+    assert!(fresh.terms.tag_contains(car, oid));
+    assert!(fresh.terms.tag_contains(vehicle, oid));
 }
 
 #[test]
@@ -504,9 +504,9 @@ fn a_crash_after_an_install_and_before_the_checkpoint_replays_records_and_postin
     assert_eq!(de.engine.ontology.uids, uids);
     assert!(de.engine.ontology.installed_modules.contains_key("core"));
     // The derived posting replays because the rule was there first.
-    assert!(de.engine.tag_index.contains(car, oid));
-    assert!(de.engine.tag_index.contains(vehicle, oid));
-    assert!(de.engine.tag_index.contains(adhoc, oid));
+    assert!(de.engine.terms.tag_contains(car, oid));
+    assert!(de.engine.terms.tag_contains(vehicle, oid));
+    assert!(de.engine.terms.tag_contains(adhoc, oid));
 }
 
 #[test]
@@ -668,7 +668,7 @@ fn flush_due_seals_buffered_mutations_only_after_their_deadline() {
     drop(de);
 
     let de = DiskEngine::open(&cfg_path).unwrap();
-    assert!(de.engine.tag_index.contains(tag, oid));
+    assert!(de.engine.terms.tag_contains(tag, oid));
 }
 
 #[test]
@@ -949,7 +949,7 @@ fn fresh_pool_open_before_first_commit_sees_empty_r1b2_indices() {
     }
     let de = DiskEngine::open(&cfg_path).unwrap();
     assert_eq!(de.engine.forward_index.object_count(), 0);
-    assert_eq!(de.engine.tag_index.tag_count(), 0);
+    assert_eq!(de.engine.terms.tag_count(), 0);
     assert_eq!(de.engine.terms.term_count(), 0);
 }
 
@@ -979,7 +979,7 @@ fn recovery_after_10_000_journal_commits_across_buckets_reproduces_the_state() {
     }
     assert!(de.wal.next_lsn() >> 16 > 10_000);
     assert!(de.wal.live_bucket_count() >= 2, "the uncommitted tail spans buckets");
-    let tagged: Vec<bool> = objects.iter().map(|&oid| de.engine.tag_index.contains(seen, oid)).collect();
+    let tagged: Vec<bool> = objects.iter().map(|&oid| de.engine.terms.tag_contains(seen, oid)).collect();
     assert_eq!(tagged.iter().filter(|&&is_tagged| is_tagged).count(), 50);
     let object_count = de.engine.object_count();
     drop(de); // no commit: the last 550 mutations exist only in the journal
@@ -988,7 +988,7 @@ fn recovery_after_10_000_journal_commits_across_buckets_reproduces_the_state() {
     assert_eq!(de.engine.object_count(), object_count);
     let seen = de.engine.resolve_tag_name("seen").unwrap();
     for (&oid, &is_tagged) in objects.iter().zip(&tagged) {
-        assert_eq!(de.engine.tag_index.contains(seen, oid), is_tagged, "{oid:?}");
+        assert_eq!(de.engine.terms.tag_contains(seen, oid), is_tagged, "{oid:?}");
         assert_eq!(de.engine.forward_index.assertions_of(oid).len(), is_tagged as usize, "{oid:?}");
     }
 }
@@ -1000,7 +1000,7 @@ fn r1b2_forward_tag_range_persist_across_commit_drop_open() {
 
     let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
 
-    // Tag mutations exercise tag_index + forward_index; set_attr exercises
+    // Tag mutations exercise tag terms + forward_index; set_attr exercises
     // the term dictionary + forward_index.
     let watched = de.engine.register_tag("watched");
     let year = de.engine.register_tag("year");
@@ -1012,7 +1012,7 @@ fn r1b2_forward_tag_range_persist_across_commit_drop_open() {
     de.set_attr(oid2, year, Value::Int(2025), SYNC).unwrap();
 
     let pre_forward = de.engine.forward_index.object_count();
-    let pre_tags = de.engine.tag_index.tag_count();
+    let pre_tags = de.engine.terms.tag_count();
     let pre_terms = de.engine.terms.term_count();
     de.commit().unwrap();
     drop(de);
@@ -1024,10 +1024,10 @@ fn r1b2_forward_tag_range_persist_across_commit_drop_open() {
     assert_eq!(de2.engine.forward_index.assertions_of(oid2).len(), 2);
 
     // Tag index round-trip.
-    assert_eq!(de2.engine.tag_index.tag_count(), pre_tags);
+    assert_eq!(de2.engine.terms.tag_count(), pre_tags);
     let watched2 = de2.engine.resolve_tag_name("watched").unwrap();
-    assert!(de2.engine.tag_index.contains(watched2, oid1));
-    assert!(de2.engine.tag_index.contains(watched2, oid2));
+    assert!(de2.engine.terms.tag_contains(watched2, oid1));
+    assert!(de2.engine.terms.tag_contains(watched2, oid2));
 
     // Term dictionary round-trip — half-open scan.
     assert_eq!(de2.engine.terms.term_count(), pre_terms);
@@ -1073,7 +1073,7 @@ fn all_five_migrated_indices_round_trip_together() {
     );
     // Tag.
     let red2 = de2.engine.resolve_tag_name("red").unwrap();
-    assert!(de2.engine.tag_index.contains(red2, oid));
+    assert!(de2.engine.terms.tag_contains(red2, oid));
     // Term dictionary: equality and range.
     let year2 = de2.engine.resolve_tag_name("year").unwrap();
     assert_eq!(de2.engine.terms.lookup(year2, &Value::Int(2026)).len(), 1);
@@ -1295,7 +1295,7 @@ fn all_ten_migrated_structures_round_trip_together() {
     );
     // TagIndex.
     let red2 = de2.engine.resolve_tag_name("red").unwrap();
-    assert!(de2.engine.tag_index.contains(red2, oid));
+    assert!(de2.engine.terms.tag_contains(red2, oid));
     // Term dictionary: equality and range.
     let year2 = de2.engine.resolve_tag_name("year").unwrap();
     assert_eq!(de2.engine.terms.lookup(year2, &Value::Int(2026)).len(), 1);
@@ -1467,7 +1467,7 @@ fn all_twelve_migrated_structures_round_trip_together() {
     let asserts = de2.engine.forward_index.assertions_of(oid);
     assert!(asserts.iter().any(|(a, _)| matches!(a, Assertion::Tag(_))));
     let red2 = de2.engine.resolve_tag_name("red").unwrap();
-    assert!(de2.engine.tag_index.contains(red2, oid));
+    assert!(de2.engine.terms.tag_contains(red2, oid));
     let year2 = de2.engine.resolve_tag_name("year").unwrap();
     assert_eq!(de2.engine.terms.lookup(year2, &Value::Int(2026)).len(), 1);
     let bm = de2
@@ -1500,7 +1500,7 @@ fn rootpointer_slots_populated_post_create() {
     assert!(!r.chunk_index_root.is_null(), "chunk_index_root");
     assert!(!r.term_dictionary_root.is_null(), "term_dictionary_root");
     assert!(!r.forward_index_root.is_null(), "forward_index_root");
-    assert!(!r.tag_index_root.is_null(), "tag_index_root");
+    assert!(!r.postings_root.is_null(), "postings_root");
     assert!(!r.term_table_root.is_null(), "term_table_root");
     assert!(!r.object_table_root.is_null(), "object_table_root");
     assert!(!r.location_table_root.is_null(), "location_table_root");
@@ -1640,7 +1640,7 @@ fn rootpointer_survives_open_cycle() {
     let post_open = *de2.superblock.active_root_pointer();
 
     // The slot is preserved across drop/open.
-    assert_eq!(pre_drop.tag_index_root, post_open.tag_index_root);
+    assert_eq!(pre_drop.postings_root, post_open.postings_root);
     // The tag we registered is still resolvable, proving the load
     // path went through the RootPointer slot.
     assert!(de2.engine.resolve_tag_name("color").is_some());

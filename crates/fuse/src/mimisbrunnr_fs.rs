@@ -303,24 +303,18 @@ impl Filesystem for MimisbrunnrFs<'static> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mimisbrunnr_index::{ForwardIndex, TagIndex, TermIndex};
+    use mimisbrunnr_index::{ForwardIndex, TermIndex};
     use mimisbrunnr_ontology::OntologyState;
     use mimisbrunnr_unix::PathProjection;
 
-    fn empty_vfs() -> (TagIndex, TermIndex, ForwardIndex, OntologyState, PathProjection) {
-        (
-            TagIndex::new(),
-            TermIndex::new(),
-            ForwardIndex::new(),
-            OntologyState::default(),
-            PathProjection::new(),
-        )
+    fn empty_vfs() -> (TermIndex, ForwardIndex, OntologyState, PathProjection) {
+        (TermIndex::new(), ForwardIndex::new(), OntologyState::default(), PathProjection::new())
     }
 
     #[test]
     fn new_root_inode_defaults_to_inode_root() {
-        let (ti, kv, fi, ont, pcm) = empty_vfs();
-        let vfs = TagVfs::new(&ti, &kv, &fi, &ont, &pcm);
+        let (terms, fi, ont, pcm) = empty_vfs();
+        let vfs = TagVfs::new(&terms, &fi, &ont, &pcm);
         let provider: ContentProvider<'_> = Box::new(|_| None);
         let fs = MimisbrunnrFs::new(vfs, provider);
         assert_eq!(fs.root_inode, INODE_ROOT);
@@ -328,8 +322,8 @@ mod tests {
 
     #[test]
     fn new_with_root_tags_only_redirects_root_to_tags() {
-        let (ti, kv, fi, ont, pcm) = empty_vfs();
-        let vfs = TagVfs::new(&ti, &kv, &fi, &ont, &pcm);
+        let (terms, fi, ont, pcm) = empty_vfs();
+        let vfs = TagVfs::new(&terms, &fi, &ont, &pcm);
         let provider: ContentProvider<'_> = Box::new(|_| None);
         let fs = MimisbrunnrFs::new_with_root(vfs, provider, MountRoot::TagsOnly);
         assert_eq!(fs.root_inode, INODE_TAGS_ROOT);
@@ -340,8 +334,8 @@ mod tests {
 
     #[test]
     fn new_with_root_paths_only_redirects_root_to_paths() {
-        let (ti, kv, fi, ont, pcm) = empty_vfs();
-        let vfs = TagVfs::new(&ti, &kv, &fi, &ont, &pcm);
+        let (terms, fi, ont, pcm) = empty_vfs();
+        let vfs = TagVfs::new(&terms, &fi, &ont, &pcm);
         let provider: ContentProvider<'_> = Box::new(|_| None);
         let fs = MimisbrunnrFs::new_with_root(vfs, provider, MountRoot::PathsOnly);
         assert_eq!(fs.root_inode, INODE_PATHS_ROOT);

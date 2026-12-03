@@ -17,7 +17,7 @@
 //! [zone.offset + 0]                  ChunkIndex region        (256 KiB)
 //! [zone.offset + 256 KiB]            TermDictionary region    (256 KiB)
 //! [zone.offset + 512 KiB]            ForwardIndex region      (256 KiB)
-//! [zone.offset + 768 KiB]            TagIndex region          (256 KiB)
+//! [zone.offset + 768 KiB]            Postings root region     (256 KiB)
 //! [zone.offset + 1024 KiB]           TermTable region         (256 KiB)
 //! [zone.offset + 1280 KiB]           ObjectTable region       (256 KiB)
 //! [zone.offset + 1536 KiB]           LocationTable region     (256 KiB)
@@ -75,7 +75,7 @@ use std::{
 
 use ciborium::{de::from_reader, ser::into_writer};
 use log::trace;
-use mimisbrunnr_index::{ChunkIndex, ForwardIndex, TagIndex, TermIndex};
+use mimisbrunnr_index::{ChunkIndex, ForwardIndex, PostingsArea, TermIndex};
 use mimisbrunnr_meta::{BackpointerTable, LocationTable, ObjectTable};
 
 /// Per-index slot offsets within the index zone: twelve
@@ -87,7 +87,7 @@ pub(crate) const TERM_DICTIONARY_REGION_OFFSET: u64 = 256 * 1024;
 /// See [`CHUNK_INDEX_REGION_OFFSET`].
 pub(crate) const FORWARD_INDEX_REGION_OFFSET: u64 = 512 * 1024;
 /// See [`CHUNK_INDEX_REGION_OFFSET`].
-pub(crate) const TAG_INDEX_REGION_OFFSET: u64 = 768 * 1024;
+pub(crate) const POSTINGS_ROOT_REGION_OFFSET: u64 = 768 * 1024;
 /// See [`CHUNK_INDEX_REGION_OFFSET`].
 pub(crate) const TERM_TABLE_REGION_OFFSET: u64 = 1024 * 1024;
 /// See [`CHUNK_INDEX_REGION_OFFSET`].
@@ -106,14 +106,26 @@ pub(crate) const BUCKET_ALLOC_REGION_OFFSET: u64 = 2560 * 1024;
 pub(crate) const FREESPACE_LRU_REGION_OFFSET: u64 = 2816 * 1024;
 /// See [`CHUNK_INDEX_REGION_OFFSET`]. Follows the twelve regions at 3.0 MiB.
 pub(crate) const LEGACY_CBOR_BLOB_OFFSET: u64 = 3072 * 1024;
-/// TagIndex per-tag `TagBitmapPage` chains live in this area.
-/// Sits after the legacy CBOR blob (which is sized for up to ~1 MiB of
-/// Unix-view / oplog / subscriptions metadata); each 4 KiB slot here
-/// holds one bitmap-page chain link. Sized to [`TAG_BITMAP_AREA_PAGES`]
-/// pages (4 MiB) — comfortably more than smoke-test workloads need.
-pub(crate) const TAG_BITMAP_AREA_OFFSET: u64 = 4 * 1024 * 1024;
-/// Number of 4 KiB `TagBitmapPage` slots in the tag bitmap area.
-pub(crate) const TAG_BITMAP_AREA_PAGES: usize = 1024;
+/// The postings tree's leaf regions (INDEX-DESIGN§3.1), after the legacy CBOR
+/// blob. TODO(ENGINE3): regions the tree allocates, not a fixed area.
+pub(crate) const POSTINGS_LEAF_AREA_OFFSET: u64 = 4 * 1024 * 1024;
+/// Number of 256 KiB leaf regions in the postings leaf area (4 MiB).
+pub(crate) const POSTINGS_LEAF_AREA_REGIONS: usize = 16;
+
+/// Where the postings tree lives: its root at `postings_root`, its leaves in
+/// the fixed leaf area.
+fn postings_area(
+    addressing: DiskAddressing,
+    zone_offset: u64,
+    root: &mimisbrunnr_storage::RootPointer,
+) -> Result<PostingsArea, EngineError> {
+    Ok(PostingsArea {
+        addressing,
+        root_offset: block_ref_offset(root.postings_root, addressing)?,
+        leaf_area_offset: zone_offset + POSTINGS_LEAF_AREA_OFFSET,
+        leaf_area_regions: POSTINGS_LEAF_AREA_REGIONS,
+    })
+}
 /// ForwardIndex per-object `ForwardOverflowRegion` chains
 /// live in this area. Sits after the tag bitmap area. Each slot holds
 /// one 256 KiB `ForwardOverflowRegion`, chained via the trailing
@@ -170,7 +182,7 @@ fn seed_root_pointer(
     root.chunk_index_root = root_ref_for(addressing, zone_offset, CHUNK_INDEX_REGION_OFFSET)?;
     root.term_dictionary_root = root_ref_for(addressing, zone_offset, TERM_DICTIONARY_REGION_OFFSET)?;
     root.forward_index_root = root_ref_for(addressing, zone_offset, FORWARD_INDEX_REGION_OFFSET)?;
-    root.tag_index_root = root_ref_for(addressing, zone_offset, TAG_INDEX_REGION_OFFSET)?;
+    root.postings_root = root_ref_for(addressing, zone_offset, POSTINGS_ROOT_REGION_OFFSET)?;
     root.term_table_root = root_ref_for(addressing, zone_offset, TERM_TABLE_REGION_OFFSET)?;
     root.object_table_root = root_ref_for(addressing, zone_offset, OBJECT_TABLE_REGION_OFFSET)?;
     root.location_table_root = root_ref_for(addressing, zone_offset, LOCATION_TABLE_REGION_OFFSET)?;
@@ -538,6 +550,7 @@ impl DiskEngine {
                 dev,
                 block_ref_offset(active.term_dictionary_root, addressing)?,
                 block_ref_offset(active.term_table_root, addressing)?,
+                postings_area(addressing, zone_offset, &active)?,
             )
             .map_err(EngineError::from)?;
         self.engine
@@ -549,19 +562,6 @@ impl DiskEngine {
                 zone_offset + FORWARD_OVERFLOW_AREA_OFFSET,
                 FORWARD_OVERFLOW_AREA_REGIONS,
                 &self.engine.terms,
-            )
-            .map_err(EngineError::from)?;
-        // TagIndex needs a bitmap-area reservation in addition to the
-        // directory region. The bitmap area is fixed at
-        // `zone_offset + TAG_BITMAP_AREA_OFFSET` until ENGINE4.
-        self.engine
-            .tag_index
-            .flush_to_region(
-                dev,
-                addressing,
-                block_ref_offset(active.tag_index_root, addressing)?,
-                zone_offset + TAG_BITMAP_AREA_OFFSET,
-                TAG_BITMAP_AREA_PAGES,
             )
             .map_err(EngineError::from)?;
         self.engine
@@ -831,7 +831,7 @@ impl DiskEngine {
         EngineStatus {
             pool: self.pool.status(),
             object_count: self.engine.object_count(),
-            tag_count: self.engine.tag_index.tag_count(),
+            tag_count: self.engine.terms.tag_count(),
             term_count: self.engine.terms.term_count(),
             chunk_count: self.engine.chunk_index.chunk_count(),
             forward_objects: self.engine.forward_index.object_count(),
@@ -1131,6 +1131,7 @@ fn load_all_regions<D: BlockDevice>(
             device,
             offset(root.term_dictionary_root)?,
             offset(root.term_table_root)?,
+            postings_area(addressing, zone_offset, &root)?,
             root.next_term_id,
         )?
     };
@@ -1138,11 +1139,6 @@ fn load_all_regions<D: BlockDevice>(
         ForwardIndex::default()
     } else {
         ForwardIndex::load_from_region(device, addressing, offset(root.forward_index_root)?, &engine.terms)?
-    };
-    engine.tag_index = if root.tag_index_root.is_null() {
-        TagIndex::default()
-    } else {
-        TagIndex::load_from_region(device, addressing, offset(root.tag_index_root)?)?
     };
     engine.object_table = if root.object_table_root.is_null() {
         ObjectTable::default()

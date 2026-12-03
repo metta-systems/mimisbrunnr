@@ -25,13 +25,12 @@ pub const BLOCK_FLAG_CONTINUATION: u32 = 1 << 1;
 // =====================================================================
 
 // BlockKind (BlockHeader.kind, magic = "MIMR"): the legacy 4 KiB blocks, not in the
-// FORMAT-DESIGN§1.3 tables; mirrors crates/storage BlockKind, contiguous from 0.
+// FORMAT-DESIGN§1.3 tables; mirrors crates/storage BlockKind (retired kinds leave gaps).
 // Filesystem identity, on-disk geometry, and pool composition
 pub const BLOCK_KIND_SUPERBLOCK:        u16 = 0;
 pub const BLOCK_KIND_ZONE_MAP:          u16 = 1;
 pub const BLOCK_KIND_POOL_STATE_ROOT:   u16 = 2;
 // Tag-store pages
-pub const BLOCK_KIND_TAG_BITMAP_PAGE:   u16 = 3;
 pub const BLOCK_KIND_SEQUENCE_PAGE:     u16 = 4;   // INDEX-DESIGN§3.3 OrderedStore page
 pub const BLOCK_KIND_RANKED_PAGE:       u16 = 5;   // INDEX-DESIGN§3.3 RankedStore page
 // Per-object metadata overflow
@@ -144,28 +143,18 @@ const _: () = assert!(LEAF_ENTRY_SPILL_FLAG & LEAF_ENTRY_TOTAL_MASK == 0);
 //                    spill mode is the unambiguous tombstone.
 //   Range (INDEX-DESIGN§4.2):    leaf BlockRef value zeroed (disk_id = sector = bucket_no =
 //                    generation = 0) — never a valid bitmap pointer.
-//   TagDirectory (INDEX-DESIGN§3.1): TagIndexLeafEntry.store_kind == STORE_KIND_WHITEOUT
-//                    with store_root zeroed.
+//   Postings (INDEX-DESIGN§3.2): ContainerHead.kind == CONTAINER_WHITEOUT, no payload.
 //   Ontology, Subscriptions (ONTOLOGY-DESIGN§1, SUBSCRIPTIONS-DESIGN§1): CBOR null (0xF6) at the value
 //                    position, in place of the usual record.
 //   ObjectHistory, LocationHistory (SNAPSHOTS-DESIGN§1.2): a 1-byte discriminator precedes
 //                    the shadowed record; 0xFF == KEY_TYPE_WHITEOUT means
 //                    whiteout, otherwise the record follows.
 pub const FORWARD_WHITEOUT_HEADER:  u16 = LEAF_ENTRY_SPILL_FLAG;            // total = 0, spill set
-pub const STORE_KIND_WHITEOUT:      u8  = 0xFF;                             // INDEX-DESIGN§3.1 TagDirectory
 pub const CBOR_NULL_BYTE:           u8  = 0xF6;                             // ONTOLOGY-DESIGN§1, SUBSCRIPTIONS-DESIGN§1
 pub const KEY_TYPE_WHITEOUT:        u8  = 0xFF;                             // SNAPSHOTS-DESIGN§1.2 history sidecars
 // Forward whiteout: header has the spill bit set with total = 0.
 const _: () = assert!(FORWARD_WHITEOUT_HEADER & LEAF_ENTRY_TOTAL_MASK == 0);
 const _: () = assert!(FORWARD_WHITEOUT_HEADER & LEAF_ENTRY_SPILL_FLAG != 0);
-// STORE_KIND_WHITEOUT must not collide with a real store_kind (Simple,
-// Ordered, Ranked are 0/1/2 by INDEX-DESIGN§3.3 prose; reserve 0xFF).
-pub const STORE_KIND_SIMPLE:  u8 = 0;
-pub const STORE_KIND_ORDERED: u8 = 1;
-pub const STORE_KIND_RANKED:  u8 = 2;
-const _: () = assert!(STORE_KIND_WHITEOUT != STORE_KIND_SIMPLE);
-const _: () = assert!(STORE_KIND_WHITEOUT != STORE_KIND_ORDERED);
-const _: () = assert!(STORE_KIND_WHITEOUT != STORE_KIND_RANKED);
 
 // SnapshotNode.flags
 pub const SNAPSHOT_FLAG_LEAF:    u8 = 1 << 0;
@@ -420,7 +409,7 @@ pub struct RootPointer {
     pub location_table_root: BlockRef,
     pub location_history_root: BlockRef,
     pub forward_index_root: BlockRef,
-    pub tag_index_root: BlockRef,
+    pub postings_root: BlockRef,
     pub term_dictionary_root: BlockRef,
     pub term_table_root: BlockRef,
     pub chunk_index_root: BlockRef,
@@ -728,33 +717,24 @@ pub struct PackedAssertion {
 const _: () = assert!(size_of::<PackedAssertion>() == 16);
 
 // =====================================================================
-// INDEX-DESIGN§3.1 TagIndexLeafEntry — 48 B
-// Snapshot-aware (SNAPSHOTS-DESIGN§1.2): key is (tag_id, snapshot). Fields ordered so every
-// multi-byte field lands at its natural alignment. The hot key+pointer set
-// (store_root through store_kind) all fits within [0..48], a single 64-byte
-// cache line.
+// INDEX-DESIGN§3.2 ContainerHead — 8 B, then an 8-aligned payload
 // =====================================================================
 #[repr(C)]
-pub struct TagIndexLeafEntry {
-    pub last_modify_lsn: u64,    //  8 @  0   (8-aligned)
-    pub store_root: BlockRef,    // 16 @  8   (4-aligned BlockRef at an 8-aligned offset)
-    pub tag_id: u32,             //  4 @ 24   sort key
-    pub snapshot: u32,           //  4 @ 28   sort key (suffix); SNAPSHOTS-DESIGN§1.2
-    pub cardinality: u32,        //  4 @ 32
-    pub generation: u32,         //  4 @ 36
-    pub store_kind: u8,          //  1 @ 40
-    pub _pad: [u8; 7],           //  7 @ 41
-                                 // 48 total, struct alignment = 8
+pub struct ContainerHead {
+    pub kind: u8,                               // [0..1]  CONTAINER_*
+    pub _pad: u8,                               // [1..2]
+    pub entries_m1: u16,                        // [2..4]
+    pub cardinality: u32,                       // [4..8]
 }
-const _: () = assert!(size_of::<TagIndexLeafEntry>() == 48);
-const _: () = assert!(std::mem::align_of::<TagIndexLeafEntry>() == 8);
-
-// SNAPSHOTS-DESIGN§1.2 — TagIndexLeafEntry gained 4 bytes of `snapshot` field; with
-// 8-byte struct alignment the on-disk size grew from 40 → 48 (4 B field
-// + 4 B trailing alignment pad). The snapshot field is at offset 28
-// (immediately after the tag_id sort key).
-const _: () = assert!(std::mem::offset_of!(TagIndexLeafEntry, snapshot) == 28);
-const _: () = assert!(std::mem::offset_of!(TagIndexLeafEntry, tag_id) == 24);
+const _: () = assert!(size_of::<ContainerHead>() == 8);
+const _: () = assert!(std::mem::offset_of!(ContainerHead, entries_m1) == 2);
+const _: () = assert!(std::mem::offset_of!(ContainerHead, cardinality) == 4);
+pub const CONTAINER_ARRAY: u8 = 0;
+pub const CONTAINER_BITMAP: u8 = 1;
+pub const CONTAINER_RUN: u8 = 2;
+pub const CONTAINER_WHITEOUT: u8 = 0xFF;
+// A bitmap payload is 1 024 words: one bit per id of a 65 536-id window.
+const _: () = assert!(1024 * 64 == 1 << 16);
 
 // =====================================================================
 // INDEX-DESIGN§4.1 DictEntry — 56 B, TermRecord head — 8 B

@@ -12,7 +12,7 @@
 //! Roaring bitmaps are 32-bit. We pack the *low 32 bits* of an
 //! [`ObjectId`]'s 48-bit local sequence into the bitmap. For workloads with
 //! up to ~33 M objects on a single node this is unambiguous;
-//! [`mimisbrunnr-index`]'s `TagStore` uses the same convention. Cluster /
+//! [`mimisbrunnr-index`]'s `TermIndex` query helpers use the same convention. Cluster /
 //! large-pool support requires either a wider bitmap or sharding by a
 //! high-order key — see the TODO below.
 //!

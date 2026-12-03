@@ -235,7 +235,7 @@ pub fn build_snapshot(engine: &DiskEngine) -> PoolSnapshot {
         .collect();
 
     let total_objects = engine.engine.object_count();
-    let total_tags = engine.engine.tag_index.tag_count();
+    let total_tags = engine.engine.terms.tag_count();
 
     PoolSnapshot {
         pool_config,
@@ -328,7 +328,7 @@ fn root_pointer_view(rp: &RootPointer) -> RootPointerView {
         ("location_table_root", fmt(&rp.location_table_root)),
         ("location_history_root", fmt(&rp.location_history_root)),
         ("forward_index_root", fmt(&rp.forward_index_root)),
-        ("tag_index_root", fmt(&rp.tag_index_root)),
+        ("postings_root", fmt(&rp.postings_root)),
         ("term_dictionary_root", fmt(&rp.term_dictionary_root)),
         ("term_table_root", fmt(&rp.term_table_root)),
         ("chunk_index_root", fmt(&rp.chunk_index_root)),
@@ -351,10 +351,11 @@ fn root_pointer_view(rp: &RootPointer) -> RootPointerView {
 fn collect_tags(engine: &DiskEngine) -> Vec<TagSnapshot> {
     let dag = &engine.engine.ontology.dag;
     let mut tags: Vec<TagSnapshot> = Vec::new();
-    for (tag_id, store) in engine.engine.tag_index.iter() {
-        let bitmap = store.members();
-        let count = bitmap.len() as u32;
-        let preview: Vec<u64> = bitmap.iter().take(8).map(u64::from).collect();
+    for tag in engine.engine.terms.tags() {
+        let tag_id = &tag;
+        let objects = engine.engine.terms.tag_objects(tag).cloned().unwrap_or_default();
+        let count = objects.len() as u32;
+        let preview: Vec<u64> = objects.iter().take(8).collect();
         let def = engine.engine.ontology.tags.get(tag_id);
         let (name, semantics) = match def {
             Some(d) => (d.name.clone(), semantics_label(&d.semantics)),
@@ -371,7 +372,7 @@ fn collect_tags(engine: &DiskEngine) -> Vec<TagSnapshot> {
     // Also include tags that exist in the ontology but have empty bitmaps,
     // so the Ontology tab matches the tag-index tab counts.
     for tag_id in dag.tags() {
-        if engine.engine.tag_index.get(tag_id).is_none() {
+        if engine.engine.terms.tag_objects(tag_id).is_none_or(|objects| objects.is_empty()) {
             let def = engine.engine.ontology.tags.get(&tag_id);
             let (name, semantics) = match def {
                 Some(d) => (d.name.clone(), semantics_label(&d.semantics)),

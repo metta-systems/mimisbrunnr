@@ -93,7 +93,7 @@ impl<'a> SqlEngine<'a> {
 
 #[cfg(test)]
 mod tests {
-    use mimisbrunnr_index::{ForwardIndex, TagIndex, TermIndex};
+    use mimisbrunnr_index::{ForwardIndex, TermIndex};
     use mimisbrunnr_ontology::{OntologyModule, OntologyState};
     use mimisbrunnr_query::QueryExecutor;
     use mimisbrunnr_types::{ObjectId, TagDefinition, TagId, TagSemantics, Value};
@@ -128,9 +128,17 @@ mod tests {
         ObjectId::from_parts(0, local)
     }
 
+    /// Term postings as the tests fill them.
+    struct Terms(TermIndex);
+
+    impl Terms {
+        fn add_member(&mut self, tag: TagId, object: ObjectId) {
+            self.0.add_tag_member(tag, object);
+        }
+    }
+
     struct Fixture {
-        tag: TagIndex,
-        terms: TermIndex,
+        tag: Terms,
         fwd: ForwardIndex,
         ont: OntologyState,
     }
@@ -138,21 +146,20 @@ mod tests {
     impl Fixture {
         fn new(tag_names: &[&str]) -> Self {
             Self {
-                tag: TagIndex::new(),
-                terms: TermIndex::new(),
+                tag: Terms(TermIndex::new()),
                 fwd: ForwardIndex::new(),
                 ont: ontology_with(tag_names),
             }
         }
 
         fn engine(&self) -> SqlEngine<'_> {
-            let executor = QueryExecutor::new(&self.tag, &self.terms, &self.fwd, &self.ont);
+            let executor = QueryExecutor::new(&self.tag.0, &self.fwd, &self.ont);
             SqlEngine::new(executor, &self.ont)
         }
 
         fn set(&mut self, key: TagId, value: Value, local: u64) {
-            let term_id = self.terms.intern(key, &value).unwrap();
-            self.terms.add_posting(term_id, oid(local)).unwrap();
+            let term_id = self.tag.0.intern(key, &value).unwrap();
+            self.tag.0.add_posting(term_id, oid(local)).unwrap();
         }
     }
 

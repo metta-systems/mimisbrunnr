@@ -47,22 +47,6 @@ pub enum IndexError {
     #[error("storage error: {0}")]
     Storage(#[from] StorageError),
 
-    /// Flush attempted on a `TagStore` variant whose native on-disk shape
-    /// (INDEX-DESIGN§3.3 OrderedStore / RankedStore root blocks) isn't implemented
-    /// yet. Only Simple persists; INDEX2 / INDEX3 will lift this.
-    #[error("tag store kind {0} is not yet supported by the native flush path")]
-    UnsupportedStoreKind(u8),
-
-    /// A tag's membership bitmap holds > 2³² entries and can't fit the
-    /// 32-bit `cardinality` slot in `TagIndexLeafEntry` (INDEX-DESIGN§3.1).
-    #[error("tag cardinality {0} exceeds u32::MAX")]
-    CardinalityOverflow(u64),
-
-    /// Tag-bitmap-page chain ran beyond the bitmap-area cap (smoke-test
-    /// scale: 1 024 pages in the fixed tag bitmap area).
-    #[error("tag bitmap area exhausted: needed page slot {needed}, cap {cap}")]
-    BitmapAreaExhausted { needed: usize, cap: usize },
-
     /// A `ForwardOverflow` chain (INDEX-DESIGN§2.2) terminated unexpectedly — either
     /// `next_page` was zeroed mid-chain or a region's `payload_used`
     /// disagreed with the leaf entry's `total` slot.
@@ -92,6 +76,14 @@ pub enum IndexError {
     /// A term table record is not one this build reads.
     #[error("corrupt term record: {0}")]
     CorruptTermRecord(&'static str),
+
+    /// A postings container is malformed (INDEX-DESIGN§3.2).
+    #[error("corrupt postings container: {0}")]
+    CorruptContainer(&'static str),
+
+    /// The postings tree needs more leaves than its area holds (fixed area until ENGINE3).
+    #[error("postings area exhausted: needed {needed} leaves, cap {cap}")]
+    PostingsAreaExhausted { needed: usize, cap: usize },
 
     /// A stored value failed to decode.
     #[error("value: {0}")]

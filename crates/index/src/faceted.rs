@@ -11,7 +11,7 @@ use {
     serde::{Deserialize, Serialize},
 };
 
-use crate::tag_index::TagIndex;
+use crate::terms::TermIndex;
 
 /// One row returned by [`FacetedExplorer::facets_for`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,7 +22,7 @@ pub struct FacetCount {
     pub count: u64,
 }
 
-/// Faceted-exploration helper. Currently a thin wrapper over [`TagIndex`];
+/// Faceted-exploration helper. Currently a thin wrapper over [`TermIndex`]'s tag terms;
 /// we keep it as a distinct type so the API stays stable as we add an LRU
 /// cache (SPECIFICATION-DESIGN§5.6 mentions one).
 #[derive(Debug, Default, Clone, Copy)]
@@ -32,17 +32,12 @@ impl FacetedExplorer {
     /// Return one [`FacetCount`] per tag whose bitmap has a non-empty
     /// intersection with `selection`. Sorted by descending count, then
     /// ascending tag id (deterministic order for stable rendering).
-    pub fn facets_for(idx: &TagIndex, selection: &RoaringBitmap) -> Vec<FacetCount> {
-        let mut out: Vec<FacetCount> = idx
-            .iter()
-            .filter_map(|(tag, store)| {
-                let inter = selection & store.members();
-                let count = inter.len();
-                if count == 0 {
-                    None
-                } else {
-                    Some(FacetCount { tag: *tag, count })
-                }
+    pub fn facets_for(terms: &TermIndex, selection: &RoaringBitmap) -> Vec<FacetCount> {
+        let mut out: Vec<FacetCount> = terms
+            .tags()
+            .filter_map(|tag| {
+                let count = (selection & terms.tag_members(tag)).len();
+                (count != 0).then_some(FacetCount { tag, count })
             })
             .collect();
         out.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.tag.cmp(&b.tag)));
@@ -61,9 +56,26 @@ mod tests {
         TagId::new(id)
     }
 
+    /// Tag terms, as the tests below fill them.
+    #[derive(Default)]
+    struct Tags(TermIndex);
+
+    impl Tags {
+        fn add_member(&mut self, tag: TagId, object: ObjectId) {
+            self.0.add_tag_member(tag, object);
+        }
+    }
+
+    impl core::ops::Deref for Tags {
+        type Target = TermIndex;
+        fn deref(&self) -> &TermIndex {
+            &self.0
+        }
+    }
+
     #[test]
     fn facets_for_overlapping_tags() {
-        let mut idx = TagIndex::new();
+        let mut idx = Tags::default();
         // electronics: {1, 2, 3, 4}
         for i in 1..=4u64 {
             idx.add_member(t(1), oid(i));
@@ -92,7 +104,7 @@ mod tests {
 
     #[test]
     fn facets_for_empty_selection() {
-        let mut idx = TagIndex::new();
+        let mut idx = Tags::default();
         idx.add_member(t(1), oid(1));
         let selection = RoaringBitmap::new();
         let facets = FacetedExplorer::facets_for(&idx, &selection);
@@ -101,7 +113,7 @@ mod tests {
 
     #[test]
     fn facets_sorted_by_descending_count() {
-        let mut idx = TagIndex::new();
+        let mut idx = Tags::default();
         // tag 1: {1, 2, 3, 4, 5}
         for i in 1..=5u64 {
             idx.add_member(t(1), oid(i));

@@ -2,7 +2,7 @@
 
 Design: [snapshots-design.md](snapshots-design.md) · Decisions: [snapshots-decisions.md](snapshots-decisions.md) · Order: [operations-plan.md](operations-plan.md)
 
-Prerequisites for the whole scope: [ENGINE3](engine-implementation-plan.md), [METADATA1](metadata-implementation-plan.md), [INDEX13](index-implementation-plan.md), [BLOB2](blob-implementation-plan.md).
+Prerequisites for the whole scope: [ENGINE3](engine-implementation-plan.md), [METADATA1](metadata-implementation-plan.md), [BLOB2](blob-implementation-plan.md).
 
 - [ ] **SNAPSHOT1 — Snapshot tree.** `SnapshotNode`, ancestor bitmap and skiplist, labels as the value tail (SNAPSHOTS-DESIGN§1.1). Acceptance: a labelled snapshot's label round-trips; ancestry checks agree with a parent walk for 1 000 random pairs.
 - [ ] **SNAPSHOT2 — Snapshot-aware key positions.** Thread the snapshot id through every snapshot-aware tree (SNAPSHOTS-DESIGN§1.2).

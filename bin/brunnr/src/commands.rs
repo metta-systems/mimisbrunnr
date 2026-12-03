@@ -405,7 +405,6 @@ pub fn cmd_mount(
     let leaked: &'static DiskEngine = Box::leak(Box::new(de));
 
     let tag_vfs: TagVfs<'static> = TagVfs::new(
-        &leaked.engine.tag_index,
         &leaked.engine.terms,
         &leaked.engine.forward_index,
         &leaked.engine.ontology,
@@ -827,7 +826,6 @@ mod tests {
         // filesystem can be assembled from the engine without going through
         // `fuser::mount2`.
         let tag_vfs = TagVfs::new(
-            &de.engine.tag_index,
             &de.engine.terms,
             &de.engine.forward_index,
             &de.engine.ontology,

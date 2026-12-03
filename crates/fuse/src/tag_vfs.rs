@@ -16,7 +16,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex;
 
 use log::trace;
-use mimisbrunnr_index::{ForwardIndex, TagIndex, TermIndex};
+use mimisbrunnr_index::{ForwardIndex, TermIndex};
 use mimisbrunnr_ontology::OntologyState;
 use mimisbrunnr_types::{ObjectId, TagId};
 use mimisbrunnr_unix::PathProjection;
@@ -34,11 +34,8 @@ use crate::inode::{INODE_FIRST_DYNAMIC, INODE_PATHS_ROOT, INODE_ROOT, INODE_TAGS
 /// latter is `Mutex`-guarded so the FUSE adapter can call us behind its
 /// `&self` methods.
 pub struct TagVfs<'a> {
-    /// Tag inverted index — primary source for `HasTag`, faceted refinement.
-    pub tag_index: &'a TagIndex,
-    /// Term dictionary (kept for parity; not used yet but listed
-    /// in the spec so the engine can reuse the same handle when it adds
-    /// attribute-driven views).
+    /// Term dictionary and postings — tag terms drive the `/tags` view and
+    /// faceted refinement.
     pub terms: &'a TermIndex,
     /// Forward index (kept for parity with the engine's handles).
     pub forward_index: &'a ForwardIndex,
@@ -57,7 +54,6 @@ impl<'a> TagVfs<'a> {
     /// Build a new VFS over the given engine handles. Initialises the three
     /// well-known inodes (root, `/tags`, `/paths`).
     pub fn new(
-        tag_index: &'a TagIndex,
         terms: &'a TermIndex,
         forward_index: &'a ForwardIndex,
         ontology: &'a OntologyState,
@@ -96,7 +92,6 @@ impl<'a> TagVfs<'a> {
         lookup_index.insert((INODE_ROOT, "paths".into()), INODE_PATHS_ROOT);
 
         Self {
-            tag_index,
             terms,
             forward_index,
             ontology,
@@ -235,7 +230,7 @@ impl<'a> TagVfs<'a> {
 
     fn derive_child_under_tags_root(&self, name: &str) -> Option<VfsEntryKind> {
         let tag_id = *self.ontology.names.get(name)?;
-        let bm = self.tag_index.query_simple(tag_id)?;
+        let bm = self.tag_bitmap(tag_id)?;
         if bm.is_empty() {
             return None;
         }
@@ -253,7 +248,7 @@ impl<'a> TagVfs<'a> {
         if let Some(&tag_id) = self.ontology.names.get(name) {
             if !current_tags.contains(&tag_id) {
                 let current_bm = self.intersect(current_tags);
-                let candidate_bm = self.tag_index.query_simple(tag_id)?;
+                let candidate_bm = self.tag_bitmap(tag_id)?;
                 let refined = &current_bm & candidate_bm;
                 if !refined.is_empty() {
                     let mut next = current_tags.clone();
@@ -321,7 +316,7 @@ impl<'a> TagVfs<'a> {
             .ontology
             .display_names()
             .filter_map(|(name, tag)| {
-                let bm = self.tag_index.query_simple(tag)?;
+                let bm = self.tag_bitmap(tag)?;
                 if bm.is_empty() {
                     None
                 } else {
@@ -365,7 +360,7 @@ impl<'a> TagVfs<'a> {
                 if current_tags.contains(&tag) {
                     return None;
                 }
-                let bm = self.tag_index.query_simple(tag)?;
+                let bm = self.tag_bitmap(tag)?;
                 let refined = &current_bm & bm;
                 if refined.is_empty() {
                     None
@@ -503,9 +498,16 @@ impl<'a> TagVfs<'a> {
     // bitmap helper
     // ----------------------------------------------------------------------
 
+    /// AND of the tags' postings; empty when there are none.
     fn intersect(&self, tags: &BTreeSet<TagId>) -> RoaringBitmap {
-        let v: Vec<TagId> = tags.iter().copied().collect();
-        self.tag_index.intersect(&v)
+        let mut bitmaps = tags.iter().map(|tag| self.terms.tag_members(*tag));
+        let first = bitmaps.next().unwrap_or_default();
+        bitmaps.fold(first, |acc, bitmap| acc & bitmap)
+    }
+
+    /// A tag's postings, if it has a dictionary entry.
+    fn tag_bitmap(&self, tag: TagId) -> Option<RoaringBitmap> {
+        self.terms.tag_objects(tag).map(|_| self.terms.tag_members(tag))
     }
 }
 
@@ -526,7 +528,7 @@ fn low32_of(oid: ObjectId) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use mimisbrunnr_index::{ForwardIndex, TagIndex, TermIndex};
+    use mimisbrunnr_index::{ForwardIndex, TermIndex};
     use mimisbrunnr_ontology::{OntologyModule, OntologyState};
     use mimisbrunnr_types::{ObjectId, TagDefinition, TagId, TagSemantics};
 
@@ -553,13 +555,7 @@ mod tests {
     /// - 1000: electronic, stationary
     /// - 9999: archive
     /// - 7000: discontinued, electronic, stationary
-    fn build_state() -> (
-        OntologyState,
-        TagIndex,
-        TermIndex,
-        ForwardIndex,
-        PathProjection,
-    ) {
+    fn build_state() -> (OntologyState, TermIndex, ForwardIndex, PathProjection) {
         let mut state = OntologyState::new();
         let module = OntologyModule {
             id: "test".into(),
@@ -583,31 +579,25 @@ mod tests {
         let discontinued = state.names["discontinued"];
         let archive = state.names["archive"];
 
-        let mut tag_index = TagIndex::new();
+        let mut tag_index = TermIndex::new();
         for o in [4242u64, 4789] {
-            tag_index.add_member(electronic, oid(o));
-            tag_index.add_member(portable, oid(o));
+            tag_index.add_tag_member(electronic, oid(o));
+            tag_index.add_tag_member(portable, oid(o));
         }
-        tag_index.add_member(electronic, oid(1000));
-        tag_index.add_member(stationary, oid(1000));
-        tag_index.add_member(archive, oid(9999));
-        tag_index.add_member(discontinued, oid(7000));
-        tag_index.add_member(electronic, oid(7000));
-        tag_index.add_member(stationary, oid(7000));
+        tag_index.add_tag_member(electronic, oid(1000));
+        tag_index.add_tag_member(stationary, oid(1000));
+        tag_index.add_tag_member(archive, oid(9999));
+        tag_index.add_tag_member(discontinued, oid(7000));
+        tag_index.add_tag_member(electronic, oid(7000));
+        tag_index.add_tag_member(stationary, oid(7000));
 
-        (
-            state,
-            tag_index,
-            TermIndex::default(),
-            ForwardIndex::default(),
-            PathProjection::new(),
-        )
+        (state, tag_index, ForwardIndex::default(), PathProjection::new())
     }
 
     #[test]
     fn well_known_inodes_exist() {
-        let (state, tag_index, kv_index, forward_index, ctx) = build_state();
-        let vfs = TagVfs::new(&tag_index, &kv_index, &forward_index, &state, &ctx);
+        let (state, tag_index, forward_index, ctx) = build_state();
+        let vfs = TagVfs::new(&tag_index, &forward_index, &state, &ctx);
         assert!(vfs.entry(INODE_ROOT).is_some());
         assert!(vfs.entry(INODE_TAGS_ROOT).is_some());
         assert!(vfs.entry(INODE_PATHS_ROOT).is_some());
@@ -615,8 +605,8 @@ mod tests {
 
     #[test]
     fn lookup_root_tags_returns_tags_root() {
-        let (state, tag_index, kv_index, forward_index, ctx) = build_state();
-        let vfs = TagVfs::new(&tag_index, &kv_index, &forward_index, &state, &ctx);
+        let (state, tag_index, forward_index, ctx) = build_state();
+        let vfs = TagVfs::new(&tag_index, &forward_index, &state, &ctx);
         let entry = vfs.lookup(INODE_ROOT, "tags").unwrap();
         assert_eq!(entry.inode, INODE_TAGS_ROOT);
         assert!(matches!(entry.kind, VfsEntryKind::TagsRoot));
@@ -624,16 +614,16 @@ mod tests {
 
     #[test]
     fn lookup_root_paths_returns_paths_root() {
-        let (state, tag_index, kv_index, forward_index, ctx) = build_state();
-        let vfs = TagVfs::new(&tag_index, &kv_index, &forward_index, &state, &ctx);
+        let (state, tag_index, forward_index, ctx) = build_state();
+        let vfs = TagVfs::new(&tag_index, &forward_index, &state, &ctx);
         let entry = vfs.lookup(INODE_ROOT, "paths").unwrap();
         assert_eq!(entry.inode, INODE_PATHS_ROOT);
     }
 
     #[test]
     fn tags_root_lookup_allocates_stable_inode() {
-        let (state, tag_index, kv_index, forward_index, ctx) = build_state();
-        let vfs = TagVfs::new(&tag_index, &kv_index, &forward_index, &state, &ctx);
+        let (state, tag_index, forward_index, ctx) = build_state();
+        let vfs = TagVfs::new(&tag_index, &forward_index, &state, &ctx);
         let first = vfs.lookup(INODE_TAGS_ROOT, "electronic").unwrap();
         let again = vfs.lookup(INODE_TAGS_ROOT, "electronic").unwrap();
         assert_eq!(first.inode, again.inode);
@@ -642,8 +632,8 @@ mod tests {
 
     #[test]
     fn tags_root_readdir_lists_populated_tags_lex_sorted() {
-        let (state, tag_index, kv_index, forward_index, ctx) = build_state();
-        let vfs = TagVfs::new(&tag_index, &kv_index, &forward_index, &state, &ctx);
+        let (state, tag_index, forward_index, ctx) = build_state();
+        let vfs = TagVfs::new(&tag_index, &forward_index, &state, &ctx);
         let listing = vfs.readdir(INODE_TAGS_ROOT);
         let names: Vec<&str> = listing.iter().map(|(n, _)| n.as_str()).collect();
         // All five tags have non-empty bitmaps, sorted alphabetically.
@@ -655,8 +645,8 @@ mod tests {
 
     #[test]
     fn faceted_refinement_under_tag_dir() {
-        let (state, tag_index, kv_index, forward_index, ctx) = build_state();
-        let vfs = TagVfs::new(&tag_index, &kv_index, &forward_index, &state, &ctx);
+        let (state, tag_index, forward_index, ctx) = build_state();
+        let vfs = TagVfs::new(&tag_index, &forward_index, &state, &ctx);
         let electronic = vfs.lookup(INODE_TAGS_ROOT, "electronic").unwrap();
         let listing = vfs.readdir(electronic.inode);
         let names: Vec<&str> = listing.iter().map(|(n, _)| n.as_str()).collect();
@@ -676,8 +666,8 @@ mod tests {
     fn faceted_refinement_drops_empty_facet() {
         // Under /tags/electronic/portable, `discontinued` should not appear
         // because portable ∩ electronic ∩ discontinued = ∅.
-        let (state, tag_index, kv_index, forward_index, ctx) = build_state();
-        let vfs = TagVfs::new(&tag_index, &kv_index, &forward_index, &state, &ctx);
+        let (state, tag_index, forward_index, ctx) = build_state();
+        let vfs = TagVfs::new(&tag_index, &forward_index, &state, &ctx);
         let electronic = vfs.lookup(INODE_TAGS_ROOT, "electronic").unwrap();
         let portable = vfs.lookup(electronic.inode, "portable").unwrap();
         let listing = vfs.readdir(portable.inode);
@@ -691,8 +681,8 @@ mod tests {
 
     #[test]
     fn lookup_object_under_tag_dir() {
-        let (state, tag_index, kv_index, forward_index, ctx) = build_state();
-        let vfs = TagVfs::new(&tag_index, &kv_index, &forward_index, &state, &ctx);
+        let (state, tag_index, forward_index, ctx) = build_state();
+        let vfs = TagVfs::new(&tag_index, &forward_index, &state, &ctx);
         let electronic = vfs.lookup(INODE_TAGS_ROOT, "electronic").unwrap();
         let obj = vfs.lookup(electronic.inode, "4242").unwrap();
         assert!(matches!(obj.kind, VfsEntryKind::TagObject { .. }));
@@ -700,8 +690,8 @@ mod tests {
 
     #[test]
     fn getattr_on_tag_object_is_regular_file() {
-        let (state, tag_index, kv_index, forward_index, ctx) = build_state();
-        let vfs = TagVfs::new(&tag_index, &kv_index, &forward_index, &state, &ctx);
+        let (state, tag_index, forward_index, ctx) = build_state();
+        let vfs = TagVfs::new(&tag_index, &forward_index, &state, &ctx);
         let electronic = vfs.lookup(INODE_TAGS_ROOT, "electronic").unwrap();
         let obj = vfs.lookup(electronic.inode, "4242").unwrap();
         let attr = vfs.getattr(obj.inode).unwrap();
@@ -714,8 +704,8 @@ mod tests {
 
     #[test]
     fn getattr_on_directories_reports_directory() {
-        let (state, tag_index, kv_index, forward_index, ctx) = build_state();
-        let vfs = TagVfs::new(&tag_index, &kv_index, &forward_index, &state, &ctx);
+        let (state, tag_index, forward_index, ctx) = build_state();
+        let vfs = TagVfs::new(&tag_index, &forward_index, &state, &ctx);
         for inode in [INODE_ROOT, INODE_TAGS_ROOT, INODE_PATHS_ROOT] {
             let attr = vfs.getattr(inode).unwrap();
             assert_eq!(attr.kind, crate::attr::VfsAttrKind::Directory);
@@ -724,8 +714,8 @@ mod tests {
 
     #[test]
     fn missing_tag_lookup_returns_none() {
-        let (state, tag_index, kv_index, forward_index, ctx) = build_state();
-        let vfs = TagVfs::new(&tag_index, &kv_index, &forward_index, &state, &ctx);
+        let (state, tag_index, forward_index, ctx) = build_state();
+        let vfs = TagVfs::new(&tag_index, &forward_index, &state, &ctx);
         assert!(vfs.lookup(INODE_TAGS_ROOT, "nonexistent").is_none());
     }
 
@@ -734,8 +724,8 @@ mod tests {
         // /tags/electronic/portable and /tags/portable/electronic resolve to
         // the same TagDir kind (BTreeSet semantics). Inodes will differ
         // because the cache keys on (parent, name), but the *kinds* match.
-        let (state, tag_index, kv_index, forward_index, ctx) = build_state();
-        let vfs = TagVfs::new(&tag_index, &kv_index, &forward_index, &state, &ctx);
+        let (state, tag_index, forward_index, ctx) = build_state();
+        let vfs = TagVfs::new(&tag_index, &forward_index, &state, &ctx);
 
         let e = vfs.lookup(INODE_TAGS_ROOT, "electronic").unwrap();
         let ep = vfs.lookup(e.inode, "portable").unwrap();
@@ -755,25 +745,18 @@ mod tests {
 
     // ----- /paths/ tests -----
 
-    fn build_state_with_paths() -> (OntologyState, TagIndex, TermIndex, ForwardIndex, PathProjection)
-    {
+    fn build_state_with_paths() -> (OntologyState, TermIndex, ForwardIndex, PathProjection) {
         let mut unix_paths = PathProjection::new();
         unix_paths.add(oid(100), "boot/vesper".into()).unwrap();
         unix_paths.add(oid(101), "boot/config.txt".into()).unwrap();
         unix_paths.add(oid(102), "etc/fstab".into()).unwrap();
-        (
-            OntologyState::new(),
-            TagIndex::default(),
-            TermIndex::default(),
-            ForwardIndex::default(),
-            unix_paths,
-        )
+        (OntologyState::new(), TermIndex::default(), ForwardIndex::default(), unix_paths)
     }
 
     #[test]
     fn paths_root_readdir_lists_first_level_entries() {
-        let (state, tag_index, kv_index, forward_index, unix_paths) = build_state_with_paths();
-        let vfs = TagVfs::new(&tag_index, &kv_index, &forward_index, &state, &unix_paths);
+        let (state, tag_index, forward_index, unix_paths) = build_state_with_paths();
+        let vfs = TagVfs::new(&tag_index, &forward_index, &state, &unix_paths);
         let listing = vfs.readdir(INODE_PATHS_ROOT);
         let names: Vec<&str> = listing.iter().map(|(n, _)| n.as_str()).collect();
         // boot and etc directories synthesised; no top-level files.
@@ -782,8 +765,8 @@ mod tests {
 
     #[test]
     fn paths_dir_lookup_resolves_file() {
-        let (state, tag_index, kv_index, forward_index, unix_paths) = build_state_with_paths();
-        let vfs = TagVfs::new(&tag_index, &kv_index, &forward_index, &state, &unix_paths);
+        let (state, tag_index, forward_index, unix_paths) = build_state_with_paths();
+        let vfs = TagVfs::new(&tag_index, &forward_index, &state, &unix_paths);
         let boot = vfs.lookup(INODE_PATHS_ROOT, "boot").unwrap();
         let vesper = vfs.lookup(boot.inode, "vesper").unwrap();
         match vesper.kind {
@@ -795,8 +778,8 @@ mod tests {
 
     #[test]
     fn paths_dir_readdir_subdir_lists_files() {
-        let (state, tag_index, kv_index, forward_index, unix_paths) = build_state_with_paths();
-        let vfs = TagVfs::new(&tag_index, &kv_index, &forward_index, &state, &unix_paths);
+        let (state, tag_index, forward_index, unix_paths) = build_state_with_paths();
+        let vfs = TagVfs::new(&tag_index, &forward_index, &state, &unix_paths);
         let boot = vfs.lookup(INODE_PATHS_ROOT, "boot").unwrap();
         let listing = vfs.readdir(boot.inode);
         let names: Vec<&str> = listing.iter().map(|(n, _)| n.as_str()).collect();

@@ -6,7 +6,7 @@
 //! mirrors first; the durable WAL append happens at the [`crate::DiskEngine`]
 //! layer.
 
-use mimisbrunnr_index::{ChunkIndex, ForwardIndex, TagIndex, TermIndex};
+use mimisbrunnr_index::{ChunkIndex, ForwardIndex, TermIndex};
 use mimisbrunnr_meta::{
     BackpointerTable, LocationTable, OBJECT_RECORD_SIZE, ObjectRecord, ObjectTable,
 };
@@ -63,8 +63,7 @@ pub struct Engine {
     /// boundary, copygc producer.
     pub freespace_lru: FreespaceLru,
     pub forward_index: ForwardIndex,
-    pub tag_index: TagIndex,
-    /// Term dictionary and term table (INDEX-DESIGN§4.1).
+    /// Term dictionary, term table and postings (INDEX-DESIGN§3–§4).
     pub terms: TermIndex,
     pub chunk_index: ChunkIndex,
     pub ontology: OntologyState,
@@ -104,7 +103,6 @@ impl Engine {
             bucket_alloc: BucketAllocTable::new(),
             freespace_lru: FreespaceLru::new(),
             forward_index: ForwardIndex::new(),
-            tag_index: TagIndex::new(),
             terms: TermIndex::new(),
             chunk_index: ChunkIndex::new(),
             ontology: OntologyState::new(),
@@ -167,8 +165,7 @@ impl Engine {
         rec.modified_ns = ts.physical_ns;
 
         // Drop from indices.
-        self.tag_index.remove_object_from_all(oid);
-        self.remove_attr_postings(oid);
+        self.remove_postings(oid);
         let _ = self.forward_index.remove_object(oid);
         self.location_table.remove(raw);
 
@@ -179,13 +176,20 @@ impl Engine {
         Ok(())
     }
 
-    /// Drop `oid` from the postings of every attribute term it asserts.
-    fn remove_attr_postings(&mut self, oid: ObjectId) {
+    /// Drop `oid` from the postings of every tag and attribute term its
+    /// forward entry lists.
+    fn remove_postings(&mut self, oid: ObjectId) {
         for (assertion, _origin) in self.forward_index.assertions_of(oid) {
-            if let Assertion::Attr { key, value } = assertion
-                && let Some(term_id) = self.terms.term_id_of(*key, value)
-            {
-                self.terms.remove_posting(term_id, oid);
+            match assertion {
+                Assertion::Tag(tag) => {
+                    self.terms.remove_tag_member(*tag, oid);
+                }
+                Assertion::Attr { key, value } => {
+                    if let Some(term_id) = self.terms.term_id_of(*key, value) {
+                        self.terms.remove_posting(term_id, oid);
+                    }
+                }
+                Assertion::Relation { .. } => {}
             }
         }
     }
@@ -218,7 +222,7 @@ impl Engine {
             if !already {
                 self.forward_index
                     .add_assertion(oid, Assertion::Tag(*closure_tag), origin);
-                self.tag_index.add_member(*closure_tag, oid);
+                self.terms.add_tag_member(*closure_tag, oid);
             }
         }
         // Watch hook only for the Direct tag — materialised tags are
@@ -259,7 +263,7 @@ impl Engine {
             .forward_index
             .remove_assertion(oid, &Assertion::Tag(tag))
         {
-            self.tag_index.remove_member(tag, oid);
+            self.terms.remove_tag_member(tag, oid);
         }
 
         if was_direct {
@@ -277,7 +281,7 @@ impl Engine {
                         .forward_index
                         .remove_assertion(oid, &Assertion::Tag(m))
                 {
-                    self.tag_index.remove_member(m, oid);
+                    self.terms.remove_tag_member(m, oid);
                 }
             }
         }
@@ -473,7 +477,6 @@ impl Engine {
     /// Evaluate a query against the live indices.
     pub fn query(&self, query: &Query) -> Result<RoaringBitmap, EngineError> {
         let exec = QueryExecutor::new(
-            &self.tag_index,
             &self.terms,
             &self.forward_index,
             &self.ontology,
@@ -484,7 +487,6 @@ impl Engine {
     /// Evaluate a query and reconstruct full [`ObjectId`]s.
     pub fn query_full(&self, query: &Query) -> Result<Vec<ObjectId>, EngineError> {
         let exec = QueryExecutor::new(
-            &self.tag_index,
             &self.terms,
             &self.forward_index,
             &self.ontology,
@@ -513,7 +515,6 @@ impl Engine {
     ) -> Result<SubscriptionId, EngineError> {
         let initial = {
             let exec = QueryExecutor::new(
-                &self.tag_index,
                 &self.terms,
                 &self.forward_index,
                 &self.ontology,
@@ -610,7 +611,7 @@ impl Engine {
         if let Some(rec) = self.object_table.get_mut(raw) {
             rec.set_state(ObjectState::Tombstoned);
         }
-        self.tag_index.remove_object_from_all(oid);
+        self.remove_postings(oid);
         self.forward_index.remove_object(oid);
         self.location_table.remove(raw);
         Ok(())
@@ -642,7 +643,7 @@ impl Engine {
             if !already {
                 self.forward_index
                     .add_assertion(oid, Assertion::Tag(*closure_tag), origin);
-                self.tag_index.add_member(*closure_tag, oid);
+                self.terms.add_tag_member(*closure_tag, oid);
             }
         }
         Ok(())
@@ -666,7 +667,7 @@ impl Engine {
             .forward_index
             .remove_assertion(oid, &Assertion::Tag(tag))
         {
-            self.tag_index.remove_member(tag, oid);
+            self.terms.remove_tag_member(tag, oid);
         }
         if was_direct {
             let surviving_direct: Vec<TagId> = self.forward_index.direct_tags(oid);
@@ -683,7 +684,7 @@ impl Engine {
                         .forward_index
                         .remove_assertion(oid, &Assertion::Tag(m))
                 {
-                    self.tag_index.remove_member(m, oid);
+                    self.terms.remove_tag_member(m, oid);
                 }
             }
         }
@@ -792,9 +793,7 @@ impl Engine {
 
     /// Quickly probe whether a tag has at least one member object.
     pub fn tag_has_members(&self, tag: TagId) -> bool {
-        self.tag_index
-            .get(tag)
-            .is_some_and(|s| !s.members().is_empty())
+        self.terms.tag_objects(tag).is_some_and(|objects| !objects.is_empty())
     }
 
     /// Diagnostic — total bytes the object table would occupy if flushed

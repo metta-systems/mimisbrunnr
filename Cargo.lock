@@ -2207,7 +2207,6 @@ dependencies = [
 name = "mimisbrunnr-query"
 version = "0.1.0"
 dependencies = [
- "ciborium",
  "log",
  "mimisbrunnr-index",
  "mimisbrunnr-ontology",

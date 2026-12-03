@@ -1,7 +1,7 @@
 //! `mimisbrunnr-index` — forward / tag / term / chunk indices.
 //!
 //! Implements the on-disk *struct shapes* and the in-memory mirror shapes
-//! pinned by INDEX-DESIGN§2 (Forward Index), INDEX-DESIGN§3 (Tag Inverted Index), INDEX-DESIGN§4 (term
+//! pinned by INDEX-DESIGN§2 (Forward Index), INDEX-DESIGN§3 (postings), INDEX-DESIGN§4 (term
 //! dictionary and table, chunk index) and ENGINE-DESIGN§2 (in-memory mirrors). The live
 //! BTREE-DESIGN§1 B+ tree backing is **out of scope for this phase** — every persistent
 //! structure here exposes serialise/deserialise helpers based on CBOR
@@ -11,13 +11,11 @@
 //! Public surface:
 //!
 //! - On-disk wire structs (`PackedAssertion`, `LeafEntry`,
-//!   `TagIndexLeafEntry`, `DictEntry`, `TermRecordHead`,
-//!   `SequencePageHeader`, `RankedPageHeader`, `ChunkParamsRecord`,
+//!   `DictEntry`, `TermRecordHead`, `ContainerHead`, `ChunkParamsRecord`,
 //!   `ChunkListEntry`, `ChunkIndexLeafEntry`).
 //! - `NormalisedValue` — order-preserving 16-byte encoding of `Value`.
 //! - In-memory mirrors:
-//!   - `TagStore` enum (Simple / Ordered / Ranked).
-//!   - `TagIndex`, `TermIndex`, `ForwardIndex`, `ChunkIndex`.
+//!   - `TermIndex` (tag and attribute terms with their postings), `ForwardIndex`, `ChunkIndex`.
 //!   - `FacetedExplorer` helper (SPECIFICATION-DESIGN§5.6).
 //!
 //! Each mirror persists through its own BTREE-DESIGN§1 B+ tree region; the
@@ -32,9 +30,7 @@ mod error;
 mod faceted;
 mod forward_index;
 mod normalised_value;
-mod tag_bitmap_page;
-mod tag_index;
-mod tag_store;
+mod postings;
 mod terms;
 
 pub use {
@@ -56,12 +52,10 @@ pub use {
         PACKED_ASSERTION_ORIGIN_MATERIALIZED, PackedAssertion,
     },
     normalised_value::{NORMALISED_VALUE_LEN, NormalisedValue},
-    tag_bitmap_page::{
-        TAG_BITMAP_PAGE_FORMAT_VERSION, TAG_BITMAP_PAGE_MAX_BYTES, TAG_BITMAP_PAGE_SIZE,
-        TagBitmapPage, TagBitmapPageError,
+    postings::{
+        CONTAINER_ARRAY, CONTAINER_BITMAP, CONTAINER_HEAD_SIZE, CONTAINER_RUN, CONTAINER_WHITEOUT,
+        ContainerHead, PostingsArea, PostingsKey, decode_container, encode_container,
     },
-    tag_index::{TAG_INDEX_LEAF_ENTRY_SIZE, TagIndex, TagIndexKey, TagIndexLeafEntry, TagStoreKind},
-    tag_store::TagStore,
     terms::{
         DICT_ENTRY_SIZE, DICT_FLAG_EXACT, DICT_FLAG_HAS_ROLLUP, DICT_FLAG_INLINE,
         DICT_FLAG_TERM_SET, DICT_FLAG_WHITEOUT, DictEntry, DictKey, FIRST_ALLOCATED_TERM_ID,

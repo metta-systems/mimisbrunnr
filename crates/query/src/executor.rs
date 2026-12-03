@@ -15,7 +15,7 @@
 //!
 //! Several operators ([`Query::Not`], `CmpOp::Ne`) need a complement against
 //! a "universe of all objects". We compute the universe lazily as the union
-//! of every bitmap the [`TagIndex`] knows about. The forward index is *not*
+//! of every tag term's postings in the [`TermIndex`]. The forward index is *not*
 //! consulted directly because it has the same membership view; the choice
 //! is documented next to [`QueryExecutor::universe`].
 //!
@@ -25,7 +25,7 @@ use std::ops::Bound;
 
 use {
     log::trace,
-    mimisbrunnr_index::{ForwardIndex, TagIndex, TermIndex},
+    mimisbrunnr_index::{ForwardIndex, TermIndex},
     mimisbrunnr_ontology::OntologyState,
     mimisbrunnr_types::{Assertion, CmpOp, ObjectId, Query, TagId, Value},
     roaring::RoaringBitmap,
@@ -36,10 +36,9 @@ use crate::error::QueryError;
 /// The bitmap-algebra evaluator. Borrows the index mirrors and the ontology
 /// state for `IsA` resolution.
 pub struct QueryExecutor<'a> {
-    /// Tag inverted index — primary source for `HasTag`, denominator for
-    /// `Not` / `Ne`.
-    pub tag_index: &'a TagIndex,
-    /// Term dictionary — services `HasAttr { op: Eq | Ne | Lt | Le | Gt | Ge | Prefix, .. }`.
+    /// Term dictionary and postings — tag terms serve `HasTag` and the
+    /// denominator of `Not` / `Ne`; attribute terms serve
+    /// `HasAttr { op: Eq | Ne | Lt | Le | Gt | Ge | Prefix, .. }`.
     pub terms: &'a TermIndex,
     /// Forward index — used by `Related` (linear scan) and to enumerate the
     /// distinct values an attribute key takes (`Ne`).
@@ -51,14 +50,8 @@ pub struct QueryExecutor<'a> {
 
 impl<'a> QueryExecutor<'a> {
     /// Convenience constructor.
-    pub fn new(
-        tag_index: &'a TagIndex,
-        terms: &'a TermIndex,
-        forward_index: &'a ForwardIndex,
-        ontology: &'a OntologyState,
-    ) -> Self {
+    pub fn new(terms: &'a TermIndex, forward_index: &'a ForwardIndex, ontology: &'a OntologyState) -> Self {
         Self {
-            tag_index,
             terms,
             forward_index,
             ontology,
@@ -102,10 +95,7 @@ impl<'a> QueryExecutor<'a> {
     // ---------- Leaf operators ----------
 
     fn eval_has_tag(&self, tag: TagId) -> RoaringBitmap {
-        self.tag_index
-            .get(tag)
-            .map(|store| store.members().clone())
-            .unwrap_or_default()
+        self.terms.tag_members(tag)
     }
 
     fn eval_has_attr(
@@ -208,12 +198,9 @@ impl<'a> QueryExecutor<'a> {
         // write time, so `HasTag(vehicle)` would normally cover cars
         // already; `IsA(vehicle)` is the explicit form for queries
         // against pools whose ontology was installed *after* writes.
-        for store_tag in self.tag_index.all_tags() {
-            let closure = self.ontology.materialise(&[store_tag]);
-            if closure.contains(&tag)
-                && let Some(store) = self.tag_index.get(store_tag)
-            {
-                acc |= store.members();
+        for store_tag in self.terms.tags() {
+            if self.ontology.materialise(&[store_tag]).contains(&tag) {
+                acc |= self.terms.tag_members(store_tag);
             }
         }
         acc
@@ -268,8 +255,8 @@ impl<'a> QueryExecutor<'a> {
     /// `ObjectId` and would need a per-object iteration.
     fn universe(&self) -> RoaringBitmap {
         let mut acc = RoaringBitmap::new();
-        for (_, store) in self.tag_index.iter() {
-            acc |= store.members();
+        for tag in self.terms.tags() {
+            acc |= self.terms.tag_members(tag);
         }
         acc
     }
@@ -311,7 +298,7 @@ fn oid_low32(oid_raw: u64) -> Option<u32> {
 mod tests {
     use {
         super::*,
-        mimisbrunnr_index::{ForwardIndex, TagIndex, TermIndex},
+        mimisbrunnr_index::{ForwardIndex, TermIndex},
         mimisbrunnr_ontology::{OntologyModule, OntologyState},
         mimisbrunnr_types::{ObjectId, TagId, TagOrigin, Value},
     };
@@ -323,10 +310,19 @@ mod tests {
         ObjectId::from_parts(0, local)
     }
 
+    /// Term postings as the tests fill them.
+    #[derive(Default)]
+    struct Terms(TermIndex);
+
+    impl Terms {
+        fn add_member(&mut self, tag: TagId, object: ObjectId) {
+            self.0.add_tag_member(tag, object);
+        }
+    }
+
     /// A bag of mock indices + ontology backing the executor.
     struct Fixture {
-        tag: TagIndex,
-        terms: TermIndex,
+        tag: Terms,
         fwd: ForwardIndex,
         ont: OntologyState,
     }
@@ -334,18 +330,17 @@ mod tests {
     impl Fixture {
         fn new() -> Self {
             Self {
-                tag: TagIndex::new(),
-                terms: TermIndex::new(),
+                tag: Terms::default(),
                 fwd: ForwardIndex::new(),
                 ont: OntologyState::new(),
             }
         }
         fn exec(&self) -> QueryExecutor<'_> {
-            QueryExecutor::new(&self.tag, &self.terms, &self.fwd, &self.ont)
+            QueryExecutor::new(&self.tag.0, &self.fwd, &self.ont)
         }
         fn set(&mut self, key: TagId, value: Value, local: u64) {
-            let term_id = self.terms.intern(key, &value).unwrap();
-            self.terms.add_posting(term_id, oid(local)).unwrap();
+            let term_id = self.tag.0.intern(key, &value).unwrap();
+            self.tag.0.add_posting(term_id, oid(local)).unwrap();
         }
     }
 

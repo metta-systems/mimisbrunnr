@@ -25,7 +25,7 @@ pub enum VfsEntryKind {
     /// `/tags/<a>/<b>/<c>` — the matched-set hierarchy.
     ///
     /// `current_tags` is the canonical set of tags the path so far has
-    /// asserted. The matched objects are `tag_index.intersect(current_tags)`.
+    /// asserted. The matched objects are those bearing every tag of `current_tags`.
     TagDir { current_tags: BTreeSet<TagId> },
     /// `/tags/<…>/<oid>` — a specific matched object.
     TagObject { oid: ObjectId },

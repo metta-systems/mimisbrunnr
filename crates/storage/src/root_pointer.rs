@@ -71,7 +71,7 @@ pub struct RootPointer {
     pub location_table_root: BlockRef,          // [48..64]
     pub location_history_root: BlockRef,        // [64..80]
     pub forward_index_root: BlockRef,           // [80..96]
-    pub tag_index_root: BlockRef,               // [96..112]
+    pub postings_root: BlockRef,                // [96..112]
     pub term_dictionary_root: BlockRef,         // [112..128]
     pub term_table_root: BlockRef,              // [128..144]
     pub chunk_index_root: BlockRef,             // [144..160]
