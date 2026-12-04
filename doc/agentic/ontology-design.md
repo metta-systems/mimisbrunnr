@@ -203,7 +203,29 @@ Ontology records are snapshot-aware, so the records changed between two of a nod
 
 ### CLI
 
-Commands: `mimir ontology list | install <file> [--installer NAME] | remove <module> | orphans | show <tag> | adopt <tag> --into <module>`. `install` records `NAME` among the module's installers, `user` by default. Further commands are [ONTOLOGY-D6](ontology-decisions.md).
+`mimir ontology` commands:
+
+| Command | Does |
+|---|---|
+| `list` | Installed modules with version, installers, tag and rule counts |
+| `status` | `list` plus the orphan summary and the rules not yet active |
+| `show <tag>` | A tag's declaration, provenance and implication closure |
+| `graph [--tag <t>]` | The rule DAG, whole or around one tag |
+| `install <file> [--installer NAME]` | Compile a module source (or read a compiled module) and install it; `NAME` joins the installers, `user` by default |
+| `upgrade <file> [--force]` | Upgrade an installed module; `--force` applies blocked changes |
+| `remove <module> [--unique \| --purge]` | Remove a module under the Preserve, RemoveUnique or Purge scrub policy |
+| `orphans` | Tags with empty provenance and their object counts |
+| `adopt <tag> --into <module>` | Add a module to an orphan's provenance |
+| `scrub --orphans` | Remove every orphan tag from every object and the ontology |
+| `migrate <tag> --to <tag>` | Reassign a tag's objects to another tag before a blocked removal |
+| `conflicts` | Objects violating constraints, by constraint |
+| `compile <source> [-o <file>]` | Compile a module source into a compiled module on the host |
+| `export <module> [-o <file>]` | Write an installed module back out as source |
+| `create-module <id> <file>` | Start a module source file |
+| `add-tag <file> <name> [--kind …]` | Add a tag declaration to a module source |
+| `add-rule <file> <from> <to>` | Add an `implies` rule to a module source |
+
+The source-editing commands (`create-module`, `add-tag`, `add-rule`) and `compile` work on files through the host-side compiler and touch no pool.
 
 ### Rejected alternatives
 

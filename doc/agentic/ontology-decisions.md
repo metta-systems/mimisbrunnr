@@ -10,10 +10,6 @@ SPECIFICATION-DESIGN§4.2 uses TOML `[[tags]]` tables. A KDL form (`module`, `ta
 
 SPECIFICATION-DESIGN§8.3 calls the chunking policy an admin override but ranks it below the ontology setting; SPECIFICATION-DESIGN§9.6 adds further chunking rules. Decide the precedence order of admin, ontology and default policies for each storage axis. Blocks [SPEC4](specification-implementation-plan.md).
 
-## ONTOLOGY-D6 — `mimir ontology` command surface
-
-SPECIFICATION-DESIGN Appendix A lists `list`, `install`, `remove`, `orphans`, `adopt`; `bin/mimir` also has `show <tag>`. Candidate additions: `status` (modules with installers and tag counts, orphan summary), `graph [--tag <t>]` (rule DAG), `conflicts` (objects violating constraints), `upgrade <module>`, `remove --unique | --purge` (scrub policy, ONTOLOGY-DESIGN "Removal and scrub policies"), `migrate` (reassign objects before a blocked tag removal), `scrub --orphans`, `compile <source>` (host-side compiler), `create-module`, `add-tag`, `add-rule`, `export <module>` (source out). Decide which exist and their names. Shapes [ONTOLOGY8](ontology-implementation-plan.md) and [ONTOLOGY9](ontology-implementation-plan.md).
-
 ## ONTOLOGY-D10 — Storage policies and single-valued keys
 
 A storage policy (chunking, deduplication, compression, encryption; SPECIFICATION-DESIGN§3.5) attaches to a tag. Mutually exclusive states are values of a single-valued key (ONTOLOGY-DESIGN "Tags and attribute keys"), and a value carries no policy, so a state that should change how a file is stored (`tier = archive | active`, `sensitivity = public | secret`) cannot drive storage directly. The resolver also loses a way to know that two policy tags never meet on one object: two sibling tags with conflicting policies fail install, and declaring them mutually exclusive is no longer one of the fixes. Options:
