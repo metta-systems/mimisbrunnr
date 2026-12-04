@@ -172,6 +172,21 @@ fn lookup_reads_at_most_one_data_block_per_run() {
 }
 
 #[test]
+fn a_range_reads_only_the_blocks_it_overlaps_and_newer_runs_win() {
+    let (device, mut region) = fresh(BtreeKind::Forward);
+    let older: Vec<(u32, Vec<u8>)> = (0..4000).map(|key| (key, vec![1; 4])).collect();
+    region.append_run(&device, 1, &values(&older)).unwrap();
+    region.append_run(&device, 2, &[(1000u32, RunEntry::Whiteout), (1001, RunEntry::Value(&[2; 4]))]).unwrap();
+    let region = Region::open(&device, 0, BtreeKind::Forward).unwrap();
+    let before = device.reads();
+    let found = owned(region.range(&device, &999u32, &1002).unwrap());
+    assert_eq!(found, vec![(999, vec![1; 4]), (1001, vec![2; 4]), (1002, vec![1; 4])]);
+    assert!(device.reads() - before <= 3, "a block or two of the older run, one of the newer");
+    assert_eq!(region.range(&device, &5000u32, &6000).unwrap().len(), 0);
+    assert_eq!(region.range(&device, &0u32, &u32::MAX).unwrap().len(), 3999);
+}
+
+#[test]
 fn an_8_kib_value_is_read_8_byte_aligned() {
     let (device, mut region) = fresh(BtreeKind::Postings);
     let large: Vec<u8> = (0..8192u32).map(|index| (index * 7) as u8).collect();

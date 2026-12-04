@@ -35,4 +35,8 @@ pub enum QueryError {
         /// The unresolvable operator.
         op: String,
     },
+
+    /// Reading postings from the index failed.
+    #[error("index: {0}")]
+    Index(#[from] mimisbrunnr_index::IndexError),
 }

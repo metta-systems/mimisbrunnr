@@ -34,6 +34,10 @@ pub enum IndexError {
     #[error("roaring bitmap error: {0}")]
     Roaring(String),
 
+    /// A tree on a device was read before any device was given to read it through.
+    #[error("tree read without a device")]
+    NoDevice,
+
     /// Underlying storage error (B+ tree region read/write).
     #[error("storage error: {0}")]
     Storage(#[from] StorageError),

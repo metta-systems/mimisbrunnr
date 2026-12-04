@@ -6,7 +6,12 @@
 //! its full value. Equality, range and prefix queries are dictionary lookups
 //! and scans (INDEX-DESIGN§4.2).
 
-use std::{collections::BTreeMap, ops::Bound};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+    ops::Bound,
+    sync::Arc,
+};
 
 use {
     bytemuck::{Pod, Zeroable},
@@ -26,7 +31,7 @@ use crate::{
     error::IndexError,
     live_tree::LiveTree,
     normalised_value::NormalisedValue,
-    postings::{PersistedPostings, PostingsArea, PostingsKey, containers_of, decode_container},
+    postings::{PersistedPostings, PostingsArea, PostingsKey, containers_of},
 };
 
 /// The first `TermId` the counter hands out; tags keep their `TagId`s below it.
@@ -198,16 +203,30 @@ impl RegionKey for DictKey {
 /// One term's postings and statistics.
 #[derive(Debug, Clone, PartialEq)]
 struct TermPostings {
-    objects: RoaringTreemap,
+    /// The members, held while inline or changed since the last flush; `None` while the
+    /// postings tree alone holds them, read through the device on demand.
+    objects: Option<RoaringTreemap>,
+    cardinality: u64,
     generation: u32,
     /// Postings live in the dictionary entry, not the postings tree: from
     /// creation until the fifth object, and again once back down to two.
     inline: bool,
+    /// The windows the postings tree held for this term when `objects` was read from it.
+    tree_highs: BTreeSet<u64>,
+    /// The windows changed since `objects` was read or created.
+    changed_highs: BTreeSet<u64>,
 }
 
 impl Default for TermPostings {
     fn default() -> Self {
-        Self { objects: RoaringTreemap::new(), generation: 0, inline: true }
+        Self {
+            objects: Some(RoaringTreemap::new()),
+            cardinality: 0,
+            generation: 0,
+            inline: true,
+            tree_highs: BTreeSet::new(),
+            changed_highs: BTreeSet::new(),
+        }
     }
 }
 
@@ -216,12 +235,16 @@ impl TermPostings {
         self.add_id(object.to_u64())
     }
 
-    /// Add a member by raw id: an `ObjectId`, or a `TermId` in a term set.
+    /// Add a member by raw id: an `ObjectId`, or a `TermId` in a term set. The members
+    /// must be held ([`TermIndex::held`]).
     fn add_id(&mut self, id: u64) -> bool {
-        let added = self.objects.insert(id);
+        let objects = self.objects.as_mut().expect("members held before a change");
+        let added = objects.insert(id);
         if added {
+            self.cardinality = objects.len();
             self.generation = self.generation.wrapping_add(1);
-            if self.objects.len() > INLINE_POSTINGS_MAX as u64 {
+            self.changed_highs.insert(id >> 16);
+            if self.cardinality > INLINE_POSTINGS_MAX as u64 {
                 self.inline = false;
             }
         }
@@ -233,14 +256,55 @@ impl TermPostings {
     }
 
     fn remove_id(&mut self, id: u64) -> bool {
-        let removed = self.objects.remove(id);
+        let objects = self.objects.as_mut().expect("members held before a change");
+        let removed = objects.remove(id);
         if removed {
+            self.cardinality = objects.len();
             self.generation = self.generation.wrapping_add(1);
-            if self.objects.len() <= DEMOTE_AT {
+            self.changed_highs.insert(id >> 16);
+            if self.cardinality <= DEMOTE_AT {
                 self.inline = true;
             }
         }
         removed
+    }
+
+    /// The postings-tree entries that bring the tree up to date with the members: every
+    /// window of a term newly in the tree, the changed windows of one already there, a
+    /// whiteout for each window the tree holds and the term no longer fills — all of them
+    /// once the term is inline again. Nothing when the members were not read.
+    fn tree_changes(&self, term_id: u64) -> BTreeMap<PostingsKey, Option<Vec<u8>>> {
+        let Some(objects) = &self.objects else { return BTreeMap::new() };
+        let key = |high| PostingsKey { term_id, high, snapshot: 0 };
+        let mut changes: BTreeMap<PostingsKey, Option<Vec<u8>>> = BTreeMap::new();
+        if self.inline {
+            changes.extend(self.tree_highs.iter().map(|&high| (key(high), None)));
+            return changes;
+        }
+        let mut containers = containers_of(objects);
+        let rewrite: BTreeSet<u64> =
+            if self.tree_highs.is_empty() { containers.keys().copied().collect() } else { self.changed_highs.clone() };
+        for high in rewrite {
+            match containers.remove(&high) {
+                Some(image) => {
+                    changes.insert(key(high), Some(image));
+                }
+                None if self.tree_highs.contains(&high) => {
+                    changes.insert(key(high), None);
+                }
+                None => {}
+            }
+        }
+        changes
+    }
+
+    /// After a flush: a term in the tree drops its members, to be read again on demand.
+    fn flushed(&mut self) {
+        self.changed_highs.clear();
+        self.tree_highs.clear();
+        if !self.inline {
+            self.objects = None;
+        }
     }
 }
 
@@ -479,30 +543,32 @@ impl TermIndex {
     /// The postings that together hold every object in node `node`'s subtree: a
     /// node with a roll-up gives its roll-up's alone, any other its own and its
     /// children's in turn (INDEX-DESIGN§4.2 "Subtree query").
-    pub fn subtree_postings(&self, node: u64) -> Vec<&RoaringTreemap> {
+    pub fn subtree_postings(&self, node: u64) -> Result<Vec<Cow<'_, RoaringTreemap>>, IndexError> {
         let mut postings = Vec::new();
         let mut pending = vec![node];
         while let Some(node) = pending.pop() {
-            if let Some(objects) = self.rollups.get(&node).and_then(|rollup| self.term_objects(*rollup)) {
+            if let Some(&rollup) = self.rollups.get(&node)
+                && let Some(objects) = self.term_objects(rollup)?
+            {
                 postings.push(objects);
                 continue;
             }
             let Some(term) = self.table.get(&node) else { continue };
-            postings.extend(self.term_objects(node));
+            postings.extend(self.term_objects(node)?);
             pending.extend(self.children(term.key, node).into_iter().map(|(child, _)| child));
         }
-        postings
+        Ok(postings)
     }
 
     /// `Under(key, path)`: the postings holding every object whose `key` value is `path` or
     /// lies below it, through the nearest roll-ups (INDEX-DESIGN§4.2 "Subtree query"); on a
     /// key that is not hierarchical, those of `path` alone.
-    pub fn under_postings(&self, key: TagId, path: &Value) -> Vec<&RoaringTreemap> {
-        let Some(node) = self.term_id_of(key, path) else { return Vec::new() };
+    pub fn under_postings(&self, key: TagId, path: &Value) -> Result<Vec<Cow<'_, RoaringTreemap>>, IndexError> {
+        let Some(node) = self.term_id_of(key, path) else { return Ok(Vec::new()) };
         if self.hierarchies.contains_key(&key) {
             self.subtree_postings(node)
         } else {
-            self.term_objects(node).into_iter().collect()
+            Ok(self.term_objects(node)?.into_iter().collect())
         }
     }
 
@@ -523,9 +589,9 @@ impl TermIndex {
 
     /// Add attribute term `term_id` to the postings of each gram of `text` when `key` is
     /// n-grammed (INDEX-DESIGN§4.2); grams are byte windows of the UTF-8 text.
-    fn post_grams(&mut self, key: TagId, term_id: u64, text: &Value) {
+    fn post_grams(&mut self, key: TagId, term_id: u64, text: &Value) -> Result<(), IndexError> {
         let (Some(&length), Value::Text(text)) = (self.ngrams.get(&key), text) else {
-            return;
+            return Ok(());
         };
         for gram in grams(text, length) {
             let value = gram_value(gram);
@@ -539,8 +605,9 @@ impl TermIndex {
                     gram_term
                 }
             };
-            self.change_postings(DictKey::ngram(key, value, gram_term), |postings| postings.add_id(term_id));
+            self.change_postings(DictKey::ngram(key, value, gram_term), |postings| postings.add_id(term_id))?;
         }
+        Ok(())
     }
 
     /// The n-gram term of `gram` on `key`, if interned.
@@ -550,38 +617,40 @@ impl TermIndex {
 
     /// Take attribute term `term_id` out of every gram of its value, as reclaiming it does
     /// (INDEX-DESIGN§4.2). TODO(INDEX17): called by the reclamation scan.
-    pub fn remove_from_grams(&mut self, term_id: u64) {
-        let Some(term) = self.table.get(&term_id) else { return };
+    pub fn remove_from_grams(&mut self, term_id: u64) -> Result<(), IndexError> {
+        let Some(term) = self.table.get(&term_id) else { return Ok(()) };
         let (Some(&length), Value::Text(text)) = (self.ngrams.get(&term.key), term.dictionary_value()) else {
-            return;
+            return Ok(());
         };
         let key = term.key;
         let values: Vec<NormalisedValue> = grams(text, length).into_iter().map(gram_value).collect();
         for value in values {
             if let Some(gram_term) = self.gram_term(key, value) {
-                self.change_postings(DictKey::ngram(key, value, gram_term), |postings| postings.remove_id(term_id));
+                self.change_postings(DictKey::ngram(key, value, gram_term), |postings| postings.remove_id(term_id))?;
             }
         }
+        Ok(())
     }
 
     /// The value terms of n-grammed `key` holding every gram of `pattern` — candidates
     /// for `Contains(pattern)`, each to be confirmed against its full value (INDEX-DESIGN§4.2).
     /// `None` when `key` has no n-grams or `pattern` is shorter than a gram.
-    pub fn gram_candidates(&self, key: TagId, pattern: &str) -> Option<RoaringTreemap> {
-        let length = *self.ngrams.get(&key)?;
+    pub fn gram_candidates(&self, key: TagId, pattern: &str) -> Result<Option<RoaringTreemap>, IndexError> {
+        let Some(&length) = self.ngrams.get(&key) else { return Ok(None) };
         let mut candidates: Option<RoaringTreemap> = None;
         for gram in grams(pattern, length) {
-            let terms = self
-                .gram_term(key, gram_value(gram))
-                .and_then(|gram_term| self.dictionary.get(&DictKey::ngram(key, gram_value(gram), gram_term)))
-                .map(|postings| postings.objects.clone())
-                .unwrap_or_default();
+            let terms = match self.gram_term(key, gram_value(gram)) {
+                Some(gram_term) => {
+                    self.members(&DictKey::ngram(key, gram_value(gram), gram_term))?.map(Cow::into_owned).unwrap_or_default()
+                }
+                None => RoaringTreemap::new(),
+            };
             candidates = Some(match candidates {
                 Some(found) => found & terms,
                 None => terms,
             });
         }
-        candidates
+        Ok(candidates)
     }
 
     /// The postings of `key`'s values containing `needle` (INDEX-DESIGN§4.2 `Contains`):
@@ -589,31 +658,35 @@ impl TermIndex {
     /// gram long, otherwise every value of the key, each confirmed against its full text.
     /// On a hierarchical key a confirmed node gives its whole subtree; a `needle` spanning
     /// separators matches by the split rule ([`Self::path_contains_postings`]).
-    pub fn contains_postings(&self, key: TagId, needle: &str) -> Vec<&RoaringTreemap> {
+    pub fn contains_postings(&self, key: TagId, needle: &str) -> Result<Vec<Cow<'_, RoaringTreemap>>, IndexError> {
         if let Some(&separator) = self.hierarchies.get(&key)
             && needle.contains(separator)
         {
             return self.path_contains_postings(key, separator, needle);
         }
-        let matching = self.terms_containing(key, needle);
-        if self.hierarchies.contains_key(&key) {
-            matching.into_iter().flat_map(|node| self.subtree_postings(node)).collect()
-        } else {
-            matching.into_iter().filter_map(|term_id| self.term_objects(term_id)).collect()
+        let matching = self.terms_containing(key, needle)?;
+        let mut postings = Vec::new();
+        for term_id in matching {
+            if self.hierarchies.contains_key(&key) {
+                postings.extend(self.subtree_postings(term_id)?);
+            } else {
+                postings.extend(self.term_objects(term_id)?);
+            }
         }
+        Ok(postings)
     }
 
     /// The attribute terms of `key` whose text — a node's component — contains `needle`.
-    fn terms_containing(&self, key: TagId, needle: &str) -> Vec<u64> {
+    fn terms_containing(&self, key: TagId, needle: &str) -> Result<Vec<u64>, IndexError> {
         let contains = |term_id: &u64| {
             self.table
                 .get(term_id)
                 .is_some_and(|term| term.key == key && matches!(term.dictionary_value(), Value::Text(text) if text.contains(needle)))
         };
-        match self.gram_candidates(key, needle) {
+        Ok(match self.gram_candidates(key, needle)? {
             Some(candidates) => candidates.iter().filter(contains).collect(),
             None => self.key_terms(key).filter(contains).collect(),
-        }
+        })
     }
 
     /// Every attribute term of `key`, every node of a hierarchical one.
@@ -627,7 +700,7 @@ impl TermIndex {
     /// separator, the interior parts must equal whole components, the first part must end
     /// a component and the last start one, matched by walking parent links up from the
     /// last part's candidates (INDEX-DESIGN§4.2). Each match gives its subtree.
-    pub fn path_contains_postings(&self, key: TagId, separator: char, needle: &str) -> Vec<&RoaringTreemap> {
+    pub fn path_contains_postings(&self, key: TagId, separator: char, needle: &str) -> Result<Vec<Cow<'_, RoaringTreemap>>, IndexError> {
         let parts: Vec<&str> = needle.split(separator).collect();
         let (first, rest) = parts.split_first().expect("split yields at least one part");
         let (last, interior) = rest.split_last().expect("the needle holds a separator");
@@ -648,13 +721,15 @@ impl TermIndex {
         let last_candidates: Vec<u64> = if last.is_empty() {
             self.key_terms(key).collect()
         } else {
-            self.terms_containing(key, last)
+            self.terms_containing(key, last)?
         };
-        last_candidates
-            .into_iter()
-            .filter(|node| component(*node).is_some_and(|text| text.starts_with(last)) && matches_upward(*node))
-            .flat_map(|node| self.subtree_postings(node))
-            .collect()
+        let mut postings = Vec::new();
+        for node in last_candidates {
+            if component(node).is_some_and(|text| text.starts_with(last)) && matches_upward(node) {
+                postings.extend(self.subtree_postings(node)?);
+            }
+        }
+        Ok(postings)
     }
 
     /// The roll-up term of hierarchy node `node`, if it has one.
@@ -664,13 +739,13 @@ impl TermIndex {
 
     /// A new node `component` under `parent`, whose path is `path`; ancestors whose
     /// subtrees cross [`ROLLUP_THRESHOLD`] get their roll-up term.
-    fn new_node(&mut self, key: TagId, parent: u64, component: &str, path: String) -> u64 {
+    fn new_node(&mut self, key: TagId, parent: u64, component: &str, path: String) -> Result<u64, IndexError> {
         let term_id = self.next_term_id;
         self.next_term_id += 1;
         let component = Value::Text(component.to_owned());
         let dict_key = DictKey::attr(key, parent, NormalisedValue::of(&component).0, term_id);
         self.dictionary.insert(dict_key, TermPostings::default());
-        self.post_grams(key, term_id, &component);
+        self.post_grams(key, term_id, &component)?;
         self.table.insert(term_id, AttrTerm { key, value: Value::Text(path), node: Some(PathNode { parent, component }) });
         self.dictionary_tree.touch(dict_key);
         self.table_tree.touch(term_id);
@@ -679,19 +754,25 @@ impl TermIndex {
             let below = self.descendants.entry(ancestor).or_default();
             *below += 1;
             if *below == ROLLUP_THRESHOLD + 1 && !self.rollups.contains_key(&ancestor) {
-                self.new_rollup(key, ancestor);
+                self.new_rollup(key, ancestor)?;
             }
         }
         // TODO(INDEX17): drop a roll-up whose subtree falls below half the threshold.
-        term_id
+        Ok(term_id)
     }
 
     /// Node `node`'s roll-up term, its postings the union of the subtree's.
-    fn new_rollup(&mut self, key: TagId, node: u64) {
-        let objects = self.subtree_postings(node).into_iter().fold(RoaringTreemap::new(), |union, objects| union | objects);
+    fn new_rollup(&mut self, key: TagId, node: u64) -> Result<(), IndexError> {
+        let objects = union(self.subtree_postings(node)?);
         let term_id = self.next_term_id;
         self.next_term_id += 1;
-        let postings = TermPostings { inline: objects.len() <= INLINE_POSTINGS_MAX as u64, objects, generation: 1 };
+        let postings = TermPostings {
+            inline: objects.len() <= INLINE_POSTINGS_MAX as u64,
+            cardinality: objects.len(),
+            objects: Some(objects),
+            generation: 1,
+            ..TermPostings::default()
+        };
         let dict_key = DictKey::rollup(key, node, term_id);
         self.dictionary.insert(dict_key, postings);
         self.dictionary_tree.touch(dict_key);
@@ -701,6 +782,7 @@ impl TermIndex {
         if let Some(node_key) = self.dict_key_of(node) {
             self.dictionary_tree.touch(node_key);
         }
+        Ok(())
     }
 
     /// The key and value of attribute term `term_id`.
@@ -728,7 +810,7 @@ impl TermIndex {
                 path.push_str(component);
                 parent = match self.node_id(key, parent, component) {
                     Some(node) => node,
-                    None => self.new_node(key, parent, component, path.clone()),
+                    None => self.new_node(key, parent, component, path.clone())?,
                 };
             }
             return Ok(parent);
@@ -742,20 +824,58 @@ impl TermIndex {
         let (normalised, _) = NormalisedValue::of(&value);
         let dict_key = DictKey::attr(key, 0, normalised, term_id);
         self.dictionary.insert(dict_key, TermPostings::default());
-        self.post_grams(key, term_id, &value);
+        self.post_grams(key, term_id, &value)?;
         self.table.insert(term_id, AttrTerm { key, value, node: None });
         self.dictionary_tree.touch(dict_key);
         self.table_tree.touch(term_id);
         Ok(term_id)
     }
 
-    /// Apply `change` to `dict_key`'s postings, marking the entry changed when it reports a change.
-    fn change_postings(&mut self, dict_key: DictKey, change: impl FnOnce(&mut TermPostings) -> bool) -> Option<bool> {
-        let changed = change(self.dictionary.get_mut(&dict_key)?);
+    /// `dict_key`'s postings with their members held, read from the postings tree when
+    /// only it holds them; `None` for an unknown entry.
+    fn held(&mut self, dict_key: &DictKey) -> Result<Option<&mut TermPostings>, IndexError> {
+        if self.dictionary.get(dict_key).is_some_and(|postings| postings.objects.is_none()) {
+            let (objects, highs) = self.read_tree_held(dict_key)?;
+            let postings = self.dictionary.get_mut(dict_key).expect("checked above");
+            postings.objects = Some(objects);
+            postings.tree_highs = highs.into_iter().collect();
+        }
+        Ok(self.dictionary.get_mut(dict_key))
+    }
+
+    /// The members the postings tree holds for `dict_key`, checked against its
+    /// cardinality, and the windows holding them.
+    fn read_tree_held(&self, dict_key: &DictKey) -> Result<(RoaringTreemap, Vec<u64>), IndexError> {
+        let (objects, highs) = self.postings_tree.read(dict_key.term_id)?;
+        let cardinality = self.dictionary.get(dict_key).map_or(0, |postings| postings.cardinality);
+        if objects.len() != cardinality {
+            return Err(IndexError::CorruptDictEntry("cardinality disagrees with postings"));
+        }
+        Ok((objects, highs))
+    }
+
+    /// The members of `dict_key`'s postings: held, or read from the postings tree.
+    fn members(&self, dict_key: &DictKey) -> Result<Option<Cow<'_, RoaringTreemap>>, IndexError> {
+        let Some(postings) = self.dictionary.get(dict_key) else { return Ok(None) };
+        match &postings.objects {
+            Some(objects) => Ok(Some(Cow::Borrowed(objects))),
+            None => Ok(Some(Cow::Owned(self.read_tree_held(dict_key)?.0))),
+        }
+    }
+
+    /// Apply `change` to `dict_key`'s postings, marking the entry changed when it reports
+    /// a change; `None` for an unknown entry.
+    fn change_postings(
+        &mut self,
+        dict_key: DictKey,
+        change: impl FnOnce(&mut TermPostings) -> bool,
+    ) -> Result<Option<bool>, IndexError> {
+        let Some(postings) = self.held(&dict_key)? else { return Ok(None) };
+        let changed = change(postings);
         if changed {
             self.dictionary_tree.touch(dict_key);
         }
-        Some(changed)
+        Ok(Some(changed))
     }
 
     fn dict_key_of(&self, term_id: u64) -> Option<DictKey> {
@@ -771,55 +891,54 @@ impl TermIndex {
     }
 
     /// The objects asserting attribute or relation term `term_id`, as full ids.
-    pub fn term_objects(&self, term_id: u64) -> Option<&RoaringTreemap> {
-        self.dictionary.get(&self.dict_key_of(term_id)?).map(|postings| &postings.objects)
+    pub fn term_objects(&self, term_id: u64) -> Result<Option<Cow<'_, RoaringTreemap>>, IndexError> {
+        match self.dict_key_of(term_id) {
+            Some(dict_key) => self.members(&dict_key),
+            None => Ok(None),
+        }
     }
 
     /// Add `object` to the postings of attribute or relation term `term_id`. Returns whether it was new.
     pub fn add_posting(&mut self, term_id: u64, object: ObjectId) -> Result<bool, IndexError> {
         let dict_key = self.dict_key_of(term_id).ok_or(IndexError::UnknownTerm(term_id))?;
-        self.change_postings(dict_key, |postings| postings.add(object)).ok_or(IndexError::UnknownTerm(term_id))
+        self.change_postings(dict_key, |postings| postings.add(object))?.ok_or(IndexError::UnknownTerm(term_id))
     }
 
     /// Remove `object` from the postings of attribute term `term_id`. Returns
     /// whether it was there. The term stays until reclamation (INDEX-DESIGN§1.2).
-    pub fn remove_posting(&mut self, term_id: u64, object: ObjectId) -> bool {
-        self.dict_key_of(term_id)
-            .and_then(|dict_key| self.change_postings(dict_key, |postings| postings.remove(object)))
-            .unwrap_or(false)
+    pub fn remove_posting(&mut self, term_id: u64, object: ObjectId) -> Result<bool, IndexError> {
+        let Some(dict_key) = self.dict_key_of(term_id) else { return Ok(false) };
+        Ok(self.change_postings(dict_key, |postings| postings.remove(object))?.unwrap_or(false))
     }
 
     // ---------- Tag terms ----------
 
     /// Add `object` to tag `tag`'s postings, creating its dictionary entry
     /// on first use. Returns whether it was new.
-    pub fn add_tag_member(&mut self, tag: TagId, object: ObjectId) -> bool {
+    pub fn add_tag_member(&mut self, tag: TagId, object: ObjectId) -> Result<bool, IndexError> {
         let dict_key = DictKey::tag(tag);
-        let added = self.dictionary.entry(dict_key).or_default().add(object);
-        if added {
-            self.dictionary_tree.touch(dict_key);
-        }
-        added
+        self.dictionary.entry(dict_key).or_default();
+        Ok(self.change_postings(dict_key, |postings| postings.add(object))?.unwrap_or(false))
     }
 
     /// Remove `object` from tag `tag`'s postings. Returns whether it was there.
-    pub fn remove_tag_member(&mut self, tag: TagId, object: ObjectId) -> bool {
-        self.change_postings(DictKey::tag(tag), |postings| postings.remove(object)).unwrap_or(false)
+    pub fn remove_tag_member(&mut self, tag: TagId, object: ObjectId) -> Result<bool, IndexError> {
+        Ok(self.change_postings(DictKey::tag(tag), |postings| postings.remove(object))?.unwrap_or(false))
     }
 
     /// Whether `object` bears tag `tag`.
-    pub fn tag_contains(&self, tag: TagId, object: ObjectId) -> bool {
-        self.dictionary.get(&DictKey::tag(tag)).is_some_and(|postings| postings.objects.contains(object.to_u64()))
+    pub fn tag_contains(&self, tag: TagId, object: ObjectId) -> Result<bool, IndexError> {
+        Ok(self.members(&DictKey::tag(tag))?.is_some_and(|objects| objects.contains(object.to_u64())))
     }
 
     /// The objects bearing tag `tag`, as full ids.
-    pub fn tag_objects(&self, tag: TagId) -> Option<&RoaringTreemap> {
-        self.dictionary.get(&DictKey::tag(tag)).map(|postings| &postings.objects)
+    pub fn tag_objects(&self, tag: TagId) -> Result<Option<Cow<'_, RoaringTreemap>>, IndexError> {
+        self.members(&DictKey::tag(tag))
     }
 
     /// The objects bearing tag `tag`, copied.
-    pub fn tag_members(&self, tag: TagId) -> RoaringTreemap {
-        self.tag_objects(tag).cloned().unwrap_or_default()
+    pub fn tag_members(&self, tag: TagId) -> Result<RoaringTreemap, IndexError> {
+        Ok(self.tag_objects(tag)?.map(Cow::into_owned).unwrap_or_default())
     }
 
     /// Tags borne by at least one object, ascending.
@@ -828,8 +947,19 @@ impl TermIndex {
         let end = DictKey::tag(TagId::new(u32::MAX));
         self.dictionary
             .range(start..=end)
-            .filter(|(_, postings)| !postings.objects.is_empty())
+            .filter(|(_, postings)| postings.cardinality > 0)
             .map(|(dict_key, _)| TagId::new(dict_key.key))
+    }
+
+    /// How many tree-held posting lists are held in memory: those changed since the last
+    /// flush, or read for a change. Others are read through the device on demand.
+    pub fn held_tree_lists(&self) -> usize {
+        self.dictionary.values().filter(|postings| !postings.inline && postings.objects.is_some()).count()
+    }
+
+    /// How many objects bear tag `tag`, from its dictionary entry: no posting is read.
+    pub fn tag_cardinality(&self, tag: TagId) -> u64 {
+        self.dictionary.get(&DictKey::tag(tag)).map_or(0, |postings| postings.cardinality)
     }
 
     /// Number of tags borne by at least one object.
@@ -838,28 +968,31 @@ impl TermIndex {
     }
 
     /// The postings of `(key, value)`.
-    pub fn lookup_postings(&self, key: TagId, value: &Value) -> Option<&RoaringTreemap> {
-        self.term_id_of(key, value).and_then(|term_id| self.term_objects(term_id))
+    pub fn lookup_postings(&self, key: TagId, value: &Value) -> Result<Option<Cow<'_, RoaringTreemap>>, IndexError> {
+        match self.term_id_of(key, value) {
+            Some(term_id) => self.term_objects(term_id),
+            None => Ok(None),
+        }
     }
 
     /// Objects asserting `(key, value)`.
-    pub fn lookup(&self, key: TagId, value: &Value) -> RoaringTreemap {
-        self.lookup_postings(key, value).cloned().unwrap_or_default()
+    pub fn lookup(&self, key: TagId, value: &Value) -> Result<RoaringTreemap, IndexError> {
+        Ok(self.lookup_postings(key, value)?.map(Cow::into_owned).unwrap_or_default())
     }
 
     /// Objects whose `key` value lies within the bounds. Values of another
     /// type than a bound's never match.
-    pub fn range(&self, key: TagId, lower: Bound<&Value>, upper: Bound<&Value>) -> RoaringTreemap {
-        union(self.range_postings(key, lower, upper))
+    pub fn range(&self, key: TagId, lower: Bound<&Value>, upper: Bound<&Value>) -> Result<RoaringTreemap, IndexError> {
+        Ok(union(self.range_postings(key, lower, upper)?))
     }
 
     /// Objects whose `key` holds a text starting with `prefix`.
-    pub fn prefix(&self, key: TagId, prefix: &str) -> RoaringTreemap {
-        union(self.prefix_postings(key, prefix))
+    pub fn prefix(&self, key: TagId, prefix: &str) -> Result<RoaringTreemap, IndexError> {
+        Ok(union(self.prefix_postings(key, prefix)?))
     }
 
     /// The postings of each `key` term whose value lies within the bounds.
-    pub fn range_postings(&self, key: TagId, lower: Bound<&Value>, upper: Bound<&Value>) -> Vec<&RoaringTreemap> {
+    pub fn range_postings(&self, key: TagId, lower: Bound<&Value>, upper: Bound<&Value>) -> Result<Vec<Cow<'_, RoaringTreemap>>, IndexError> {
         let floor = match lower {
             Bound::Included(value) | Bound::Excluded(value) => NormalisedValue::of(value).0.prefix_floor(),
             Bound::Unbounded => NormalisedValue([0; 16]),
@@ -884,7 +1017,7 @@ impl TermIndex {
     }
 
     /// The postings of each `key` term holding a text starting with `prefix`.
-    pub fn prefix_postings(&self, key: TagId, prefix: &str) -> Vec<&RoaringTreemap> {
+    pub fn prefix_postings(&self, key: TagId, prefix: &str) -> Result<Vec<Cow<'_, RoaringTreemap>>, IndexError> {
         let (floor, ceiling) = NormalisedValue::text_prefix_bounds(prefix);
         self.union_where(key, floor, ceiling, |value| {
             matches!(value, Value::Text(text) if text.starts_with(prefix))
@@ -899,9 +1032,9 @@ impl TermIndex {
         floor: NormalisedValue,
         ceiling: NormalisedValue,
         matches: impl Fn(&Value) -> bool,
-    ) -> Vec<&RoaringTreemap> {
+    ) -> Result<Vec<Cow<'_, RoaringTreemap>>, IndexError> {
         if floor > ceiling {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let (start, end) = if self.hierarchies.contains_key(&key) {
             // shortcut: every node of the key, matched by full path; a walk of the trie in
@@ -913,7 +1046,7 @@ impl TermIndex {
         self.dictionary
             .range(start..=end)
             .filter(|(dict_key, _)| self.table.get(&dict_key.term_id).is_some_and(|term| matches(&term.value)))
-            .map(|(_, postings)| &postings.objects)
+            .filter_map(|(dict_key, _)| self.members(dict_key).transpose())
             .collect()
     }
 
@@ -924,7 +1057,7 @@ impl TermIndex {
         let start = DictKey::attr(key, 0, NormalisedValue([0; 16]), 0);
         let end = DictKey::attr(key, last_parent, NormalisedValue([0xFF; 16]), u64::MAX);
         self.dictionary.range(start..=end).filter_map(|(dict_key, postings)| {
-            self.table.get(&dict_key.term_id).map(|term| (&term.value, postings.objects.len()))
+            self.table.get(&dict_key.term_id).map(|term| (&term.value, postings.cardinality))
         })
     }
 
@@ -935,26 +1068,18 @@ impl TermIndex {
     /// `table_offset`, and the changed terms' containers to the postings tree
     /// in `postings`. The counter is the caller's to persist. Returns the
     /// postings entries written.
-    pub fn flush_to_regions<D: BlockDevice>(
+    pub fn flush_to_regions(
         &mut self,
-        device: &D,
+        device: &Arc<dyn BlockDevice>,
         dictionary_offset: u64,
         table_offset: u64,
         postings: PostingsArea,
     ) -> Result<usize, IndexError> {
         let mut changes = BTreeMap::new();
-        for dict_key in self.dictionary_tree.dirty() {
-            let containers = match self.dictionary.get(dict_key) {
-                Some(term_postings) if !term_postings.inline => containers_of(&term_postings.objects),
-                _ => BTreeMap::new(),
-            };
-            for key in self.postings_tree.keys_of(dict_key.term_id) {
-                if !containers.contains_key(&key.high) {
-                    changes.insert(key, None);
-                }
-            }
-            for (high, image) in containers {
-                changes.insert(PostingsKey { term_id: dict_key.term_id, high, snapshot: 0 }, Some(image));
+        let dirty: Vec<DictKey> = self.dictionary_tree.dirty().iter().copied().collect();
+        for dict_key in &dirty {
+            if let Some(term_postings) = self.dictionary.get(dict_key) {
+                changes.extend(term_postings.tree_changes(dict_key.term_id));
             }
         }
         let postings_written = self.postings_tree.flush(device, postings, changes)?;
@@ -1003,13 +1128,19 @@ impl TermIndex {
                 term_ids.into_iter().filter_map(|term_id| record(&term_id).transpose().map(|bytes| Ok((term_id, bytes?)))).collect()
             },
         )?;
+        // Every tree-held list, changed or only read for a change, is on the device now.
+        // shortcut: visits every entry; INDEX-DESIGN's dictionary read through the cache
+        // keeps only the changed ones (TODO(ENGINE14)).
+        for term_postings in self.dictionary.values_mut() {
+            term_postings.flushed();
+        }
         Ok(postings_written)
     }
 
     /// Read what [`Self::flush_to_regions`] wrote and restore the counter to
     /// `next_term_id`. Never-written regions are empty.
-    pub fn load_from_regions<D: BlockDevice>(
-        device: &D,
+    pub fn load_from_regions(
+        device: &Arc<dyn BlockDevice>,
         dictionary_offset: u64,
         table_offset: u64,
         postings: PostingsArea,
@@ -1021,7 +1152,7 @@ impl TermIndex {
             return Ok(index);
         }
         let table = Region::open(device, table_offset, BtreeKind::TermTable)?;
-        for (term_id, bytes) in table.entries::<D, u64>(device)? {
+        for (term_id, bytes) in table.entries::<_, u64>(device)? {
             if term_id >= index.next_term_id {
                 return Err(IndexError::TermIdAboveCounter { term_id, next_term_id: index.next_term_id });
             }
@@ -1040,14 +1171,11 @@ impl TermIndex {
                 *index.descendants.entry(ancestor).or_default() += 1;
             }
         }
+        // Only the routing: a term's containers are read when its members are, and checked
+        // against its cardinality then. TODO(RECONCILE9): containers of no tree-held term.
         index.postings_tree = PersistedPostings::load(device, postings)?;
-        let mut tree_held: BTreeMap<u64, RoaringTreemap> = BTreeMap::new();
-        for (key, image) in index.postings_tree.images() {
-            let objects = tree_held.entry(key.term_id).or_default();
-            objects.extend(decode_container(image)?.into_iter().map(|low| key.high << 16 | u64::from(low)));
-        }
         let dictionary = Region::open(device, dictionary_offset, BtreeKind::TermDictionary)?;
-        for (dict_key, bytes) in dictionary.entries::<D, DictKey>(device)? {
+        for (dict_key, bytes) in dictionary.entries::<_, DictKey>(device)? {
             let known = match dict_key.kind {
                 TERM_KIND_TAG => dict_key.term_id == u64::from(dict_key.key),
                 TERM_KIND_RELATION => index.relations.get(&dict_key.term_id).is_some_and(|term| {
@@ -1071,21 +1199,7 @@ impl TermIndex {
             if !known {
                 return Err(IndexError::UnknownTerm(dict_key.term_id));
             }
-            let (mut postings, cardinality) = decode_dict_entry(&bytes)?;
-            if !postings.inline {
-                postings.objects = tree_held.remove(&dict_key.term_id).unwrap_or_default();
-            }
-            if postings.objects.len() != cardinality {
-                return Err(IndexError::CorruptDictEntry("cardinality disagrees with postings"));
-            }
-            index.dictionary.insert(dict_key, postings);
-        }
-        if let Some(term_id) = tree_held.keys().next() {
-            return Err(IndexError::CorruptDictEntry(if index.table.contains_key(term_id) {
-                "postings in the tree for an inline term"
-            } else {
-                "postings in the tree for no term"
-            }));
+            index.dictionary.insert(dict_key, decode_dict_entry(&bytes)?);
         }
         index.table_tree = LiveTree::opened(table);
         index.dictionary_tree = LiveTree::opened(dictionary);
@@ -1093,8 +1207,8 @@ impl TermIndex {
     }
 }
 
-fn union(postings: Vec<&RoaringTreemap>) -> RoaringTreemap {
-    postings.into_iter().fold(RoaringTreemap::new(), |acc, objects| acc | objects)
+fn union(postings: Vec<Cow<'_, RoaringTreemap>>) -> RoaringTreemap {
+    postings.into_iter().fold(RoaringTreemap::new(), |acc, objects| acc | objects.as_ref())
 }
 
 fn region_params(kind: BtreeKind) -> RegionParams {
@@ -1111,26 +1225,27 @@ fn region_is_blank<D: BlockDevice>(device: &D, offset: u64) -> Result<bool, Inde
 /// when they are in the postings tree.
 fn encode_dict_entry(flags: u8, postings: &TermPostings) -> Vec<u8> {
     let mut entry = DictEntry {
-        cardinality: postings.objects.len(),
+        cardinality: postings.cardinality,
         // TODO(INDEX17): the LSN of the last change, which reclamation reads.
         last_modify_lsn: 0,
         generation: postings.generation,
         flags,
         ..DictEntry::default()
     };
-    if postings.inline {
+    if postings.inline
+        && let Some(objects) = &postings.objects
+    {
         entry.flags |= DICT_FLAG_INLINE;
-        entry.inline_count = postings.objects.len() as u8;
-        for (slot, id) in entry.inline.iter_mut().zip(postings.objects.iter()) {
+        entry.inline_count = objects.len() as u8;
+        for (slot, id) in entry.inline.iter_mut().zip(objects.iter()) {
             *slot = id;
         }
     }
     bytemuck::bytes_of(&entry).to_vec()
 }
 
-/// The postings a `DictEntry` holds (empty when they are in the tree) and
-/// its cardinality.
-fn decode_dict_entry(bytes: &[u8]) -> Result<(TermPostings, u64), IndexError> {
+/// The postings a `DictEntry` holds: inline ones held, tree-held ones left on the device.
+fn decode_dict_entry(bytes: &[u8]) -> Result<TermPostings, IndexError> {
     if bytes.len() != DICT_ENTRY_SIZE {
         return Err(IndexError::CorruptDictEntry("not a 56-byte entry"));
     }
@@ -1141,11 +1256,15 @@ fn decode_dict_entry(bytes: &[u8]) -> Result<(TermPostings, u64), IndexError> {
         if count > INLINE_POSTINGS_MAX {
             return Err(IndexError::CorruptDictEntry("inline count above four"));
         }
-        entry.inline[..count].iter().copied().collect()
+        let objects: RoaringTreemap = entry.inline[..count].iter().copied().collect();
+        if objects.len() != entry.cardinality {
+            return Err(IndexError::CorruptDictEntry("cardinality disagrees with postings"));
+        }
+        Some(objects)
     } else {
-        RoaringTreemap::new()
+        None
     };
-    Ok((TermPostings { objects, generation: entry.generation, inline }, entry.cardinality))
+    Ok(TermPostings { objects, cardinality: entry.cardinality, generation: entry.generation, inline, ..TermPostings::default() })
 }
 
 /// The head, then the value's INDEX-DESIGN§1.1 encoding padded to 8 bytes; a hierarchy
@@ -1222,8 +1341,18 @@ mod tests {
         ObjectId::from_parts(0, local)
     }
 
-    fn device(dir: &TempDir) -> FileBlockDevice {
-        FileBlockDevice::open(&dir.path().join("terms.img"), 2 << 20).unwrap()
+    fn device(dir: &TempDir) -> Arc<dyn BlockDevice> {
+        Arc::new(FileBlockDevice::open(&dir.path().join("terms.img"), 2 << 20).unwrap())
+    }
+
+    /// The n-gram candidates of `pattern`, read without error.
+    fn candidates(index: &TermIndex, key: TagId, pattern: &str) -> Option<RoaringTreemap> {
+        index.gram_candidates(key, pattern).unwrap()
+    }
+
+    /// The union of a read's posting lists.
+    fn united(postings: Result<Vec<Cow<'_, RoaringTreemap>>, IndexError>) -> RoaringTreemap {
+        union(postings.unwrap())
     }
 
     /// Assert `(key, value)` on object `local`, its roll-ups too, as the engine does.
@@ -1236,8 +1365,8 @@ mod tests {
         term_id
     }
 
-    fn locals(objects: RoaringTreemap) -> Vec<u32> {
-        objects.iter().map(|id| id as u32).collect()
+    fn locals(objects: Result<RoaringTreemap, IndexError>) -> Vec<u32> {
+        objects.unwrap().iter().map(|id| id as u32).collect()
     }
 
     #[test]
@@ -1285,8 +1414,8 @@ mod tests {
         for (local, value) in values.iter().enumerate() {
             assert_eq!(locals(index.lookup(KEY, value)), [local as u32 + 1], "{value:?}");
         }
-        assert!(index.lookup(KEY, &Value::Int(42)).is_empty());
-        assert!(index.lookup(TagId::new(8), &Value::Int(-42)).is_empty());
+        assert!(index.lookup(KEY, &Value::Int(42)).unwrap().is_empty());
+        assert!(index.lookup(TagId::new(8), &Value::Int(-42)).unwrap().is_empty());
     }
 
     #[test]
@@ -1408,9 +1537,9 @@ mod tests {
         set(&mut index, KEY, Value::Blob(vec![9; 200]), 3);
         index.intern(KEY, &Value::Int(0)).unwrap();
         for local in 0..9 {
-            index.add_tag_member(TagId::new(3), ObjectId::from_parts(1, (1 << 33) + local));
+            index.add_tag_member(TagId::new(3), ObjectId::from_parts(1, (1 << 33) + local)).unwrap();
         }
-        index.add_tag_member(TagId::new(4), object(5));
+        index.add_tag_member(TagId::new(4), object(5)).unwrap();
         let target = ObjectId::from_parts(1, 77);
         let relation = index.intern_relation(TagId::new(11), target);
         assert_eq!(index.intern_relation(TagId::new(11), target), relation);
@@ -1421,9 +1550,11 @@ mod tests {
         assert_eq!(back, index);
         assert_eq!(back.relation(relation), Some((TagId::new(11), target)));
         assert_eq!(back.relation_term_id(TagId::new(11), target), Some(relation));
-        assert!(back.term_objects(relation).unwrap().contains(object(2).to_u64()));
+        assert!(back.term_objects(relation).unwrap().unwrap().contains(object(2).to_u64()));
         assert_eq!(back.tags().collect::<Vec<_>>(), [TagId::new(3), TagId::new(4)]);
-        assert!(back.tag_contains(TagId::new(3), ObjectId::from_parts(1, (1 << 33) + 8)));
+        assert!(back.tag_contains(TagId::new(3), ObjectId::from_parts(1, (1 << 33) + 8)).unwrap());
+        assert_eq!(back.term_objects(many).unwrap().unwrap().len(), 20, "read from the tree on demand");
+        assert!(back.dictionary.values().all(|postings| postings.inline || postings.objects.is_none()), "no tree-held list read at load");
     }
 
     #[test]
@@ -1434,23 +1565,45 @@ mod tests {
         let tag = TagId::new(9);
         let in_tree = |index: &TermIndex| !index.dictionary[&DictKey::tag(tag)].inline;
         for local in 1..=4 {
-            index.add_tag_member(tag, object(local));
+            index.add_tag_member(tag, object(local)).unwrap();
         }
         assert!(!in_tree(&index), "four objects stay inline");
-        index.add_tag_member(tag, object(5));
+        index.add_tag_member(tag, object(5)).unwrap();
         assert!(in_tree(&index), "the fifth promotes");
         index.flush_to_regions(&device, 0, TABLE_OFFSET, area()).unwrap();
-        assert_eq!(index.postings_tree.images().len(), 1);
-        index.remove_tag_member(tag, object(5));
-        index.remove_tag_member(tag, object(4));
+        assert_eq!(index.postings_tree.read(u64::from(tag.raw())).unwrap().1.len(), 1);
+        index.remove_tag_member(tag, object(5)).unwrap();
+        index.remove_tag_member(tag, object(4)).unwrap();
         assert!(in_tree(&index), "three stay in the tree");
-        index.remove_tag_member(tag, object(3));
+        index.remove_tag_member(tag, object(3)).unwrap();
         assert!(!in_tree(&index), "two demote");
         index.flush_to_regions(&device, 0, TABLE_OFFSET, area()).unwrap();
-        assert!(index.postings_tree.images().is_empty(), "the container is whited out");
+        assert!(index.postings_tree.read(u64::from(tag.raw())).unwrap().1.is_empty(), "the container is whited out");
         let back = load(&device, index.next_term_id()).unwrap();
         assert_eq!(back, index);
-        assert_eq!(back.tag_members(tag).iter().collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(back.tag_members(tag).unwrap().iter().collect::<Vec<_>>(), [1, 2]);
+    }
+
+    #[test]
+    fn a_change_to_a_tree_held_list_rewrites_only_its_changed_window() {
+        let dir = TempDir::new().unwrap();
+        let device = device(&dir);
+        let mut index = TermIndex::new();
+        let tag = TagId::new(9);
+        let spread = |window: u64| ObjectId::from_parts(0, window << 16);
+        for window in 0..10 {
+            index.add_tag_member(tag, spread(window)).unwrap();
+        }
+        assert_eq!(index.flush_to_regions(&device, 0, TABLE_OFFSET, area()).unwrap(), 10, "a container per window");
+        let mut back = load(&device, index.next_term_id()).unwrap();
+        back.add_tag_member(tag, ObjectId::from_parts(0, (3 << 16) | 1)).unwrap();
+        assert_eq!(back.flush_to_regions(&device, 0, TABLE_OFFSET, area()).unwrap(), 1, "window 3 alone");
+        back.remove_tag_member(tag, spread(7)).unwrap();
+        assert_eq!(back.flush_to_regions(&device, 0, TABLE_OFFSET, area()).unwrap(), 1, "window 7's whiteout");
+        let reopened = load(&device, back.next_term_id()).unwrap();
+        let members = reopened.tag_members(tag).unwrap();
+        assert_eq!(members.len(), 10);
+        assert!(members.contains(ObjectId::from_parts(0, (3 << 16) | 1).to_u64()) && !members.contains(spread(7).to_u64()));
     }
 
     fn area() -> PostingsArea {
@@ -1464,7 +1617,7 @@ mod tests {
 
     const POSTINGS_ROOT: u64 = 512 * 1024;
 
-    fn load(device: &FileBlockDevice, next_term_id: u64) -> Result<TermIndex, IndexError> {
+    fn load(device: &Arc<dyn BlockDevice>, next_term_id: u64) -> Result<TermIndex, IndexError> {
         TermIndex::load_from_regions(device, 0, TABLE_OFFSET, area(), next_term_id)
     }
 
@@ -1492,10 +1645,10 @@ mod tests {
             assert_eq!(set(&mut index, KEY, name.clone(), local), term_id);
         }
         assert!(!grams_dirty(&index), "object writes never touch n-gram postings");
-        assert_eq!(index.gram_candidates(KEY, "x tw").unwrap().iter().collect::<Vec<_>>(), [term_id]);
-        assert_eq!(index.gram_candidates(KEY, "tw"), None, "shorter than a gram");
-        assert!(index.gram_candidates(KEY, "zzz").unwrap().is_empty());
-        assert_eq!(index.gram_candidates(TagId::new(8), "aph"), None, "no n-grams on that key");
+        assert_eq!(candidates(&index,KEY, "x tw").unwrap().iter().collect::<Vec<_>>(), [term_id]);
+        assert_eq!(candidates(&index,KEY, "tw"), None, "shorter than a gram");
+        assert!(candidates(&index,KEY, "zzz").unwrap().is_empty());
+        assert_eq!(candidates(&index,TagId::new(8), "aph"), None, "no n-grams on that key");
     }
 
     #[test]
@@ -1505,26 +1658,26 @@ mod tests {
         let mut index = grammed(None);
         let twin = set(&mut index, KEY, Value::Text("aphex twin".into()), 1);
         let twins = set(&mut index, KEY, Value::Text("twin peaks".into()), 2);
-        assert_eq!(index.gram_candidates(KEY, "twin").unwrap().iter().collect::<Vec<_>>(), [twin, twins]);
-        index.remove_from_grams(twin);
-        assert_eq!(index.gram_candidates(KEY, "twin").unwrap().iter().collect::<Vec<_>>(), [twins]);
-        assert!(index.gram_candidates(KEY, "aphex").unwrap().is_empty(), "gone from every gram");
+        assert_eq!(candidates(&index,KEY, "twin").unwrap().iter().collect::<Vec<_>>(), [twin, twins]);
+        index.remove_from_grams(twin).unwrap();
+        assert_eq!(candidates(&index,KEY, "twin").unwrap().iter().collect::<Vec<_>>(), [twins]);
+        assert!(candidates(&index,KEY, "aphex").unwrap().is_empty(), "gone from every gram");
         index.flush_to_regions(&device, 0, TABLE_OFFSET, area()).unwrap();
 
         let mut back = load(&device, index.next_term_id()).unwrap();
         back.set_key_options(&BTreeMap::from([(KEY, KeyOptions { hierarchy_sep: None, ngram: 3, single: false })]));
         assert_eq!(back, index);
-        assert_eq!(back.gram_candidates(KEY, "peak").unwrap().iter().collect::<Vec<_>>(), [twins]);
+        assert_eq!(candidates(&back,KEY, "peak").unwrap().iter().collect::<Vec<_>>(), [twins]);
     }
 
     #[test]
     fn a_hierarchical_keys_grams_are_of_its_components() {
         let mut index = grammed(Some('/'));
         let leaf = set(&mut index, KEY, Value::Text("/usr/lib/libfoo.so".into()), 1);
-        assert_eq!(index.gram_candidates(KEY, "libf").unwrap().iter().collect::<Vec<_>>(), [leaf]);
+        assert_eq!(candidates(&index,KEY, "libf").unwrap().iter().collect::<Vec<_>>(), [leaf]);
         let lib = node(&index, "/usr/lib");
-        assert_eq!(index.gram_candidates(KEY, "lib").unwrap().iter().collect::<Vec<_>>(), [lib, leaf]);
-        assert!(index.gram_candidates(KEY, "r/l").unwrap().is_empty(), "no gram spans a separator");
+        assert_eq!(candidates(&index,KEY, "lib").unwrap().iter().collect::<Vec<_>>(), [lib, leaf]);
+        assert!(candidates(&index,KEY, "r/l").unwrap().is_empty(), "no gram spans a separator");
     }
 
     #[test]
@@ -1547,9 +1700,9 @@ mod tests {
                 .filter(|(_, value)| *value == path || value.starts_with(&format!("{path}/")))
                 .map(|(local, _)| object(local as u64).to_u64())
                 .collect();
-            let postings = index.under_postings(KEY, &Value::Text(path.into()));
+            let postings = index.under_postings(KEY, &Value::Text(path.into())).unwrap();
             assert!(postings.len() as u64 <= 1 + ROLLUP_THRESHOLD, "`{path}` reads {} posting lists", postings.len());
-            assert_eq!(postings.into_iter().fold(RoaringTreemap::new(), |union, objects| union | objects), expected, "`{path}`");
+            assert_eq!(union(postings), expected, "`{path}`");
         }
     }
 
@@ -1569,7 +1722,7 @@ mod tests {
             set(&mut index, KEY, Value::Text((*value).into()), local as u64);
         }
         let matched = |pattern: &str| -> Vec<u32> {
-            locals(index.contains_postings(KEY, pattern).into_iter().fold(RoaringTreemap::new(), |union, objects| union | objects))
+            locals(Ok(united(index.contains_postings(KEY, pattern))))
         };
         assert_eq!(matched("lib/libc"), [0, 1, 2, 6]);
         assert_eq!(matched("usr/lib/libc"), [0, 6], "an interior part is a whole component");
@@ -1611,7 +1764,7 @@ mod tests {
         // Every node above the leaves has a roll-up; the subtree query reads one posting list.
         assert!(index.rollup_of(set_node).is_some());
         assert_eq!(index.rollups_covering(leaf).len(), 3);
-        let subtree = index.subtree_postings(node(&index, "/data"));
+        let subtree = index.subtree_postings(node(&index, "/data")).unwrap();
         assert_eq!(subtree.len(), 1);
         assert_eq!(subtree[0].len(), 100_000, "the roll-up was built from the postings below it");
     }
@@ -1627,12 +1780,12 @@ mod tests {
         }
         let group = node(&index, "/d/g3");
         assert_eq!(index.rollup_of(group), None);
-        assert_eq!(index.subtree_postings(group).len(), 21, "the group and its twenty files");
+        assert_eq!(index.subtree_postings(group).unwrap().len(), 21, "the group and its twenty files");
         let d = node(&index, "/d");
         assert!(index.rollup_of(d).is_some());
-        let subtree = index.subtree_postings(d);
+        let subtree = index.subtree_postings(d).unwrap();
         assert!(subtree.len() as u64 <= ROLLUP_THRESHOLD);
-        assert_eq!(subtree.into_iter().fold(RoaringTreemap::new(), |union, objects| union | objects).len(), 200);
+        assert_eq!(union(subtree).len(), 200);
     }
 
     #[test]
@@ -1682,8 +1835,8 @@ mod tests {
     fn removing_the_last_posting_keeps_the_term_and_its_id() {
         let mut index = TermIndex::new();
         let term_id = set(&mut index, KEY, Value::Int(1), 1);
-        assert!(index.remove_posting(term_id, object(1)));
-        assert!(index.lookup(KEY, &Value::Int(1)).is_empty());
+        assert!(index.remove_posting(term_id, object(1)).unwrap());
+        assert!(index.lookup(KEY, &Value::Int(1)).unwrap().is_empty());
         assert_eq!(index.intern(KEY, &Value::Int(1)).unwrap(), term_id);
         assert_eq!(index.intern(KEY, &Value::Int(2)).unwrap(), term_id + 1);
     }

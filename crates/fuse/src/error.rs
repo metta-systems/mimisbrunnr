@@ -10,4 +10,8 @@ pub enum FuseError {
     /// holding it). Treated as fatal.
     #[error("internal lock poisoned: {0}")]
     LockPoisoned(&'static str),
+
+    /// Reading postings from the index failed.
+    #[error("index: {0}")]
+    Index(#[from] mimisbrunnr_index::IndexError),
 }

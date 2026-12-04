@@ -187,7 +187,7 @@ impl Engine {
         rec.state_ns = ts.physical_ns;
 
         // Drop from indices.
-        self.remove_postings(oid);
+        self.remove_postings(oid)?;
         let _ = self.forward_index.remove_object(oid);
 
         self.oplog
@@ -208,31 +208,31 @@ impl Engine {
 
     /// Add direct tag `tag` and post the tags it newly brings. Returns
     /// whether it was new.
-    fn apply_add_tag(&mut self, oid: ObjectId, tag: TagId, modified_ns: i64) -> bool {
+    fn apply_add_tag(&mut self, oid: ObjectId, tag: TagId, modified_ns: i64) -> Result<bool, EngineError> {
         let before = self.tag_closure(oid);
         if !self.forward_index.add_tag(oid, tag, modified_ns) {
-            return false;
+            return Ok(false);
         }
         let gained: Vec<TagId> = self.tag_closure(oid).difference(&before).copied().collect();
         for gained_tag in gained {
-            self.terms.add_tag_member(gained_tag, oid);
+            self.terms.add_tag_member(gained_tag, oid)?;
         }
-        true
+        Ok(true)
     }
 
     /// Remove direct tag `tag` and unpost the tags no remaining direct tag
     /// implies. Returns whether it was direct.
-    fn apply_remove_tag(&mut self, oid: ObjectId, tag: TagId, modified_ns: i64) -> bool {
+    fn apply_remove_tag(&mut self, oid: ObjectId, tag: TagId, modified_ns: i64) -> Result<bool, EngineError> {
         let before = self.tag_closure(oid);
         if !self.forward_index.remove_tag(oid, tag, modified_ns) {
-            return false;
+            return Ok(false);
         }
         self.leave_collection(oid, u64::from(tag.raw()));
         let lost: Vec<TagId> = before.difference(&self.tag_closure(oid)).copied().collect();
         for lost_tag in lost {
-            self.terms.remove_tag_member(lost_tag, oid);
+            self.terms.remove_tag_member(lost_tag, oid)?;
         }
-        true
+        Ok(true)
     }
 
     /// Add direct attribute or relation term `term_id` and its posting.
@@ -249,10 +249,10 @@ impl Engine {
     }
 
     /// Remove direct attribute or relation term `term_id` and its posting.
-    fn apply_remove_term(&mut self, oid: ObjectId, term_id: u64, modified_ns: i64) -> bool {
+    fn apply_remove_term(&mut self, oid: ObjectId, term_id: u64, modified_ns: i64) -> Result<bool, EngineError> {
         let removed = self.forward_index.remove_term(oid, term_id, modified_ns);
         if removed {
-            self.terms.remove_posting(term_id, oid);
+            self.terms.remove_posting(term_id, oid)?;
             self.leave_collection(oid, term_id);
             // A roll-up stays while another of the object's terms lies under it.
             let kept: std::collections::BTreeSet<u64> = self
@@ -262,11 +262,11 @@ impl Engine {
                 .unwrap_or_default();
             for rollup in self.terms.rollups_covering(term_id) {
                 if !kept.contains(&rollup) {
-                    self.terms.remove_posting(rollup, oid);
+                    self.terms.remove_posting(rollup, oid)?;
                 }
             }
         }
-        removed
+        Ok(removed)
     }
 
     /// Drop `oid`'s place in collection `term_id`: its order slot names the
@@ -316,9 +316,9 @@ impl Engine {
 
     /// Take every value of single-valued `key` but `keep` off `oid`, as `SetAttr` on such
     /// a key does in the same mutation, on replay too. Returns how many it took.
-    fn replace_single_value(&mut self, oid: ObjectId, key: TagId, keep: u64, modified_ns: i64) -> u16 {
+    fn replace_single_value(&mut self, oid: ObjectId, key: TagId, keep: u64, modified_ns: i64) -> Result<u16, EngineError> {
         if !self.ontology.tags.get(&key).is_some_and(|def| def.key_options.single) {
-            return 0;
+            return Ok(0);
         }
         let others: Vec<u64> = self.forward_index.entry(oid).map_or_else(Vec::new, |entry| {
             entry
@@ -328,7 +328,11 @@ impl Engine {
                 .filter(|&term_id| term_id != keep && self.terms.term(term_id).is_some_and(|(term_key, _)| term_key == key))
                 .collect()
         });
-        others.into_iter().filter(|&term_id| self.apply_remove_term(oid, term_id, modified_ns)).count() as u16
+        let mut taken = 0;
+        for term_id in others {
+            taken += u16::from(self.apply_remove_term(oid, term_id, modified_ns)?);
+        }
+        Ok(taken)
     }
 
     /// Respace `term_id` at 2²⁰ intervals and rewrite the order slots it moves.
@@ -375,7 +379,7 @@ impl Engine {
     }
 
     /// Drop `oid` from the postings of every term of its closure.
-    fn remove_postings(&mut self, oid: ObjectId) {
+    fn remove_postings(&mut self, oid: ObjectId) -> Result<(), EngineError> {
         let orders: Vec<(u64, u64)> =
             self.forward_index.entry(oid).map(|entry| entry.orders.iter().map(|(term, order)| (*term, *order)).collect()).unwrap_or_default();
         for (term_id, order) in orders {
@@ -384,14 +388,15 @@ impl Engine {
         let tags = self.tag_closure(oid);
         let terms: Vec<u64> = self.forward_index.entry(oid).map(|entry| entry.terms.iter().copied().collect()).unwrap_or_default();
         for tag in tags {
-            self.terms.remove_tag_member(tag, oid);
+            self.terms.remove_tag_member(tag, oid)?;
         }
         for term_id in terms {
-            self.terms.remove_posting(term_id, oid);
+            self.terms.remove_posting(term_id, oid)?;
             for rollup in self.terms.rollups_covering(term_id) {
-                self.terms.remove_posting(rollup, oid);
+                self.terms.remove_posting(rollup, oid)?;
             }
         }
+        Ok(())
     }
 
     /// Rebuild the closure tables from the ontology's rules.
@@ -445,7 +450,7 @@ impl Engine {
         }
         let ts = self.clock.now();
         // The record is untouched: the forward entry times assertion changes.
-        self.apply_add_tag(oid, tag, ts.physical_ns);
+        self.apply_add_tag(oid, tag, ts.physical_ns)?;
         // Watch hook only for the direct tag: implied tags follow from it.
         self.subscriptions
             .on_tag_added(oid, tag, 0, ts.physical_ns);
@@ -462,7 +467,7 @@ impl Engine {
             return Err(EngineError::ObjectNotFound(oid));
         }
         let ts = self.clock.now();
-        self.apply_remove_tag(oid, tag, ts.physical_ns);
+        self.apply_remove_tag(oid, tag, ts.physical_ns)?;
 
         self.subscriptions
             .on_tag_removed(oid, tag, 0, ts.physical_ns);
@@ -491,7 +496,7 @@ impl Engine {
         let ts = self.clock.now();
         let term_id = self.terms.intern(key, &value)?;
         self.apply_add_term(oid, term_id, ts.physical_ns)?;
-        self.replace_single_value(oid, key, term_id, ts.physical_ns);
+        self.replace_single_value(oid, key, term_id, ts.physical_ns)?;
 
         self.subscriptions
             .on_content_changed(oid, 0, ts.physical_ns);
@@ -510,7 +515,7 @@ impl Engine {
         if self.terms.term(term_id).is_none() {
             return Err(mimisbrunnr_index::IndexError::UnknownTerm(term_id).into());
         }
-        self.apply_remove_term(oid, term_id, ts.physical_ns);
+        self.apply_remove_term(oid, term_id, ts.physical_ns)?;
 
         self.subscriptions
             .on_content_changed(oid, 0, ts.physical_ns);
@@ -557,7 +562,7 @@ impl Engine {
         }
         let ts = self.clock.now();
         if let Some(term_id) = self.terms.relation_term_id(predicate, target) {
-            self.apply_remove_term(oid, term_id, ts.physical_ns);
+            self.apply_remove_term(oid, term_id, ts.physical_ns)?;
         }
         self.oplog.record(
             OpKind::RemoveRelation {
@@ -848,7 +853,7 @@ impl Engine {
         if let Some(rec) = self.object_table.get_mut(oid.to_u64()) {
             rec.set_state(ObjectState::Tombstoned);
         }
-        self.remove_postings(oid);
+        self.remove_postings(oid)?;
         self.forward_index.remove_object(oid);
         Ok(())
     }
@@ -869,7 +874,7 @@ impl Engine {
         self.ensure_record(oid);
         // shortcut: replay does not carry entry timestamps here, so a replayed
         // change leaves `modified_ns` at 0 until the next live change.
-        self.apply_add_tag(oid, tag, 0);
+        self.apply_add_tag(oid, tag, 0)?;
         Ok(())
     }
 
@@ -882,7 +887,7 @@ impl Engine {
         if self.object_table.get(oid.to_u64()).is_none() {
             return Ok(());
         }
-        self.apply_remove_tag(oid, tag, 0);
+        self.apply_remove_tag(oid, tag, 0)?;
         Ok(())
     }
 
@@ -898,7 +903,7 @@ impl Engine {
         // value gets the `TermId` it had (INDEX-DESIGN§1.2).
         let term_id = self.terms.intern(key, &value)?;
         self.apply_add_term(oid, term_id, 0)?;
-        self.replace_single_value(oid, key, term_id, 0);
+        self.replace_single_value(oid, key, term_id, 0)?;
         Ok(())
     }
 
@@ -911,7 +916,7 @@ impl Engine {
         if self.terms.term(term_id).is_none() {
             return Err(mimisbrunnr_index::IndexError::UnknownTerm(term_id).into());
         }
-        self.apply_remove_term(oid, term_id, 0);
+        self.apply_remove_term(oid, term_id, 0)?;
         Ok(())
     }
 
@@ -936,7 +941,7 @@ impl Engine {
         _lsn: u64,
     ) -> Result<(), EngineError> {
         if let Some(term_id) = self.terms.relation_term_id(predicate, target) {
-            self.apply_remove_term(oid, term_id, 0);
+            self.apply_remove_term(oid, term_id, 0)?;
         }
         Ok(())
     }
@@ -977,7 +982,7 @@ impl Engine {
 
     /// Quickly probe whether a tag has at least one member object.
     pub fn tag_has_members(&self, tag: TagId) -> bool {
-        self.terms.tag_objects(tag).is_some_and(|objects| !objects.is_empty())
+        self.terms.tag_cardinality(tag) > 0
     }
 
     /// Diagnostic — total bytes the object table would occupy if flushed

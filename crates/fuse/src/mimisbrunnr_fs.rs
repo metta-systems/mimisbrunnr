@@ -13,7 +13,7 @@ use fuser::{
     Errno, FileAttr, FileHandle, FileType, Filesystem, Generation, INodeNo, LockOwner, OpenFlags,
     ReplyAttr, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyWrite, Request, WriteFlags,
 };
-use log::trace;
+use log::{trace, warn};
 use mimisbrunnr_types::ObjectId;
 
 use crate::attr::{VfsAttr, VfsAttrKind};
@@ -160,7 +160,11 @@ impl Filesystem for MimisbrunnrFs<'static> {
         trace!("fuse::lookup parent={} name={name_str:?}", parent.0);
         let parent = self.translate(InodeId(parent.0));
         match self.vfs.lookup(parent, name_str) {
-            Some(entry) => {
+            Err(error) => {
+                warn!("fuse::lookup failed: {error}");
+                reply.error(Errno::EIO);
+            }
+            Ok(Some(entry)) => {
                 let attr = match self.vfs.getattr(entry.inode) {
                     Some(a) => a,
                     None => {
@@ -172,7 +176,7 @@ impl Filesystem for MimisbrunnrFs<'static> {
                 let file_attr = self.make_file_attr(entry.inode, attr, oid);
                 reply.entry(&TTL, &file_attr, Generation(0));
             }
-            None => reply.error(Errno::ENOENT),
+            Ok(None) => reply.error(Errno::ENOENT),
         }
     }
 
@@ -199,7 +203,14 @@ impl Filesystem for MimisbrunnrFs<'static> {
         mut reply: ReplyDirectory,
     ) {
         let inode = self.translate(InodeId(ino.0));
-        let listing = self.vfs.readdir(inode);
+        let listing = match self.vfs.readdir(inode) {
+            Ok(listing) => listing,
+            Err(error) => {
+                warn!("fuse::readdir failed: {error}");
+                reply.error(Errno::EIO);
+                return;
+            }
+        };
 
         for (i, (name, entry)) in listing.iter().enumerate().skip(offset as usize) {
             let attr = match self.vfs.getattr(entry.inode) {

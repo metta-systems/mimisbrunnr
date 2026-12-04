@@ -5,7 +5,7 @@
 //! one entry per non-empty 65 536-id window, each holding the window's low
 //! 16 bits as an array, bitmap or run container.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 use {
     bytemuck::{Pod, Zeroable},
@@ -174,31 +174,45 @@ const REGION_SIZE: u64 = 1 << REGION_SIZE_LOG2;
 /// Payload bytes a rebuilt leaf is filled to, leaving the rest for appended runs.
 const LEAF_FILL: usize = 96 * 1024;
 
-/// The tree as last written: every container image and the leaves'
-/// separators and offsets, so a flush appends only what changed.
-#[derive(Debug, Clone, Default, PartialEq)]
+/// The tree's routing as last written or read: the leaves' separators and offsets. Its
+/// containers stay on the device and are read through it on demand (ENGINE-DESIGN§2.1).
+#[derive(Clone, Default)]
 pub struct PersistedPostings {
-    images: BTreeMap<PostingsKey, Vec<u8>>,
     /// `(separator, leaf offset)`, ascending; the first separator is the smallest key.
     leaves: Vec<(PostingsKey, u64)>,
+    /// The device the tree was last written to or read from.
+    device: Option<Arc<dyn BlockDevice>>,
+}
+
+impl std::fmt::Debug for PersistedPostings {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("PersistedPostings").field("leaves", &self.leaves).finish()
+    }
+}
+
+/// The routing, not the device handle.
+impl PartialEq for PersistedPostings {
+    fn eq(&self, other: &Self) -> bool {
+        self.leaves == other.leaves
+    }
 }
 
 impl PersistedPostings {
-    /// Apply `changes` — a container's new image, `None` for a removed one —
-    /// to the tree. When the tree is already there, each container that
-    /// differs from its image and each removed one's whiteout is appended to
-    /// the leaf that routes it and nothing else is written; when a leaf has
-    /// no room, or the area moved, the tree is rebuilt from every image.
-    /// Returns the number of entries written.
-    pub fn flush<D: BlockDevice>(
+    /// Apply `changes` — a container's new image, `None` for a removed one — to the tree
+    /// on `device`. When the tree is already there, each change is appended to the leaf
+    /// that routes it and nothing else is written; when a leaf has no room, or the area
+    /// moved, the tree is rebuilt from every container. Returns the number of entries
+    /// written.
+    pub fn flush(
         &mut self,
-        device: &D,
+        device: &Arc<dyn BlockDevice>,
         area: PostingsArea,
         changes: BTreeMap<PostingsKey, Option<Vec<u8>>>,
     ) -> Result<usize, IndexError> {
-        let changes: Vec<(PostingsKey, Option<Vec<u8>>)> =
-            changes.into_iter().filter(|(key, image)| self.images.get(key) != image.as_ref()).collect();
-        let built = !self.leaves.is_empty() && self.leaves.iter().all(|(_, offset)| in_area(area, *offset));
+        let changes: Vec<(PostingsKey, Option<Vec<u8>>)> = changes.into_iter().collect();
+        let built = !self.leaves.is_empty()
+            && self.leaves.iter().all(|(_, offset)| in_area(area, *offset))
+            && self.device.as_ref().is_some_and(|held| Arc::ptr_eq(held, device));
         let mut written = 0;
         let mut full = false;
         if built {
@@ -221,25 +235,55 @@ impl PersistedPostings {
                 }
             }
         }
-        let rebuild = !built || full;
-        for (key, image) in changes {
-            match image {
-                Some(image) => self.images.insert(key, image),
-                None => self.images.remove(&key),
-            };
-        }
-        if rebuild {
-            let images = std::mem::take(&mut self.images);
-            return self.rebuild(device, area, images);
+        if !built || full {
+            // Every container: the tree's as held (read through its device), then the changes.
+            let mut containers = self.containers(None)?;
+            for (key, image) in changes {
+                match image {
+                    Some(image) => containers.insert(key, image),
+                    None => containers.remove(&key),
+                };
+            }
+            let written = self.rebuild(device, area, containers)?;
+            self.device = Some(Arc::clone(device));
+            return Ok(written);
         }
         Ok(written)
     }
 
-    /// The keys of `term_id`'s containers as last written or read.
-    pub fn keys_of(&self, term_id: u64) -> Vec<PostingsKey> {
-        let start = PostingsKey { term_id, high: 0, snapshot: 0 };
-        let end = PostingsKey { term_id, high: u64::MAX, snapshot: u32::MAX };
-        self.images.range(start..=end).map(|(key, _)| *key).collect()
+    /// `term_id`'s objects as the tree holds them, read through its device, and the
+    /// windows it holds them in. Fails when the tree holds a term but no device was set.
+    pub fn read(&self, term_id: u64) -> Result<(RoaringTreemap, Vec<u64>), IndexError> {
+        let mut objects = RoaringTreemap::new();
+        let mut highs = Vec::new();
+        for (key, image) in self.containers(Some(term_id))? {
+            highs.push(key.high);
+            objects.extend(decode_container(&image)?.into_iter().map(|low| key.high << 16 | u64::from(low)));
+        }
+        Ok((objects, highs))
+    }
+
+    /// The containers the tree holds — of `term_id` alone, or all — read through its device.
+    fn containers(&self, term_id: Option<u64>) -> Result<BTreeMap<PostingsKey, Vec<u8>>, IndexError> {
+        let mut found = BTreeMap::new();
+        if self.leaves.is_empty() {
+            return Ok(found);
+        }
+        let device = self.device.as_ref().ok_or(IndexError::NoDevice)?;
+        let (start, end) = match term_id {
+            Some(term_id) => (PostingsKey { term_id, high: 0, snapshot: 0 }, PostingsKey { term_id, high: u64::MAX, snapshot: u32::MAX }),
+            None => (PostingsKey { term_id: 0, high: 0, snapshot: 0 }, PostingsKey { term_id: u64::MAX, high: u64::MAX, snapshot: u32::MAX }),
+        };
+        for (index, (_, offset)) in self.leaves.iter().enumerate().skip(self.leaf_for(&start)) {
+            if index > self.leaf_for(&start) && self.leaves[index].0 > end {
+                break;
+            }
+            let leaf = Region::open(device, *offset, BtreeKind::Postings)?;
+            for (key, image) in leaf.range(device, &start, &end)? {
+                found.insert(key, image.to_vec());
+            }
+        }
+        Ok(found)
     }
 
     /// The leaf whose separator is the largest not above `key`.
@@ -295,23 +339,23 @@ impl PersistedPostings {
             root_entries.iter().map(|(key, pointer)| (*key, RunEntry::Value(pointer))).collect();
         root.append_entries(device, 0, &run)?;
         self.leaves = leaves;
-        self.images = containers;
-        Ok(self.images.len())
+        Ok(containers.len())
     }
 
-    /// Read the tree at `area`; a never-written root is an empty tree.
-    pub fn load<D: BlockDevice>(device: &D, area: PostingsArea) -> Result<Self, IndexError> {
+    /// Read the tree's routing at `area` on `device`, through which its containers are
+    /// read later; a never-written root is an empty tree. No container is read.
+    pub fn load(device: &Arc<dyn BlockDevice>, area: PostingsArea) -> Result<Self, IndexError> {
+        let mut persisted = Self { leaves: Vec::new(), device: Some(Arc::clone(device)) };
         let mut probe = [0u8; 8];
         device.read_at(area.root_offset, &mut probe)?;
         if probe.iter().all(|&byte| byte == 0) {
-            return Ok(Self::default());
+            return Ok(persisted);
         }
         let root = Region::open(device, area.root_offset, BtreeKind::Postings)?;
         if root.header().level != 1 {
             return Err(StorageError::RegionCorrupt("postings root is not an inner node").into());
         }
-        let mut persisted = Self::default();
-        for (separator, pointer) in root.entries::<D, PostingsKey>(device)? {
+        for (separator, pointer) in root.entries::<_, PostingsKey>(device)? {
             let pointer = NodePtr::decode(&pointer, 1)?;
             let offset = pointer.copies()[0].byte_offset(area.addressing.bucket_size_log2);
             if !in_area(area, offset) {
@@ -321,17 +365,9 @@ impl PersistedPostings {
             if leaf.header().level != 0 || leaf.first_key::<PostingsKey>()?.is_some_and(|first| first < separator) {
                 return Err(StorageError::RegionCorrupt("postings leaf disagrees with its separator").into());
             }
-            for (key, image) in leaf.entries::<D, PostingsKey>(device)? {
-                persisted.images.insert(key, image.to_vec());
-            }
             persisted.leaves.push((separator, offset));
         }
         Ok(persisted)
-    }
-
-    /// Every container, by key.
-    pub fn images(&self) -> &BTreeMap<PostingsKey, Vec<u8>> {
-        &self.images
     }
 }
 
@@ -400,13 +436,15 @@ mod tests {
         }
     }
 
-    fn device(dir: &TempDir) -> FileBlockDevice {
-        FileBlockDevice::open(&dir.path().join("postings.img"), 8 << 20).unwrap()
+    fn device(dir: &TempDir) -> Arc<dyn BlockDevice> {
+        Arc::new(FileBlockDevice::open(&dir.path().join("postings.img"), 8 << 20).unwrap())
     }
 
     /// `term_id`'s containers over `objects`, with whiteouts for the ones `tree` holds and they lack.
     fn containers(tree: &PersistedPostings, term_id: u64, objects: &RoaringTreemap) -> BTreeMap<PostingsKey, Option<Vec<u8>>> {
-        let mut changes: BTreeMap<PostingsKey, Option<Vec<u8>>> = tree.keys_of(term_id).into_iter().map(|key| (key, None)).collect();
+        let (_, held) = tree.read(term_id).unwrap();
+        let mut changes: BTreeMap<PostingsKey, Option<Vec<u8>>> =
+            held.into_iter().map(|high| (PostingsKey { term_id, high, snapshot: 0 }, None)).collect();
         for (high, image) in containers_of(objects) {
             changes.insert(PostingsKey { term_id, high, snapshot: 0 }, Some(image));
         }
@@ -435,12 +473,8 @@ mod tests {
 
         let loaded = PersistedPostings::load(&device, area()).unwrap();
         assert_eq!(loaded, tree);
-        let back: RoaringTreemap = loaded
-            .images()
-            .iter()
-            .flat_map(|(key, image)| decode_container(image).unwrap().into_iter().map(move |low| key.high << 16 | u64::from(low)))
-            .collect();
-        assert_eq!(back, objects);
+        assert_eq!(loaded.read(1 << 32).unwrap().0, objects);
+        assert!(loaded.read(7).unwrap().0.is_empty(), "a term the tree does not hold");
 
         let root = NodePtr::new(&[BlockRef::from_byte_offset(0, 0, 20, 1).unwrap()]).unwrap();
         for id in objects.iter().step_by(997) {
@@ -457,11 +491,19 @@ mod tests {
         let mut objects = scattered();
         let mut tree = PersistedPostings::default();
         tree.flush(&device, area(), containers(&tree, 7, &objects)).unwrap();
-        objects.insert(123_456_789);
-        assert_eq!(tree.flush(&device, area(), containers(&tree, 7, &objects)).unwrap(), 1);
-        objects.remove(123_456_789);
-        assert_eq!(tree.flush(&device, area(), containers(&tree, 7, &objects)).unwrap(), 1, "a whiteout or a rewrite");
-        assert_eq!(tree.flush(&device, area(), containers(&tree, 7, &objects)).unwrap(), 0);
-        assert_eq!(PersistedPostings::load(&device, area()).unwrap(), tree);
+        let window = |objects: &RoaringTreemap, high: u64| {
+            let image = containers_of(objects).remove(&high);
+            BTreeMap::from([(PostingsKey { term_id: 7, high, snapshot: 0 }, image)])
+        };
+        let added = 1u64 << 40;
+        objects.insert(added);
+        assert_eq!(tree.flush(&device, area(), window(&objects, added >> 16)).unwrap(), 1);
+        assert_eq!(tree.read(7).unwrap().0, objects);
+        objects.remove(added);
+        assert_eq!(tree.flush(&device, area(), window(&objects, added >> 16)).unwrap(), 1, "a whiteout");
+        assert_eq!(tree.flush(&device, area(), BTreeMap::new()).unwrap(), 0);
+        let loaded = PersistedPostings::load(&device, area()).unwrap();
+        assert_eq!(loaded, tree);
+        assert_eq!(loaded.read(7).unwrap().0, objects);
     }
 }

@@ -11,7 +11,7 @@ use {
     serde::{Deserialize, Serialize},
 };
 
-use crate::terms::TermIndex;
+use crate::{error::IndexError, terms::TermIndex};
 
 /// One row returned by [`FacetedExplorer::facets_for`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,16 +32,16 @@ impl FacetedExplorer {
     /// Return one [`FacetCount`] per tag whose bitmap has a non-empty
     /// intersection with `selection`. Sorted by descending count, then
     /// ascending tag id (deterministic order for stable rendering).
-    pub fn facets_for(terms: &TermIndex, selection: &RoaringTreemap) -> Vec<FacetCount> {
-        let mut out: Vec<FacetCount> = terms
-            .tags()
-            .filter_map(|tag| {
-                let count = terms.tag_objects(tag).map_or(0, |objects| selection.intersection_len(objects));
-                (count != 0).then_some(FacetCount { tag, count })
-            })
-            .collect();
+    pub fn facets_for(terms: &TermIndex, selection: &RoaringTreemap) -> Result<Vec<FacetCount>, IndexError> {
+        let mut out = Vec::new();
+        for tag in terms.tags() {
+            let count = terms.tag_objects(tag)?.map_or(0, |objects| selection.intersection_len(&objects));
+            if count != 0 {
+                out.push(FacetCount { tag, count });
+            }
+        }
         out.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.tag.cmp(&b.tag)));
-        out
+        Ok(out)
     }
 }
 
@@ -62,7 +62,7 @@ mod tests {
 
     impl Tags {
         fn add_member(&mut self, tag: TagId, object: ObjectId) {
-            self.0.add_tag_member(tag, object);
+            self.0.add_tag_member(tag, object).unwrap();
         }
     }
 
@@ -92,7 +92,7 @@ mod tests {
         selection.insert(2);
         selection.insert(3);
 
-        let facets = FacetedExplorer::facets_for(&idx, &selection);
+        let facets = FacetedExplorer::facets_for(&idx, &selection).unwrap();
         // tag(1) and tag(2) overlap with selection (2 each); tag(3) does not.
         assert_eq!(facets.len(), 2);
         assert_eq!(facets[0].count, 2);
@@ -107,7 +107,7 @@ mod tests {
         let mut idx = Tags::default();
         idx.add_member(t(1), oid(1));
         let selection = RoaringTreemap::new();
-        let facets = FacetedExplorer::facets_for(&idx, &selection);
+        let facets = FacetedExplorer::facets_for(&idx, &selection).unwrap();
         assert!(facets.is_empty());
     }
 
@@ -128,7 +128,7 @@ mod tests {
         for i in 1..=5u64 {
             selection.insert(i);
         }
-        let facets = FacetedExplorer::facets_for(&idx, &selection);
+        let facets = FacetedExplorer::facets_for(&idx, &selection).unwrap();
         assert_eq!(facets[0].tag, t(1));
         assert_eq!(facets[0].count, 5);
         assert_eq!(facets[1].tag, t(2));

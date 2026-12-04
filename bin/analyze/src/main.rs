@@ -214,13 +214,13 @@ pub struct OpLogEntryView {
 ///
 /// Reads the primary device's superblock + journal straight from disk (read
 /// path only) and walks the in-memory engine mirrors for the rest.
-pub fn build_snapshot(engine: &DiskEngine) -> PoolSnapshot {
+pub fn build_snapshot(engine: &DiskEngine) -> Result<PoolSnapshot, mimisbrunnr::index::IndexError> {
     let pool_config = engine.config.clone();
     let pool_status = engine.pool.status();
     let node_id = engine.engine.node_id;
 
     let disks = collect_disks(engine, &pool_config);
-    let tags = collect_tags(engine);
+    let tags = collect_tags(engine)?;
     let objects = collect_objects(engine);
     let oplog = collect_oplog(&engine.engine.oplog);
     let wal_entries = collect_wal_entries(&engine.wal, engine.primary_device.as_ref());
@@ -237,7 +237,7 @@ pub fn build_snapshot(engine: &DiskEngine) -> PoolSnapshot {
     let total_objects = engine.engine.object_count();
     let total_tags = engine.engine.terms.tag_count();
 
-    PoolSnapshot {
+    Ok(PoolSnapshot {
         pool_config,
         pool_status,
         node_id,
@@ -251,7 +251,7 @@ pub fn build_snapshot(engine: &DiskEngine) -> PoolSnapshot {
         wal_header,
         modules,
         implications,
-    }
+    })
 }
 
 fn collect_disks(engine: &DiskEngine, cfg: &PoolConfig) -> Vec<DiskSummary> {
@@ -346,12 +346,12 @@ fn root_pointer_view(rp: &RootPointer) -> RootPointerView {
     }
 }
 
-fn collect_tags(engine: &DiskEngine) -> Vec<TagSnapshot> {
+fn collect_tags(engine: &DiskEngine) -> Result<Vec<TagSnapshot>, mimisbrunnr::index::IndexError> {
     let dag = &engine.engine.ontology.dag;
     let mut tags: Vec<TagSnapshot> = Vec::new();
     for tag in engine.engine.terms.tags() {
         let tag_id = &tag;
-        let objects = engine.engine.terms.tag_objects(tag).cloned().unwrap_or_default();
+        let objects = engine.engine.terms.tag_members(tag)?;
         let count = objects.len() as u32;
         let preview: Vec<u64> = objects.iter().take(8).collect();
         let def = engine.engine.ontology.tags.get(tag_id);
@@ -370,7 +370,7 @@ fn collect_tags(engine: &DiskEngine) -> Vec<TagSnapshot> {
     // Also include tags that exist in the ontology but have empty bitmaps,
     // so the Ontology tab matches the tag-index tab counts.
     for tag_id in dag.tags() {
-        if engine.engine.terms.tag_objects(tag_id).is_none_or(|objects| objects.is_empty()) {
+        if engine.engine.terms.tag_cardinality(tag_id) == 0 {
             let def = engine.engine.ontology.tags.get(&tag_id);
             let (name, semantics) = match def {
                 Some(d) => (d.name.clone(), semantics_label(&d.semantics)),
@@ -391,7 +391,7 @@ fn collect_tags(engine: &DiskEngine) -> Vec<TagSnapshot> {
             .cmp(&a.object_count)
             .then_with(|| a.name.cmp(&b.name))
     });
-    tags
+    Ok(tags)
 }
 
 fn semantics_label(s: &TagSemantics) -> String {
@@ -1235,7 +1235,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
 
     let engine = open_pool_read_only(&cli.pool)?;
-    let snap = build_snapshot(&engine);
+    let snap = build_snapshot(&engine)?;
     let pool_path = cli.pool.display().to_string();
 
     if cli.dump {
@@ -1306,7 +1306,7 @@ mod tests {
     fn snapshot_empty_pool_has_one_disk() {
         let tmp = TempDir::new().unwrap();
         let (_, engine) = fresh_pool(&tmp);
-        let snap = build_snapshot(&engine);
+        let snap = build_snapshot(&engine).unwrap();
         assert_eq!(snap.disks.len(), 1);
         assert_eq!(snap.total_objects, 0);
         assert_eq!(snap.total_tags, 0);
@@ -1323,7 +1323,7 @@ mod tests {
         engine.add_tag(oid1, tag, Durability::Sync).unwrap();
         engine.add_tag(oid2, tag, Durability::Sync).unwrap();
 
-        let snap = build_snapshot(&engine);
+        let snap = build_snapshot(&engine).unwrap();
         assert_eq!(snap.total_objects, 2);
         assert!(snap.total_tags >= 1);
         // The tag with most members (demo) sorts first.
@@ -1342,7 +1342,7 @@ mod tests {
     fn render_dump_contains_disk_count() {
         let tmp = TempDir::new().unwrap();
         let (_, engine) = fresh_pool(&tmp);
-        let snap = build_snapshot(&engine);
+        let snap = build_snapshot(&engine).unwrap();
         let text = render_dump(&snap);
         assert!(!text.is_empty());
         assert!(text.contains("disks:"));
@@ -1354,7 +1354,7 @@ mod tests {
     fn render_json_is_well_formed_ish() {
         let tmp = TempDir::new().unwrap();
         let (_, engine) = fresh_pool(&tmp);
-        let snap = build_snapshot(&engine);
+        let snap = build_snapshot(&engine).unwrap();
         let text = render_json(&snap);
         assert!(text.starts_with('{'));
         assert!(text.trim_end().ends_with('}'));
@@ -1367,7 +1367,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let (_, mut engine) = fresh_pool(&tmp);
         let _oid = engine.create_object(Durability::Sync).unwrap();
-        let snap = build_snapshot(&engine);
+        let snap = build_snapshot(&engine).unwrap();
         let create_entry = snap
             .wal_entries
             .iter()
@@ -1380,7 +1380,7 @@ mod tests {
     fn snapshot_includes_root_pointer_view() {
         let tmp = TempDir::new().unwrap();
         let (_, engine) = fresh_pool(&tmp);
-        let snap = build_snapshot(&engine);
+        let snap = build_snapshot(&engine).unwrap();
         let primary = &snap.disks[0];
         let rp = primary
             .root_pointer

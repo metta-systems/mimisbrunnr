@@ -23,6 +23,7 @@ use mimisbrunnr_unix::PathProjection;
 use roaring::RoaringTreemap;
 
 use crate::attr::VfsAttr;
+use crate::error::FuseError;
 use crate::entry::{VfsEntry, VfsEntryKind};
 use crate::inode::{INODE_FIRST_DYNAMIC, INODE_PATHS_ROOT, INODE_ROOT, INODE_TAGS_ROOT, InodeId};
 
@@ -108,24 +109,24 @@ impl<'a> TagVfs<'a> {
 
     /// Resolve `(parent, name)` to a full [`VfsEntry`], allocating a fresh
     /// inode if the child has not been seen before.
-    pub fn lookup(&self, parent: InodeId, name: &str) -> Option<VfsEntry> {
+    pub fn lookup(&self, parent: InodeId, name: &str) -> Result<Option<VfsEntry>, FuseError> {
         trace!("tag_vfs::lookup parent={parent:?} name={name:?}");
 
         // Cached?
-        if let Some(child) = self
+        let cached = self
             .lookup_index
             .lock()
-            .ok()?
+            .map_err(|_| FuseError::LockPoisoned("lookup_index"))?
             .get(&(parent, name.to_string()))
-            .copied()
-        {
-            return self.entry(child);
+            .copied();
+        if let Some(child) = cached {
+            return Ok(self.entry(child));
         }
 
-        let parent_kind = self.entry(parent)?.kind;
-        let child_kind = self.derive_child_kind(&parent_kind, name)?;
+        let Some(parent_entry) = self.entry(parent) else { return Ok(None) };
+        let Some(child_kind) = self.derive_child_kind(&parent_entry.kind, name)? else { return Ok(None) };
         let inode = self.allocate_inode(child_kind, parent, name);
-        self.entry(inode)
+        Ok(self.entry(inode))
     }
 
     /// stat-like info for `inode`. Returns `None` if the inode is unknown.
@@ -139,22 +140,20 @@ impl<'a> TagVfs<'a> {
     /// are allocated on the fly.
     ///
     /// Returns an empty `Vec` for non-directory inodes.
-    pub fn readdir(&self, inode: InodeId) -> Vec<(String, VfsEntry)> {
+    pub fn readdir(&self, inode: InodeId) -> Result<Vec<(String, VfsEntry)>, FuseError> {
         trace!("tag_vfs::readdir inode={inode:?}");
         let entry = match self.entry(inode) {
             Some(e) => e,
-            None => return Vec::new(),
+            None => return Ok(Vec::new()),
         };
 
-        match entry.kind {
+        Ok(match entry.kind {
             VfsEntryKind::Root => self.readdir_root(),
             VfsEntryKind::TagsRoot => self.readdir_tags_root(inode),
-            VfsEntryKind::TagDir { ref current_tags } => {
-                self.readdir_tag_dir(inode, current_tags)
-            }
+            VfsEntryKind::TagDir { ref current_tags } => self.readdir_tag_dir(inode, current_tags)?,
             VfsEntryKind::PathDir { ref sub_path } => self.readdir_path_dir(inode, sub_path),
             VfsEntryKind::TagObject { .. } | VfsEntryKind::PathObject { .. } => Vec::new(),
-        }
+        })
     }
 
     /// Allocate (or reuse) the inode for `(parent, name)` of the given
@@ -210,8 +209,8 @@ impl<'a> TagVfs<'a> {
         &self,
         parent_kind: &VfsEntryKind,
         name: &str,
-    ) -> Option<VfsEntryKind> {
-        match parent_kind {
+    ) -> Result<Option<VfsEntryKind>, FuseError> {
+        Ok(match parent_kind {
             VfsEntryKind::Root => match name {
                 "tags" => Some(VfsEntryKind::TagsRoot),
                 "paths" => Some(VfsEntryKind::PathDir {
@@ -220,18 +219,15 @@ impl<'a> TagVfs<'a> {
                 _ => None,
             },
             VfsEntryKind::TagsRoot => self.derive_child_under_tags_root(name),
-            VfsEntryKind::TagDir { current_tags } => {
-                self.derive_child_under_tag_dir(current_tags, name)
-            }
+            VfsEntryKind::TagDir { current_tags } => self.derive_child_under_tag_dir(current_tags, name)?,
             VfsEntryKind::PathDir { sub_path } => self.derive_child_under_path_dir(sub_path, name),
             VfsEntryKind::TagObject { .. } | VfsEntryKind::PathObject { .. } => None,
-        }
+        })
     }
 
     fn derive_child_under_tags_root(&self, name: &str) -> Option<VfsEntryKind> {
         let tag_id = *self.ontology.names.get(name)?;
-        let bm = self.tag_bitmap(tag_id)?;
-        if bm.is_empty() {
+        if self.terms.tag_cardinality(tag_id) == 0 {
             return None;
         }
         let mut current_tags = BTreeSet::new();
@@ -243,32 +239,29 @@ impl<'a> TagVfs<'a> {
         &self,
         current_tags: &BTreeSet<TagId>,
         name: &str,
-    ) -> Option<VfsEntryKind> {
+    ) -> Result<Option<VfsEntryKind>, FuseError> {
         // Try sub-tag first.
         if let Some(&tag_id) = self.ontology.names.get(name) {
-            if !current_tags.contains(&tag_id) {
-                let current_bm = self.intersect(current_tags);
-                let candidate_bm = self.tag_bitmap(tag_id)?;
-                let refined = &current_bm & candidate_bm;
-                if !refined.is_empty() {
-                    let mut next = current_tags.clone();
-                    next.insert(tag_id);
-                    return Some(VfsEntryKind::TagDir { current_tags: next });
-                }
+            if !current_tags.contains(&tag_id)
+                && let Some(candidate_bm) = self.terms.tag_objects(tag_id)?
+                && !self.intersect(current_tags)?.is_disjoint(&candidate_bm)
+            {
+                let mut next = current_tags.clone();
+                next.insert(tag_id);
+                return Ok(Some(VfsEntryKind::TagDir { current_tags: next }));
             }
             // Fall through — name is a known tag but doesn't refine; not a
             // valid child here.
-            return None;
+            return Ok(None);
         }
 
         // Otherwise try a decimal ObjectId.
-        let raw: u64 = name.parse().ok()?;
+        let Ok(raw) = name.parse::<u64>() else { return Ok(None) };
         let oid = ObjectId::from_u64(raw);
-        let current_bm = self.intersect(current_tags);
-        if !current_bm.contains(oid.to_u64()) {
-            return None;
+        if !self.intersect(current_tags)?.contains(oid.to_u64()) {
+            return Ok(None);
         }
-        Some(VfsEntryKind::TagObject { oid })
+        Ok(Some(VfsEntryKind::TagObject { oid }))
     }
 
     fn derive_child_under_path_dir(&self, sub_path: &str, name: &str) -> Option<VfsEntryKind> {
@@ -315,14 +308,7 @@ impl<'a> TagVfs<'a> {
         let mut names: Vec<(String, TagId)> = self
             .ontology
             .display_names()
-            .filter_map(|(name, tag)| {
-                let bm = self.tag_bitmap(tag)?;
-                if bm.is_empty() {
-                    None
-                } else {
-                    Some((name, tag))
-                }
-            })
+            .filter(|(_, tag)| self.terms.tag_cardinality(*tag) > 0)
             .collect();
         names.sort_by(|a, b| a.0.cmp(&b.0));
 
@@ -348,27 +334,22 @@ impl<'a> TagVfs<'a> {
         &self,
         parent: InodeId,
         current_tags: &BTreeSet<TagId>,
-    ) -> Vec<(String, VfsEntry)> {
-        let current_bm = self.intersect(current_tags);
+    ) -> Result<Vec<(String, VfsEntry)>, FuseError> {
+        let current_bm = self.intersect(current_tags)?;
 
         // 1. Sub-tags whose bitmap intersects the current match (faceted
         //    refinement).
-        let mut refinements: Vec<(String, TagId)> = self
-            .ontology
-            .display_names()
-            .filter_map(|(name, tag)| {
-                if current_tags.contains(&tag) {
-                    return None;
-                }
-                let bm = self.tag_bitmap(tag)?;
-                let refined = &current_bm & bm;
-                if refined.is_empty() {
-                    None
-                } else {
-                    Some((name, tag))
-                }
-            })
-            .collect();
+        let mut refinements: Vec<(String, TagId)> = Vec::new();
+        for (name, tag) in self.ontology.display_names() {
+            if current_tags.contains(&tag) {
+                continue;
+            }
+            if let Some(bm) = self.terms.tag_objects(tag)?
+                && !current_bm.is_disjoint(&bm)
+            {
+                refinements.push((name, tag));
+            }
+        }
         refinements.sort_by(|a, b| a.0.cmp(&b.0));
 
         let mut out: Vec<(String, VfsEntry)> = Vec::new();
@@ -402,7 +383,7 @@ impl<'a> TagVfs<'a> {
             }
         }
 
-        out
+        Ok(out)
     }
 
     fn readdir_path_dir(&self, parent: InodeId, sub_path: &str) -> Vec<(String, VfsEntry)> {
@@ -494,15 +475,14 @@ impl<'a> TagVfs<'a> {
     // ----------------------------------------------------------------------
 
     /// AND of the tags' postings; empty when there are none.
-    fn intersect(&self, tags: &BTreeSet<TagId>) -> RoaringTreemap {
-        let mut bitmaps = tags.iter().map(|tag| self.terms.tag_members(*tag));
-        let first = bitmaps.next().unwrap_or_default();
-        bitmaps.fold(first, |acc, bitmap| acc & bitmap)
-    }
-
-    /// A tag's postings, if it has a dictionary entry.
-    fn tag_bitmap(&self, tag: TagId) -> Option<RoaringTreemap> {
-        self.terms.tag_objects(tag).cloned()
+    fn intersect(&self, tags: &BTreeSet<TagId>) -> Result<RoaringTreemap, FuseError> {
+        let mut tags = tags.iter();
+        let Some(first) = tags.next() else { return Ok(RoaringTreemap::new()) };
+        let mut acc = self.terms.tag_members(*first)?;
+        for tag in tags {
+            acc &= self.terms.tag_members(*tag)?;
+        }
+        Ok(acc)
     }
 }
 
@@ -532,6 +512,16 @@ mod tests {
 
     fn oid(local: u64) -> ObjectId {
         ObjectId::from_parts(0, local)
+    }
+
+    /// `vfs.lookup`, read without error.
+    fn found(vfs: &TagVfs<'_>, parent: InodeId, name: &str) -> Option<VfsEntry> {
+        vfs.lookup(parent, name).unwrap()
+    }
+
+    /// `vfs.readdir`, read without error.
+    fn listed(vfs: &TagVfs<'_>, inode: InodeId) -> Vec<(String, VfsEntry)> {
+        vfs.readdir(inode).unwrap()
     }
 
     /// A small fixture mirroring the spec example: tags `electronic`,
@@ -566,16 +556,21 @@ mod tests {
         let archive = state.names["archive"];
 
         let mut tag_index = TermIndex::new();
-        for o in [4242u64, 4789] {
-            tag_index.add_tag_member(electronic, oid(o));
-            tag_index.add_tag_member(portable, oid(o));
+        let members = [
+            (electronic, 4242u64),
+            (portable, 4242),
+            (electronic, 4789),
+            (portable, 4789),
+            (electronic, 1000),
+            (stationary, 1000),
+            (archive, 9999),
+            (discontinued, 7000),
+            (electronic, 7000),
+            (stationary, 7000),
+        ];
+        for (tag, local) in members {
+            tag_index.add_tag_member(tag, oid(local)).unwrap();
         }
-        tag_index.add_tag_member(electronic, oid(1000));
-        tag_index.add_tag_member(stationary, oid(1000));
-        tag_index.add_tag_member(archive, oid(9999));
-        tag_index.add_tag_member(discontinued, oid(7000));
-        tag_index.add_tag_member(electronic, oid(7000));
-        tag_index.add_tag_member(stationary, oid(7000));
 
         (state, tag_index, ForwardIndex::default(), PathProjection::new())
     }
@@ -593,7 +588,7 @@ mod tests {
     fn lookup_root_tags_returns_tags_root() {
         let (state, tag_index, forward_index, ctx) = build_state();
         let vfs = TagVfs::new(&tag_index, &forward_index, &state, &ctx);
-        let entry = vfs.lookup(INODE_ROOT, "tags").unwrap();
+        let entry = found(&vfs,INODE_ROOT, "tags").unwrap();
         assert_eq!(entry.inode, INODE_TAGS_ROOT);
         assert!(matches!(entry.kind, VfsEntryKind::TagsRoot));
     }
@@ -602,7 +597,7 @@ mod tests {
     fn lookup_root_paths_returns_paths_root() {
         let (state, tag_index, forward_index, ctx) = build_state();
         let vfs = TagVfs::new(&tag_index, &forward_index, &state, &ctx);
-        let entry = vfs.lookup(INODE_ROOT, "paths").unwrap();
+        let entry = found(&vfs,INODE_ROOT, "paths").unwrap();
         assert_eq!(entry.inode, INODE_PATHS_ROOT);
     }
 
@@ -610,8 +605,8 @@ mod tests {
     fn tags_root_lookup_allocates_stable_inode() {
         let (state, tag_index, forward_index, ctx) = build_state();
         let vfs = TagVfs::new(&tag_index, &forward_index, &state, &ctx);
-        let first = vfs.lookup(INODE_TAGS_ROOT, "electronic").unwrap();
-        let again = vfs.lookup(INODE_TAGS_ROOT, "electronic").unwrap();
+        let first = found(&vfs,INODE_TAGS_ROOT, "electronic").unwrap();
+        let again = found(&vfs,INODE_TAGS_ROOT, "electronic").unwrap();
         assert_eq!(first.inode, again.inode);
         assert!(matches!(first.kind, VfsEntryKind::TagDir { .. }));
     }
@@ -620,7 +615,7 @@ mod tests {
     fn tags_root_readdir_lists_populated_tags_lex_sorted() {
         let (state, tag_index, forward_index, ctx) = build_state();
         let vfs = TagVfs::new(&tag_index, &forward_index, &state, &ctx);
-        let listing = vfs.readdir(INODE_TAGS_ROOT);
+        let listing = listed(&vfs,INODE_TAGS_ROOT);
         let names: Vec<&str> = listing.iter().map(|(n, _)| n.as_str()).collect();
         // All five tags have non-empty bitmaps, sorted alphabetically.
         assert_eq!(
@@ -633,8 +628,8 @@ mod tests {
     fn faceted_refinement_under_tag_dir() {
         let (state, tag_index, forward_index, ctx) = build_state();
         let vfs = TagVfs::new(&tag_index, &forward_index, &state, &ctx);
-        let electronic = vfs.lookup(INODE_TAGS_ROOT, "electronic").unwrap();
-        let listing = vfs.readdir(electronic.inode);
+        let electronic = found(&vfs,INODE_TAGS_ROOT, "electronic").unwrap();
+        let listing = listed(&vfs,electronic.inode);
         let names: Vec<&str> = listing.iter().map(|(n, _)| n.as_str()).collect();
         // Sub-tags first (sorted), then matched objects (sorted by oid).
         assert!(names.contains(&"discontinued"));
@@ -654,9 +649,9 @@ mod tests {
         // because portable ∩ electronic ∩ discontinued = ∅.
         let (state, tag_index, forward_index, ctx) = build_state();
         let vfs = TagVfs::new(&tag_index, &forward_index, &state, &ctx);
-        let electronic = vfs.lookup(INODE_TAGS_ROOT, "electronic").unwrap();
-        let portable = vfs.lookup(electronic.inode, "portable").unwrap();
-        let listing = vfs.readdir(portable.inode);
+        let electronic = found(&vfs,INODE_TAGS_ROOT, "electronic").unwrap();
+        let portable = found(&vfs,electronic.inode, "portable").unwrap();
+        let listing = listed(&vfs,portable.inode);
         let names: Vec<&str> = listing.iter().map(|(n, _)| n.as_str()).collect();
         assert!(!names.contains(&"discontinued"));
         // The two portable electronic objects should be the only files.
@@ -669,8 +664,8 @@ mod tests {
     fn lookup_object_under_tag_dir() {
         let (state, tag_index, forward_index, ctx) = build_state();
         let vfs = TagVfs::new(&tag_index, &forward_index, &state, &ctx);
-        let electronic = vfs.lookup(INODE_TAGS_ROOT, "electronic").unwrap();
-        let obj = vfs.lookup(electronic.inode, "4242").unwrap();
+        let electronic = found(&vfs,INODE_TAGS_ROOT, "electronic").unwrap();
+        let obj = found(&vfs,electronic.inode, "4242").unwrap();
         assert!(matches!(obj.kind, VfsEntryKind::TagObject { .. }));
     }
 
@@ -678,8 +673,8 @@ mod tests {
     fn getattr_on_tag_object_is_regular_file() {
         let (state, tag_index, forward_index, ctx) = build_state();
         let vfs = TagVfs::new(&tag_index, &forward_index, &state, &ctx);
-        let electronic = vfs.lookup(INODE_TAGS_ROOT, "electronic").unwrap();
-        let obj = vfs.lookup(electronic.inode, "4242").unwrap();
+        let electronic = found(&vfs,INODE_TAGS_ROOT, "electronic").unwrap();
+        let obj = found(&vfs,electronic.inode, "4242").unwrap();
         let attr = vfs.getattr(obj.inode).unwrap();
         assert_eq!(attr.kind, crate::attr::VfsAttrKind::RegularFile);
         assert_eq!(attr.nlink, 1);
@@ -702,7 +697,7 @@ mod tests {
     fn missing_tag_lookup_returns_none() {
         let (state, tag_index, forward_index, ctx) = build_state();
         let vfs = TagVfs::new(&tag_index, &forward_index, &state, &ctx);
-        assert!(vfs.lookup(INODE_TAGS_ROOT, "nonexistent").is_none());
+        assert!(found(&vfs,INODE_TAGS_ROOT, "nonexistent").is_none());
     }
 
     #[test]
@@ -713,10 +708,10 @@ mod tests {
         let (state, tag_index, forward_index, ctx) = build_state();
         let vfs = TagVfs::new(&tag_index, &forward_index, &state, &ctx);
 
-        let e = vfs.lookup(INODE_TAGS_ROOT, "electronic").unwrap();
-        let ep = vfs.lookup(e.inode, "portable").unwrap();
-        let p = vfs.lookup(INODE_TAGS_ROOT, "portable").unwrap();
-        let pe = vfs.lookup(p.inode, "electronic").unwrap();
+        let e = found(&vfs,INODE_TAGS_ROOT, "electronic").unwrap();
+        let ep = found(&vfs,e.inode, "portable").unwrap();
+        let p = found(&vfs,INODE_TAGS_ROOT, "portable").unwrap();
+        let pe = found(&vfs,p.inode, "electronic").unwrap();
 
         match (&ep.kind, &pe.kind) {
             (
@@ -743,7 +738,7 @@ mod tests {
     fn paths_root_readdir_lists_first_level_entries() {
         let (state, tag_index, forward_index, unix_paths) = build_state_with_paths();
         let vfs = TagVfs::new(&tag_index, &forward_index, &state, &unix_paths);
-        let listing = vfs.readdir(INODE_PATHS_ROOT);
+        let listing = listed(&vfs,INODE_PATHS_ROOT);
         let names: Vec<&str> = listing.iter().map(|(n, _)| n.as_str()).collect();
         // boot and etc directories synthesised; no top-level files.
         assert_eq!(names, vec!["boot", "etc"]);
@@ -753,21 +748,21 @@ mod tests {
     fn paths_dir_lookup_resolves_file() {
         let (state, tag_index, forward_index, unix_paths) = build_state_with_paths();
         let vfs = TagVfs::new(&tag_index, &forward_index, &state, &unix_paths);
-        let boot = vfs.lookup(INODE_PATHS_ROOT, "boot").unwrap();
-        let vesper = vfs.lookup(boot.inode, "vesper").unwrap();
+        let boot = found(&vfs,INODE_PATHS_ROOT, "boot").unwrap();
+        let vesper = found(&vfs,boot.inode, "vesper").unwrap();
         match vesper.kind {
             VfsEntryKind::PathObject { oid: o } => assert_eq!(o, oid(100)),
             other => panic!("expected PathObject, got {other:?}"),
         }
-        assert!(vfs.lookup(INODE_PATHS_ROOT, "missing").is_none());
+        assert!(found(&vfs,INODE_PATHS_ROOT, "missing").is_none());
     }
 
     #[test]
     fn paths_dir_readdir_subdir_lists_files() {
         let (state, tag_index, forward_index, unix_paths) = build_state_with_paths();
         let vfs = TagVfs::new(&tag_index, &forward_index, &state, &unix_paths);
-        let boot = vfs.lookup(INODE_PATHS_ROOT, "boot").unwrap();
-        let listing = vfs.readdir(boot.inode);
+        let boot = found(&vfs,INODE_PATHS_ROOT, "boot").unwrap();
+        let listing = listed(&vfs,boot.inode);
         let names: Vec<&str> = listing.iter().map(|(n, _)| n.as_str()).collect();
         assert!(names.contains(&"vesper"));
         assert!(names.contains(&"config.txt"));

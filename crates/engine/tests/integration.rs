@@ -25,6 +25,29 @@ use tempfile::TempDir;
 // Helpers
 // ----------------------------------------------------------------------
 
+/// The index reads these tests make, read without error.
+trait Reads {
+    fn has(&self, tag: TagId, oid: ObjectId) -> bool;
+    fn values_for(&self, key: TagId, value: &Value) -> mimisbrunnr_index::RoaringTreemap;
+    fn within(&self, key: TagId, lower: Bound<&Value>, upper: Bound<&Value>) -> mimisbrunnr_index::RoaringTreemap;
+    fn members_of(&self, term_id: u64) -> Option<mimisbrunnr_index::RoaringTreemap>;
+}
+
+impl Reads for mimisbrunnr_index::TermIndex {
+    fn has(&self, tag: TagId, oid: ObjectId) -> bool {
+        self.tag_contains(tag, oid).unwrap()
+    }
+    fn values_for(&self, key: TagId, value: &Value) -> mimisbrunnr_index::RoaringTreemap {
+        self.lookup(key, value).unwrap()
+    }
+    fn within(&self, key: TagId, lower: Bound<&Value>, upper: Bound<&Value>) -> mimisbrunnr_index::RoaringTreemap {
+        self.range(key, lower, upper).unwrap()
+    }
+    fn members_of(&self, term_id: u64) -> Option<mimisbrunnr_index::RoaringTreemap> {
+        self.term_objects(term_id).unwrap().map(std::borrow::Cow::into_owned)
+    }
+}
+
 fn label(name: &str) -> TagDefinition {
     TagDefinition {
         id: TagId::new(0),
@@ -130,8 +153,8 @@ fn add_tag_materialises_ontology_implications() {
     assert_eq!(direct, vec![car]);
     assert_eq!(materialised, vec![vehicle]);
     // Both tag bitmaps now contain the object.
-    assert!(e.terms.tag_contains(car, oid));
-    assert!(e.terms.tag_contains(vehicle, oid));
+    assert!(e.terms.has(car, oid));
+    assert!(e.terms.has(vehicle, oid));
 }
 
 #[test]
@@ -140,12 +163,12 @@ fn remove_tag_reverses_materialisation_when_unique_source() {
     let (car, vehicle) = install_car_vehicle(&mut e);
     let oid = e.create_object();
     e.add_tag(oid, car).unwrap();
-    assert!(e.terms.tag_contains(vehicle, oid));
+    assert!(e.terms.has(vehicle, oid));
     e.remove_tag(oid, car).unwrap();
     let asserts = e.assertions_of(oid).to_vec();
     assert!(asserts.is_empty(), "expected empty assertions, got {asserts:?}");
-    assert!(!e.terms.tag_contains(car, oid));
-    assert!(!e.terms.tag_contains(vehicle, oid));
+    assert!(!e.terms.has(car, oid));
+    assert!(!e.terms.has(vehicle, oid));
 }
 
 #[test]
@@ -168,18 +191,18 @@ fn remove_tag_keeps_materialised_when_another_direct_implies_it() {
     let oid = e.create_object();
     e.add_tag(oid, car).unwrap();
     e.add_tag(oid, truck).unwrap();
-    assert!(e.terms.tag_contains(vehicle, oid));
+    assert!(e.terms.has(vehicle, oid));
     let mut direct = vec![car, truck];
     direct.sort();
     assert_eq!(e.forward_index.direct_tags(oid), direct, "implied tags are not stored");
     e.remove_tag(oid, car).unwrap();
     // truck still implies vehicle.
-    assert!(e.terms.tag_contains(vehicle, oid));
-    assert!(e.terms.tag_contains(truck, oid));
-    assert!(!e.terms.tag_contains(car, oid));
+    assert!(e.terms.has(vehicle, oid));
+    assert!(e.terms.has(truck, oid));
+    assert!(!e.terms.has(car, oid));
     // Removing a tag the object has only by implication changes nothing.
     e.remove_tag(oid, vehicle).unwrap();
-    assert!(e.terms.tag_contains(vehicle, oid));
+    assert!(e.terms.has(vehicle, oid));
 }
 
 #[test]
@@ -197,14 +220,14 @@ fn deleting_an_object_removes_it_from_exactly_the_postings_of_its_closure() {
     e.add_tag(other, vehicle).unwrap();
     e.set_attr(other, year, Value::Int(2020)).unwrap();
     let relation = e.terms.relation_term_id(made_by, maker).unwrap();
-    assert!(e.terms.term_objects(relation).unwrap().contains(doomed.to_u64()));
+    assert!(e.terms.members_of(relation).unwrap().contains(doomed.to_u64()));
 
     e.delete_object(doomed).unwrap();
-    assert!(!e.terms.tag_contains(car, doomed));
-    assert!(!e.terms.tag_contains(vehicle, doomed));
-    assert_eq!(e.terms.lookup(year, &Value::Int(2020)).iter().collect::<Vec<_>>(), [other.to_u64()]);
-    assert!(e.terms.term_objects(relation).unwrap().is_empty());
-    assert!(e.terms.tag_contains(vehicle, other), "other objects keep their postings");
+    assert!(!e.terms.has(car, doomed));
+    assert!(!e.terms.has(vehicle, doomed));
+    assert_eq!(e.terms.values_for(year, &Value::Int(2020)).iter().collect::<Vec<_>>(), [other.to_u64()]);
+    assert!(e.terms.members_of(relation).unwrap().is_empty());
+    assert!(e.terms.has(vehicle, other), "other objects keep their postings");
     assert!(e.forward_index.entry(doomed).is_none());
 }
 
@@ -226,7 +249,7 @@ fn implied_postings_and_direct_forward_entries_survive_reopen_and_replay() {
 
     let de = DiskEngine::open(&cfg_path).unwrap();
     for oid in [committed, journaled] {
-        assert!(de.engine.terms.tag_contains(vehicle, oid), "{oid:?} implied by car");
+        assert!(de.engine.terms.has(vehicle, oid), "{oid:?} implied by car");
         assert_eq!(de.engine.forward_index.direct_tags(oid), [car]);
     }
     let relation = de.engine.terms.relation_term_id(made_by, maker).unwrap();
@@ -240,11 +263,11 @@ fn set_attr_round_trips_through_the_term_dictionary() {
     let oid = e.create_object();
     let key = e.register_tag("year");
     e.set_attr(oid, key, Value::Int(2024)).unwrap();
-    let bm = e.terms.lookup(key, &Value::Int(2024));
+    let bm = e.terms.values_for(key, &Value::Int(2024));
     assert_eq!(bm.len(), 1);
     let scan = e
         .terms
-        .range(key, Bound::Included(&Value::Int(2020)), Bound::Excluded(&Value::Int(2025)));
+        .within(key, Bound::Included(&Value::Int(2020)), Bound::Excluded(&Value::Int(2025)));
     assert_eq!(scan.len(), 1);
 }
 
@@ -257,7 +280,7 @@ fn remove_attr_by_term_scrubs_indices() {
     e.set_attr(oid, key, v.clone()).unwrap();
     let term_id = e.terms.term_id_of(key, &v).unwrap();
     e.remove_attr(oid, term_id).unwrap();
-    assert_eq!(e.terms.lookup(key, &v).len(), 0);
+    assert_eq!(e.terms.values_for(key, &v).len(), 0);
     assert!(e.assertions_of(oid).is_empty());
 }
 
@@ -292,9 +315,9 @@ fn delete_object_tombstones_and_strips_indices() {
     let oid = e.create_object();
     let tag = e.register_tag("doomed");
     e.add_tag(oid, tag).unwrap();
-    assert!(e.terms.tag_contains(tag, oid));
+    assert!(e.terms.has(tag, oid));
     e.delete_object(oid).unwrap();
-    assert!(!e.terms.tag_contains(tag, oid));
+    assert!(!e.terms.has(tag, oid));
     let bm = e.query(&Query::HasTag(tag)).unwrap();
     assert!(bm.is_empty());
     assert_eq!(e.object_count(), 1); // tombstone keeps the slot
@@ -491,8 +514,8 @@ fn wal_projection_round_trip_add_tag() {
     replay_wal_op(&mut fresh, cknd, &cpl, 1).unwrap();
     replay_wal_op(&mut fresh, kind, &payload, 2).unwrap();
 
-    assert!(fresh.terms.tag_contains(car, oid));
-    assert!(fresh.terms.tag_contains(vehicle, oid));
+    assert!(fresh.terms.has(car, oid));
+    assert!(fresh.terms.has(vehicle, oid));
 }
 
 #[test]
@@ -572,7 +595,7 @@ fn one_change_to_populated_trees_appends_one_run_each_and_pins_hold_until_commit
     let de = DiskEngine::open(&cfg_path).unwrap();
     assert_eq!(de.engine.query(&Query::HasTag(extra)).unwrap().iter().collect::<Vec<_>>(), [objects[7].to_u64()]);
     assert_eq!(de.engine.query(&Query::HasTag(bulk)).unwrap().len(), 200);
-    assert_eq!(de.engine.terms.lookup(year, &Value::Int(2007)).len(), 10);
+    assert_eq!(de.engine.terms.values_for(year, &Value::Int(2007)).len(), 10);
 }
 
 #[test]
@@ -637,9 +660,9 @@ fn a_crash_after_an_install_and_before_the_checkpoint_replays_records_and_postin
     assert_eq!(de.engine.ontology.uids, uids);
     assert!(de.engine.ontology.installed_modules.contains_key("core"));
     // The derived posting replays because the rule was there first.
-    assert!(de.engine.terms.tag_contains(car, oid));
-    assert!(de.engine.terms.tag_contains(vehicle, oid));
-    assert!(de.engine.terms.tag_contains(adhoc, oid));
+    assert!(de.engine.terms.has(car, oid));
+    assert!(de.engine.terms.has(vehicle, oid));
+    assert!(de.engine.terms.has(adhoc, oid));
 }
 
 #[test]
@@ -801,7 +824,7 @@ fn flush_due_seals_buffered_mutations_only_after_their_deadline() {
     drop(de);
 
     let de = DiskEngine::open(&cfg_path).unwrap();
-    assert!(de.engine.terms.tag_contains(tag, oid));
+    assert!(de.engine.terms.has(tag, oid));
 }
 
 const SECOND_NS: i64 = 1_000_000_000;
@@ -904,7 +927,7 @@ fn the_driver_makes_buffered_mutations_durable_in_their_bound_and_checkpoints_id
 
     let de = DiskEngine::open(&cfg_path).unwrap();
     assert!(de.engine.object_table.get(first.to_u64()).is_some());
-    assert!(objects.iter().all(|oid| tags.iter().all(|tag| de.engine.terms.tag_contains(*tag, *oid))));
+    assert!(objects.iter().all(|oid| tags.iter().all(|tag| de.engine.terms.has(*tag, *oid))));
     assert_eq!(de.wal.bytes_since_checkpoint(), 0, "the trees hold everything: nothing to replay");
 }
 
@@ -981,7 +1004,7 @@ fn a_mutation_entering_the_stall_band_checkpoints_inline_without_a_driver() {
     assert_eq!(mutations % 2, 1, "the last toggle set the tag");
     drop(de);
     let de = DiskEngine::open(&cfg_path).unwrap();
-    assert!(de.engine.terms.tag_contains(tag, oid));
+    assert!(de.engine.terms.has(tag, oid));
 }
 
 /// Members of collection `term_id` in sequence order, each checked against its order slot.
@@ -1129,7 +1152,7 @@ fn setting_a_single_valued_key_replaces_its_value_before_and_after_replay() {
             .collect()
     };
     let holds_current = |engine: &Engine| {
-        engine.terms.lookup_postings(build_state, &current).is_some_and(|objects| objects.contains(oid.to_u64()))
+        engine.terms.values_for(build_state, &current).contains(oid.to_u64())
     };
     assert_eq!(values(&de.engine), vec![stale.clone()]);
     assert!(!holds_current(&de.engine), "the replaced value leaves its postings");
@@ -1175,8 +1198,8 @@ fn moving_one_object_from_a_b_to_c_b_changes_only_its_leaf_and_roll_ups_follow_t
     assert_eq!(de.engine.forward_index.entry(moved).unwrap().terms.iter().copied().collect::<Vec<_>>(), [c_b]);
     assert_eq!(de.engine.terms.term_id_of(location, &text("/a/b")), Some(a_b), "the old nodes never change");
     assert_eq!(de.engine.terms.term_id_of(location, &text("/a")), Some(a));
-    assert!(de.engine.terms.term_objects(a_b).unwrap().contains(stays.to_u64()));
-    assert!(!de.engine.terms.term_objects(a_b).unwrap().contains(moved.to_u64()));
+    assert!(de.engine.terms.members_of(a_b).unwrap().contains(stays.to_u64()));
+    assert!(!de.engine.terms.members_of(a_b).unwrap().contains(moved.to_u64()));
 
     // Seventy files under `/r` give `/r` a roll-up; one object holding two of them
     // stays in it until both are gone.
@@ -1191,21 +1214,21 @@ fn moving_one_object_from_a_b_to_c_b_changes_only_its_leaf_and_roll_ups_follow_t
     let rollup = de.engine.terms.rollup_of(r).expect("past the threshold");
     de.set_attr(files[0], location, text("/r/second"), SYNC).unwrap();
     de.remove_attr(files[0], location, &text("/r/x0"), SYNC).unwrap();
-    assert!(de.engine.terms.term_objects(rollup).unwrap().contains(files[0].to_u64()), "still under /r");
+    assert!(de.engine.terms.members_of(rollup).unwrap().contains(files[0].to_u64()), "still under /r");
     de.remove_attr(files[0], location, &text("/r/second"), SYNC).unwrap();
-    assert!(!de.engine.terms.term_objects(rollup).unwrap().contains(files[0].to_u64()));
-    let members = de.engine.terms.term_objects(rollup).unwrap().clone();
+    assert!(!de.engine.terms.members_of(rollup).unwrap().contains(files[0].to_u64()));
+    let members = de.engine.terms.members_of(rollup).unwrap().clone();
     assert_eq!(members.len(), 69);
     drop(de); // journaled only
 
     let mut de = DiskEngine::open(&cfg_path).unwrap();
-    assert_eq!(de.engine.terms.term_objects(rollup), Some(&members), "replay rebuilds the roll-up");
+    assert_eq!(de.engine.terms.members_of(rollup).as_ref(), Some(&members), "replay rebuilds the roll-up");
     let values = |de: &DiskEngine, oid: ObjectId| -> Vec<(Assertion, TagOrigin)> { de.engine.assertions_of(oid) };
     assert_eq!(values(&de, moved), [(Assertion::Attr { key: location, value: text("/c/b") }, TagOrigin::Direct)]);
     de.checkpoint().unwrap();
     drop(de);
     let de = DiskEngine::open(&cfg_path).unwrap();
-    assert_eq!(de.engine.terms.term_objects(rollup), Some(&members), "and the checkpoint keeps it");
+    assert_eq!(de.engine.terms.members_of(rollup).as_ref(), Some(&members), "and the checkpoint keeps it");
     assert_eq!(values(&de, moved), [(Assertion::Attr { key: location, value: text("/c/b") }, TagOrigin::Direct)]);
 }
 
@@ -1304,9 +1327,9 @@ fn term_ids_are_identical_after_reopen_and_after_journal_replay() {
     assert!(ids.iter().all(Option::is_some));
     assert_eq!(de2.engine.terms.next_term_id(), next_term_id);
     // The journaled removal replays by its term; the journaled value is found.
-    assert!(de2.engine.terms.lookup(key, &committed).is_empty());
-    assert_eq!(de2.engine.terms.lookup(key, &journaled).len(), 1);
-    assert!(de2.engine.terms.lookup(key, &removed).is_empty());
+    assert!(de2.engine.terms.values_for(key, &committed).is_empty());
+    assert_eq!(de2.engine.terms.values_for(key, &journaled).len(), 1);
+    assert!(de2.engine.terms.values_for(key, &removed).is_empty());
     // A new value continues from the counter, never reusing an id.
     let fresh = de2.create_object(SYNC).unwrap();
     de2.set_attr(fresh, key, Value::Int(1), SYNC).unwrap();
@@ -1381,7 +1404,7 @@ fn disk_engine_persists_attr_through_round_trip() {
 
     let de2 = DiskEngine::open(&cfg_path).unwrap();
     let key2 = de2.engine.resolve_tag_name("year").unwrap();
-    let bm = de2.engine.terms.lookup(key2, &Value::Int(2024));
+    let bm = de2.engine.terms.values_for(key2, &Value::Int(2024));
     assert_eq!(bm.len(), 1);
     // The forward entry reads its value back through the term table.
     let asserts = de2.engine.assertions_of(oid);
@@ -1584,7 +1607,7 @@ fn recovery_after_10_000_journal_commits_across_buckets_reproduces_the_state() {
     }
     assert!(de.wal.next_lsn() >> 16 > 10_000);
     assert!(de.wal.live_bucket_count() >= 2, "the uncommitted tail spans buckets");
-    let tagged: Vec<bool> = objects.iter().map(|&oid| de.engine.terms.tag_contains(seen, oid)).collect();
+    let tagged: Vec<bool> = objects.iter().map(|&oid| de.engine.terms.has(seen, oid)).collect();
     assert_eq!(tagged.iter().filter(|&&is_tagged| is_tagged).count(), 50);
     let object_count = de.engine.object_count();
     drop(de); // no commit: the last 550 mutations exist only in the journal
@@ -1593,7 +1616,7 @@ fn recovery_after_10_000_journal_commits_across_buckets_reproduces_the_state() {
     assert_eq!(de.engine.object_count(), object_count);
     let seen = de.engine.resolve_tag_name("seen").unwrap();
     for (&oid, &is_tagged) in objects.iter().zip(&tagged) {
-        assert_eq!(de.engine.terms.tag_contains(seen, oid), is_tagged, "{oid:?}");
+        assert_eq!(de.engine.terms.has(seen, oid), is_tagged, "{oid:?}");
         assert_eq!(de.engine.assertions_of(oid).len(), is_tagged as usize, "{oid:?}");
     }
 }
@@ -1631,8 +1654,8 @@ fn r1b2_forward_tag_range_persist_across_commit_drop_open() {
     // Tag index round-trip.
     assert_eq!(de2.engine.terms.tag_count(), pre_tags);
     let watched2 = de2.engine.resolve_tag_name("watched").unwrap();
-    assert!(de2.engine.terms.tag_contains(watched2, oid1));
-    assert!(de2.engine.terms.tag_contains(watched2, oid2));
+    assert!(de2.engine.terms.has(watched2, oid1));
+    assert!(de2.engine.terms.has(watched2, oid2));
 
     // Term dictionary round-trip — half-open scan.
     assert_eq!(de2.engine.terms.term_count(), pre_terms);
@@ -1640,7 +1663,7 @@ fn r1b2_forward_tag_range_persist_across_commit_drop_open() {
     let scan = de2
         .engine
         .terms
-        .range(year2, Bound::Included(&Value::Int(2024)), Bound::Excluded(&Value::Int(2026)));
+        .within(year2, Bound::Included(&Value::Int(2024)), Bound::Excluded(&Value::Int(2026)));
     assert_eq!(scan.len(), 2);
 }
 
@@ -1678,14 +1701,14 @@ fn all_five_migrated_indices_round_trip_together() {
     );
     // Tag.
     let red2 = de2.engine.resolve_tag_name("red").unwrap();
-    assert!(de2.engine.terms.tag_contains(red2, oid));
+    assert!(de2.engine.terms.has(red2, oid));
     // Term dictionary: equality and range.
     let year2 = de2.engine.resolve_tag_name("year").unwrap();
-    assert_eq!(de2.engine.terms.lookup(year2, &Value::Int(2026)).len(), 1);
+    assert_eq!(de2.engine.terms.values_for(year2, &Value::Int(2026)).len(), 1);
     let bm = de2
         .engine
         .terms
-        .range(year2, Bound::Included(&Value::Int(2025)), Bound::Excluded(&Value::Int(2027)));
+        .within(year2, Bound::Included(&Value::Int(2025)), Bound::Excluded(&Value::Int(2027)));
     assert_eq!(bm.len(), 1);
 }
 
@@ -1718,7 +1741,7 @@ fn migrated_indices_persist_across_commit_drop_open() {
 
     // Term dictionary round-trip via set_attr.
     let key2 = de2.engine.resolve_tag_name("yr").unwrap();
-    let bm = de2.engine.terms.lookup(key2, &Value::Int(2026));
+    let bm = de2.engine.terms.values_for(key2, &Value::Int(2026));
     assert_eq!(bm.len(), 1);
 }
 
@@ -1973,14 +1996,14 @@ fn all_ten_migrated_structures_round_trip_together() {
     );
     // TagIndex.
     let red2 = de2.engine.resolve_tag_name("red").unwrap();
-    assert!(de2.engine.terms.tag_contains(red2, oid));
+    assert!(de2.engine.terms.has(red2, oid));
     // Term dictionary: equality and range.
     let year2 = de2.engine.resolve_tag_name("year").unwrap();
-    assert_eq!(de2.engine.terms.lookup(year2, &Value::Int(2026)).len(), 1);
+    assert_eq!(de2.engine.terms.values_for(year2, &Value::Int(2026)).len(), 1);
     let bm = de2
         .engine
         .terms
-        .range(year2, Bound::Included(&Value::Int(2025)), Bound::Excluded(&Value::Int(2027)));
+        .within(year2, Bound::Included(&Value::Int(2025)), Bound::Excluded(&Value::Int(2027)));
     assert_eq!(bm.len(), 1);
     // BackpointerTable.
     assert_eq!(de2.engine.backpointer_table.len(), 1);
@@ -2142,13 +2165,13 @@ fn all_twelve_migrated_structures_round_trip_together() {
     let asserts = de2.engine.assertions_of(oid);
     assert!(asserts.iter().any(|(a, _)| matches!(a, Assertion::Tag(_))));
     let red2 = de2.engine.resolve_tag_name("red").unwrap();
-    assert!(de2.engine.terms.tag_contains(red2, oid));
+    assert!(de2.engine.terms.has(red2, oid));
     let year2 = de2.engine.resolve_tag_name("year").unwrap();
-    assert_eq!(de2.engine.terms.lookup(year2, &Value::Int(2026)).len(), 1);
+    assert_eq!(de2.engine.terms.values_for(year2, &Value::Int(2026)).len(), 1);
     let bm = de2
         .engine
         .terms
-        .range(year2, Bound::Included(&Value::Int(2025)), Bound::Excluded(&Value::Int(2027)));
+        .within(year2, Bound::Included(&Value::Int(2025)), Bound::Excluded(&Value::Int(2027)));
     assert_eq!(bm.len(), 1);
     assert_eq!(de2.engine.backpointer_table.len(), 1);
     assert!(de2.engine.backpointer_table.get(&bk).is_some());
@@ -2336,4 +2359,45 @@ fn a_reopened_pool_reads_its_disk_through_the_bounded_block_cache() {
     assert!(stats.misses > 0, "the mount read the disk through the cache");
     assert!(stats.resident_blocks <= de.primary_device.budget_blocks());
     assert!(de.engine.query_full(&Query::HasTag(color)).unwrap().contains(&oid));
+}
+
+#[test]
+fn postings_stay_on_disk_after_mount_and_a_bounded_cache_answers_as_an_unbounded_one() {
+    let tmp = TempDir::new().unwrap();
+    let (cfg, cfg_path) = small_pool(&tmp);
+    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let tags: Vec<TagId> = (0..20).map(|index| de.engine.register_tag(&format!("t{index}"))).collect();
+    let year = de.engine.register_tag("year");
+    let mut objects = Vec::new();
+    for index in 0..800u64 {
+        let oid = de.create_object(Durability::Buffered { max_delay: std::time::Duration::from_secs(60) }).unwrap();
+        for (position, tag) in tags.iter().enumerate() {
+            if index % (position as u64 + 2) == 0 {
+                de.engine.add_tag(oid, *tag).unwrap();
+            }
+        }
+        de.engine.set_attr(oid, year, Value::Int(2000 + (index % 30) as i64)).unwrap();
+        objects.push(oid);
+    }
+    de.checkpoint().unwrap();
+    drop(de);
+
+    let query = Query::And(vec![
+        Query::HasTag(tags[0]),
+        Query::Or(vec![Query::HasTag(tags[3]), Query::HasAttr { key: year, op: mimisbrunnr_types::CmpOp::Ge, value: Value::Int(2025) }]),
+        Query::Not(Box::new(Query::HasTag(tags[5]))),
+    ]);
+    let unbounded = DiskEngine::open(&cfg_path).unwrap();
+    assert_eq!(unbounded.engine.terms.held_tree_lists(), 0, "no tree-held list is read at mount");
+    let expected = unbounded.engine.query_full(&query).unwrap();
+    assert_eq!(unbounded.engine.terms.held_tree_lists(), 0, "nor kept after a query reads it");
+    assert!(!expected.is_empty());
+    drop(unbounded);
+
+    let bounded = DiskEngine::open(&cfg_path).unwrap();
+    bounded.primary_device.set_budget_blocks(4);
+    bounded.primary_device.clear();
+    assert_eq!(bounded.engine.query_full(&query).unwrap(), expected);
+    let stats = bounded.primary_device.stats();
+    assert!(stats.resident_blocks <= 4 && stats.evictions > 0, "{stats:?}");
 }

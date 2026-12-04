@@ -388,7 +388,7 @@ impl DiskEngine {
         // tree regions at fixed slot offsets.
         load_all_regions(
             &mut engine,
-            primary_dev.as_ref(),
+            &primary_dev,
             primary_addressing(&superblock),
             zone_offset,
             superblock.active_root_pointer(),
@@ -476,7 +476,7 @@ impl DiskEngine {
         // fixed slot offsets.
         load_all_regions(
             &mut engine,
-            primary_dev.as_ref(),
+            &primary_dev,
             primary_addressing(&superblock),
             zone_offset,
             superblock.active_root_pointer(),
@@ -561,7 +561,7 @@ impl DiskEngine {
         self.engine
             .terms
             .flush_to_regions(
-                dev,
+                &(Arc::clone(&self.primary_device) as Arc<dyn BlockDevice>),
                 block_ref_offset(active.term_dictionary_root, addressing)?,
                 block_ref_offset(active.term_table_root, addressing)?,
                 postings_area(addressing, zone_offset, &active)?,
@@ -654,7 +654,7 @@ impl DiskEngine {
         // Migrated indices and tables first.
         load_all_regions(
             &mut self.engine,
-            self.primary_device.as_ref(),
+            &self.primary_device,
             primary_addressing(&self.superblock),
             zone_offset,
             &root,
@@ -1246,9 +1246,9 @@ impl DiskEngine {
 /// offsets in the index zone; per ALLOCATION-DESIGN§1.2 they're meant to live on
 /// per-disk roots (`DiskDescriptorOnDisk.{buckets_root, freespace_root}`)
 /// — the per-disk split is ALLOCATION4 / ALLOCATION5.
-fn load_all_regions<D: BlockDevice>(
+fn load_all_regions(
     engine: &mut Engine,
-    device: &D,
+    device: &Arc<PrimaryDevice>,
     addressing: DiskAddressing,
     zone_offset: u64,
     root: &mimisbrunnr_storage::RootPointer,
@@ -1264,7 +1264,7 @@ fn load_all_regions<D: BlockDevice>(
         TermIndex::default()
     } else {
         TermIndex::load_from_regions(
-            device,
+            &(Arc::clone(device) as Arc<dyn BlockDevice>),
             offset(root.term_dictionary_root)?,
             offset(root.term_table_root)?,
             postings_area(addressing, zone_offset, &root)?,

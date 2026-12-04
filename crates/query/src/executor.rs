@@ -14,6 +14,7 @@
 //! term's postings.
 
 use std::{
+    borrow::Cow,
     cell::Cell,
     collections::BTreeSet,
     ops::Bound,
@@ -40,8 +41,8 @@ pub enum Direction {
 
 /// A query compiled for window-by-window evaluation.
 enum Plan<'a> {
-    /// The union of these postings.
-    Postings(Vec<&'a RoaringTreemap>),
+    /// The union of these postings, held by the index or read through its device.
+    Postings(Vec<Cow<'a, RoaringTreemap>>),
     /// A set a scan computed.
     Owned(RoaringTreemap),
     And(Vec<Plan<'a>>),
@@ -147,32 +148,33 @@ impl<'a> QueryExecutor<'a> {
 
     fn compile(&self, query: &Query) -> Result<Plan<'a>, QueryError> {
         Ok(match query {
-            Query::HasTag(tag) => Plan::Postings(self.terms.tag_objects(*tag).into_iter().collect()),
+            Query::HasTag(tag) => Plan::Postings(self.terms.tag_objects(*tag)?.into_iter().collect()),
             Query::HasAttr { key, op, value } => self.compile_attr(*key, *op, value)?,
-            Query::Under { key, path } => Plan::Postings(self.terms.under_postings(*key, path)),
+            Query::Under { key, path } => Plan::Postings(self.terms.under_postings(*key, path)?),
             // The subjects with an edge to `target`: the relation term's postings.
-            Query::Related { predicate, target } => Plan::Postings(
-                self.terms.relation_term_id(*predicate, *target).and_then(|term_id| self.terms.term_objects(term_id)).into_iter().collect(),
-            ),
+            Query::Related { predicate, target } => Plan::Postings(match self.terms.relation_term_id(*predicate, *target) {
+                Some(term_id) => self.terms.term_objects(term_id)?.into_iter().collect(),
+                None => Vec::new(),
+            }),
             Query::And(queries) => Plan::And(queries.iter().map(|query| self.compile(query)).collect::<Result<_, _>>()?),
             Query::Or(queries) => Plan::Or(queries.iter().map(|query| self.compile(query)).collect::<Result<_, _>>()?),
-            Query::Not(inner) => Plan::Not { universe: Box::new(self.universe()), inner: Box::new(self.compile(inner)?) },
-            Query::IsA(tag) => Plan::Postings(
-                self.terms
-                    .tags()
-                    .filter(|store_tag| self.ontology.materialise(&[*store_tag]).contains(tag))
-                    .filter_map(|store_tag| self.terms.tag_objects(store_tag))
-                    .collect(),
-            ),
+            Query::Not(inner) => Plan::Not { universe: Box::new(self.universe()?), inner: Box::new(self.compile(inner)?) },
+            Query::IsA(tag) => {
+                let mut postings = Vec::new();
+                for store_tag in self.terms.tags().filter(|store_tag| self.ontology.materialise(&[*store_tag]).contains(tag)) {
+                    postings.extend(self.terms.tag_objects(store_tag)?);
+                }
+                Plan::Postings(postings)
+            }
         })
     }
 
     fn compile_attr(&self, key: TagId, op: CmpOp, value: &Value) -> Result<Plan<'a>, QueryError> {
         Ok(match op {
-            CmpOp::Eq => Plan::Postings(self.terms.lookup_postings(key, value).into_iter().collect()),
+            CmpOp::Eq => Plan::Postings(self.terms.lookup_postings(key, value)?.into_iter().collect()),
             CmpOp::Ne => {
                 // TODO(QUERY3): a per-key index in place of the forward scan.
-                Plan::Owned(self.objects_with_attr_key(key) - self.terms.lookup(key, value))
+                Plan::Owned(self.objects_with_attr_key(key) - self.terms.lookup(key, value)?)
             }
             CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge => {
                 if matches!(value, Value::Blob(_)) {
@@ -184,22 +186,26 @@ impl<'a> QueryExecutor<'a> {
                     CmpOp::Gt => (Bound::Excluded(value), Bound::Unbounded),
                     _ => (Bound::Included(value), Bound::Unbounded),
                 };
-                Plan::Postings(self.terms.range_postings(key, lower, upper))
+                Plan::Postings(self.terms.range_postings(key, lower, upper)?)
             }
             CmpOp::Prefix => match value {
-                Value::Text(prefix) => Plan::Postings(self.terms.prefix_postings(key, prefix)),
+                Value::Text(prefix) => Plan::Postings(self.terms.prefix_postings(key, prefix)?),
                 _ => Plan::Postings(Vec::new()),
             },
             CmpOp::Contains => match value {
-                Value::Text(needle) => Plan::Postings(self.terms.contains_postings(key, needle)),
+                Value::Text(needle) => Plan::Postings(self.terms.contains_postings(key, needle)?),
                 _ => Plan::Postings(Vec::new()),
             },
         })
     }
 
     /// Every tag term's postings.
-    fn universe(&self) -> Plan<'a> {
-        Plan::Postings(self.terms.tags().filter_map(|tag| self.terms.tag_objects(tag)).collect())
+    fn universe(&self) -> Result<Plan<'a>, QueryError> {
+        let mut postings = Vec::new();
+        for tag in self.terms.tags() {
+            postings.extend(self.terms.tag_objects(tag)?);
+        }
+        Ok(Plan::Postings(postings))
     }
 
     fn eval_window(&self, plan: &Plan<'_>, window: u64) -> Window<'_> {
@@ -250,7 +256,7 @@ impl<'a> QueryExecutor<'a> {
     /// relation traversal): `Forward` gives their targets, read from their forward entries;
     /// `Reverse` gives the subjects with an edge to any of them, from the relation terms'
     /// postings.
-    pub fn follow(&self, from: &RoaringTreemap, predicate: TagId, direction: Direction) -> RoaringTreemap {
+    pub fn follow(&self, from: &RoaringTreemap, predicate: TagId, direction: Direction) -> Result<RoaringTreemap, QueryError> {
         let mut reached = RoaringTreemap::new();
         for raw in from {
             let oid = ObjectId::from_u64(raw);
@@ -263,13 +269,15 @@ impl<'a> QueryExecutor<'a> {
                     }));
                 }
                 Direction::Reverse => {
-                    if let Some(subjects) = self.terms.relation_term_id(predicate, oid).and_then(|term_id| self.terms.term_objects(term_id)) {
-                        reached |= subjects;
+                    if let Some(term_id) = self.terms.relation_term_id(predicate, oid)
+                        && let Some(subjects) = self.terms.term_objects(term_id)?
+                    {
+                        reached |= subjects.as_ref();
                     }
                 }
             }
         }
-        reached
+        Ok(reached)
     }
 
     /// Objects asserting any value of `key`, from forward entries.
@@ -319,7 +327,7 @@ mod tests {
 
     impl Terms {
         fn add_member(&mut self, tag: TagId, object: ObjectId) {
-            self.0.add_tag_member(tag, object);
+            self.0.add_tag_member(tag, object).unwrap();
         }
     }
 
@@ -589,11 +597,12 @@ mod tests {
         f.relate(3, links, oid(10));
         let exec = f.exec();
         let set = |locals: &[u64]| locals.iter().map(|local| oid(*local).to_u64()).collect::<RoaringTreemap>();
-        assert_eq!(exec.follow(&set(&[2]), derived_from, Direction::Forward), set(&[10, 11]));
-        assert_eq!(exec.follow(&set(&[1, 3]), derived_from, Direction::Forward), set(&[10]), "3's edge has another predicate");
-        assert_eq!(exec.follow(&set(&[10]), derived_from, Direction::Reverse), set(&[1, 2]));
-        assert_eq!(exec.follow(&set(&[10, 11]), links, Direction::Reverse), set(&[3]));
-        assert!(exec.follow(&set(&[99]), derived_from, Direction::Forward).is_empty());
+        let follow = |from: &[u64], predicate, direction| exec.follow(&set(from), predicate, direction).unwrap();
+        assert_eq!(follow(&[2], derived_from, Direction::Forward), set(&[10, 11]));
+        assert_eq!(follow(&[1, 3], derived_from, Direction::Forward), set(&[10]), "3's edge has another predicate");
+        assert_eq!(follow(&[10], derived_from, Direction::Reverse), set(&[1, 2]));
+        assert_eq!(follow(&[10, 11], links, Direction::Reverse), set(&[3]));
+        assert!(follow(&[99], derived_from, Direction::Forward).is_empty());
     }
 
     #[test]

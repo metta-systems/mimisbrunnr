@@ -10,7 +10,10 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 pub use mimisbrunnr_storage::BLOCK_SIZE;
@@ -71,14 +74,14 @@ impl State {
 /// A device seen through a bounded LRU cache of its 4 KiB blocks.
 pub struct BlockCache<D> {
     device: D,
-    budget_blocks: usize,
+    budget_blocks: AtomicUsize,
     state: Mutex<State>,
 }
 
 impl<D: BlockDevice> BlockCache<D> {
     /// `device` cached in at most `budget_blocks` blocks (at least one).
     pub fn new(device: D, budget_blocks: usize) -> Self {
-        Self { device, budget_blocks: budget_blocks.max(1), state: Mutex::new(State::default()) }
+        Self { device, budget_blocks: AtomicUsize::new(budget_blocks.max(1)), state: Mutex::new(State::default()) }
     }
 
     /// The device underneath.
@@ -88,7 +91,19 @@ impl<D: BlockDevice> BlockCache<D> {
 
     /// The block budget.
     pub fn budget_blocks(&self) -> usize {
-        self.budget_blocks
+        self.budget_blocks.load(Ordering::Relaxed)
+    }
+
+    /// Set the block budget (at least one), evicting the least recent blocks above it.
+    pub fn set_budget_blocks(&self, budget_blocks: usize) {
+        let budget_blocks = budget_blocks.max(1);
+        self.budget_blocks.store(budget_blocks, Ordering::Relaxed);
+        let mut state = self.lock();
+        while state.blocks.len() > budget_blocks {
+            let Some((_, oldest)) = state.recency.pop_first() else { break };
+            state.blocks.remove(&oldest);
+            state.stats.evictions += 1;
+        }
     }
 
     /// What the cache did so far, and what it holds.
@@ -167,7 +182,7 @@ impl<D: BlockDevice> BlockDevice for BlockCache<D> {
             let mut state = self.lock();
             // Another reader may have inserted it meanwhile; its copy is as good.
             if !state.blocks.contains_key(&block_no) {
-                state.insert(block_no, bytes, self.budget_blocks);
+                state.insert(block_no, bytes, self.budget_blocks());
             }
         }
         Ok(())

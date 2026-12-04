@@ -1124,6 +1124,32 @@ impl Region {
             .collect())
     }
 
+    /// The live entries with keys in `start..=end`, newest run winning, whiteouts dropped,
+    /// in key order. Reads, per run, only the entry blocks whose fences admit the range.
+    pub fn range<D: BlockDevice, K: RegionKey>(&self, device: &D, start: &K, end: &K) -> Result<Vec<(K, Value)>, StorageError> {
+        let mut merged: BTreeMap<K, Option<Value>> = BTreeMap::new();
+        for run in &self.runs {
+            run.key_format.validate::<K>()?;
+            let key_width = run.key_format.key_width();
+            let entry_blocks: Vec<usize> =
+                (0..run.blocks.len()).filter(|&index| run.blocks[index].flags & RUN_BLOCK_FLAG_VALUE == 0).collect();
+            let first = run.block_for(start)?.unwrap_or_else(|| entry_blocks.first().copied().unwrap_or(0));
+            for &block_index in entry_blocks.iter().filter(|&&index| index >= first) {
+                let fence: K = run.key_format.decode_key(&run.fences[block_index * key_width..(block_index + 1) * key_width])?;
+                if fence > *end {
+                    break;
+                }
+                let buffer = self.read_data_block(device, run, block_index)?;
+                for (key, value) in self.block_entries::<D, K>(device, run, &buffer)? {
+                    if key >= *start && key <= *end {
+                        merged.insert(key, value);
+                    }
+                }
+            }
+        }
+        Ok(merged.into_iter().filter_map(|(key, value)| value.map(|value| (key, value))).collect())
+    }
+
     fn read_data_block<D: BlockDevice>(&self, device: &D, run: &RunIndex, block_index: usize) -> Result<Vec<u64>, StorageError> {
         let buffer = read_blocks(device, self.offset, run.first_data_block + block_index as u32, 1)?;
         verify(run.blocks[block_index].checksum, checksum64(bytemuck::cast_slice(&buffer)))?;

@@ -256,7 +256,7 @@ mod tests {
 
     impl Terms {
         fn add_member(&mut self, tag: TagId, object: ObjectId) {
-            self.0.add_tag_member(tag, object);
+            self.0.add_tag_member(tag, object).unwrap();
         }
     }
 
@@ -424,10 +424,10 @@ kind = "label"
             sequences.insert(term, order, oid(local));
         }
         for local in [1u64, 2, 5] {
-            terms.add_tag_member(song, oid(local));
+            terms.add_tag_member(song, oid(local)).unwrap();
         }
         for (order, local) in [(1, 5u64), (2, 2)] {
-            terms.add_tag_member(queue, oid(local));
+            terms.add_tag_member(queue, oid(local)).unwrap();
             sequences.insert(u64::from(queue.raw()), order, oid(local));
         }
         let forward = ForwardIndex::new();
