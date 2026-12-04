@@ -464,8 +464,8 @@ impl OntologyState {
     /// the new ones. A blocked change fails the whole upgrade with one report naming every
     /// blocked change, the ontology unchanged; `carried` are the tags of
     /// [`Self::upgrade_removals`] objects carry. A key may turn single (the caller checks no
-    /// object holds several of its values).
-    // TODO(ONTOLOGY7): withdraw the terms removed rules alone derived.
+    /// object holds several of its values). The engine reworks the postings of added and
+    /// removed rules.
     pub fn upgrade_compiled(
         &mut self,
         compiled: CompiledModule,
@@ -562,7 +562,6 @@ impl OntologyState {
 
     /// Drop the rules over attribute values of `record` that no installed module's record
     /// also holds.
-    // TODO(ONTOLOGY7): withdraw the terms they alone derived.
     fn drop_unshared_value_rules(&mut self, record: &ModuleRecord) {
         let shared: Vec<ValueRule> =
             self.installed_modules.values().flat_map(|other| other.installed_value_rules.iter().cloned()).collect();

@@ -6,7 +6,7 @@
 //! mirrors first; the durable WAL append happens at the [`crate::DiskEngine`]
 //! layer.
 
-use mimisbrunnr_index::{ChunkIndex, ForwardIndex, SequenceIndex, TermIndex};
+use mimisbrunnr_index::{ChunkIndex, ForwardEntry, ForwardIndex, SequenceIndex, TermIndex};
 use mimisbrunnr_meta::{
     BackpointerTable, ExtentLocator, OBJECT_RECORD_SIZE, ObjectRecord, ObjectTable,
 };
@@ -59,6 +59,12 @@ pub struct BlobWriteResult {
     pub data: Vec<u8>,
 }
 
+/// The rules an ontology holds, compared before and after a change to it.
+struct RulesInForce {
+    implications: std::collections::BTreeSet<(TagId, TagId)>,
+    value_rules: Vec<ValueRule>,
+}
+
 /// In-memory engine state.
 pub struct Engine {
     pub object_table: ObjectTable,
@@ -98,6 +104,8 @@ pub struct Engine {
     closures_epoch: u64,
     /// How many times the closure tables were built.
     pub closure_builds: u64,
+    /// How many forward entries rule changes read to rework postings.
+    pub rework_entry_reads: u64,
     pub subscriptions: SubscriptionEngine,
     pub unix_paths: PathProjection,
     pub oplog: OpLog,
@@ -140,6 +148,7 @@ impl Engine {
             closures: ClosureTables::default(),
             closures_epoch: 0,
             closure_builds: 0,
+            rework_entry_reads: 0,
             subscriptions: SubscriptionEngine::new(),
             unix_paths: PathProjection::new(),
             oplog: OpLog::new(DEFAULT_OPLOG_CAPACITY),
@@ -212,28 +221,38 @@ impl Engine {
     /// What the rules derive for `oid` from its direct tags and values (INDEX-DESIGN§2.4):
     /// every tag it has, and the attribute values it has by derivation only.
     fn derived_of(&self, oid: ObjectId) -> Result<Derived, EngineError> {
-        let Some(entry) = self.forward_index.entry(oid)? else {
-            return Ok(Derived::default());
-        };
-        if !self.closures.has_value_rules() {
-            return Ok(Derived { tags: self.closures.closure(entry.tags.iter().copied()), values: Vec::new() });
+        match self.forward_index.entry(oid)? {
+            Some(entry) => self.derive_entry(&self.closures, &entry),
+            None => Ok(Derived::default()),
+        }
+    }
+
+    /// What `closures` derive from the direct terms of `entry`.
+    fn derive_entry(&self, closures: &ClosureTables, entry: &ForwardEntry) -> Result<Derived, EngineError> {
+        if !closures.has_value_rules() {
+            return Ok(Derived { tags: closures.closure(entry.tags.iter().copied()), values: Vec::new() });
         }
         let mut direct = Vec::new();
         for term_id in &entry.terms {
             direct.extend(self.terms.term(*term_id)?);
         }
-        let mut derived = self.closures.derive(entry.tags.iter().copied(), &direct);
+        let mut derived = closures.derive(entry.tags.iter().copied(), &direct);
         derived.values.retain(|value| !direct.contains(value));
         Ok(derived)
     }
 
     /// The term ids `oid` holds: its direct terms and the values it has by derivation.
     fn held_terms(&self, oid: ObjectId) -> Result<Vec<u64>, EngineError> {
-        let mut held: Vec<u64> = self.forward_index.entry(oid)?.map(|entry| entry.terms.iter().copied().collect()).unwrap_or_default();
-        for (key, value) in self.derived_of(oid)?.values {
-            held.extend(self.terms.term_id_of(key, &value)?);
+        let direct: Vec<u64> = self.forward_index.entry(oid)?.map(|entry| entry.terms.iter().copied().collect()).unwrap_or_default();
+        self.held_with(direct, &self.derived_of(oid)?)
+    }
+
+    /// `direct` and the term ids of the values `derived` holds.
+    fn held_with(&self, mut direct: Vec<u64>, derived: &Derived) -> Result<Vec<u64>, EngineError> {
+        for (key, value) in &derived.values {
+            direct.extend(self.terms.term_id_of(*key, value)?);
         }
-        Ok(held)
+        Ok(direct)
     }
 
     /// Post `oid` under term `term_id` and the roll-ups above it, derived terms too
@@ -265,7 +284,14 @@ impl Engine {
     /// Post what `oid` derives now and unpost what it derived as `before` and no longer
     /// holds.
     fn repost(&mut self, oid: ObjectId, before: Derived) -> Result<(), EngineError> {
+        let direct: Vec<u64> = self.forward_index.entry(oid)?.map(|entry| entry.terms.iter().copied().collect()).unwrap_or_default();
         let after = self.derived_of(oid)?;
+        self.repost_between(oid, before, after, direct)
+    }
+
+    /// Move `oid`'s postings from what it derived as `before` to `after`, `direct` being
+    /// its direct terms.
+    fn repost_between(&mut self, oid: ObjectId, before: Derived, after: Derived, direct: Vec<u64>) -> Result<(), EngineError> {
         for tag in after.tags.difference(&before.tags) {
             self.terms.add_tag_member(*tag, oid)?;
         }
@@ -285,7 +311,7 @@ impl Engine {
             }
         }
         if !lost.is_empty() {
-            let held = self.held_terms(oid)?;
+            let held = self.held_with(direct, &after)?;
             for term_id in lost.into_iter().filter(|term_id| !held.contains(term_id)) {
                 self.unpost_term(oid, term_id, &held)?;
             }
@@ -510,46 +536,102 @@ impl Engine {
     }
 
     /// The rules in force: every implication and every rule over attribute values.
-    fn rules_in_force(&self) -> (std::collections::BTreeSet<(TagId, TagId)>, Vec<ValueRule>) {
-        let implications =
-            self.ontology.installed_modules.values().flat_map(|module| module.installed_implications.iter().copied()).collect();
-        (implications, self.ontology.value_rules.clone())
+    fn rules_in_force(&self) -> RulesInForce {
+        RulesInForce { implications: self.ontology.dag.edges().collect(), value_rules: self.ontology.value_rules.clone() }
     }
 
-    /// Follow an install or upgrade: when the rules changed since `previous`, rebuild the
-    /// closure tables and post, in this commit, what the new rules derive for the objects
-    /// holding their inputs (INDEX-DESIGN§2.4).
-    fn follow_rules(&mut self, previous: (std::collections::BTreeSet<(TagId, TagId)>, Vec<ValueRule>)) -> Result<(), EngineError> {
+    /// Follow an install, upgrade or removal: when the rules changed since `previous`,
+    /// rebuild the closure tables and rework, in this commit, the postings of the objects
+    /// holding a new rule's input and of the suspects of a removed rule (INDEX-DESIGN§2.4).
+    /// Each reworked object's forward entry is read once.
+    fn follow_rules(&mut self, previous: RulesInForce) -> Result<(), EngineError> {
         self.refresh_key_options();
         self.subscriptions.refresh_ontology_links(&self.ontology);
         if self.ontology.rules_epoch == self.closures_epoch {
             return Ok(());
         }
-        let (implications, value_rules) = self.rules_in_force();
+        let tables = ClosureTables::build_with(&self.ontology.dag, &self.ontology.value_rules);
+        let current = self.rules_in_force();
         let mut affected = RoaringTreemap::new();
-        for (from, _) in implications.difference(&previous.0) {
+        for (from, _) in current.implications.difference(&previous.implications) {
             affected |= self.terms.tag_members(*from)?;
         }
-        for rule in value_rules.iter().filter(|rule| !previous.1.contains(rule)) {
-            affected |= match rule {
-                ValueRule::ImpliesValue { from, .. } => self.terms.tag_members(*from)?,
-                ValueRule::ValueImplies { key, value, .. } => self.terms.lookup(*key, value)?,
-                ValueRule::Bucket { key, .. } => {
-                    self.terms.range(*key, std::ops::Bound::Unbounded, std::ops::Bound::Unbounded)?
-                }
-            };
+        for rule in current.value_rules.iter().filter(|rule| !previous.value_rules.contains(rule)) {
+            affected |= self.rule_inputs(rule)?;
         }
-        // TODO(ONTOLOGY7): withdraw what removed rules alone derived.
-        let mut before = Vec::with_capacity(affected.len() as usize);
+        affected |= self.suspects(&previous, &current, &tables)?;
+        let mut changes = Vec::with_capacity(affected.len() as usize);
         for raw in &affected {
             let oid = ObjectId::from_u64(raw);
-            before.push((oid, self.derived_of(oid)?));
+            let Some(entry) = self.forward_index.entry(oid)?.map(std::borrow::Cow::into_owned) else { continue };
+            self.rework_entry_reads += 1;
+            let before = self.derive_entry(&self.closures, &entry)?;
+            let after = self.derive_entry(&tables, &entry)?;
+            changes.push((oid, before, after, entry.terms.into_iter().collect()));
         }
-        self.build_closures();
-        for (oid, derived) in before {
-            self.repost(oid, derived)?;
+        self.closures = tables;
+        self.closures_epoch = self.ontology.rules_epoch;
+        self.closure_builds += 1;
+        for (oid, before, after, direct) in changes {
+            self.repost_between(oid, before, after, direct)?;
         }
         Ok(())
+    }
+
+    /// The objects holding the input of value rule `rule`.
+    fn rule_inputs(&self, rule: &ValueRule) -> Result<RoaringTreemap, EngineError> {
+        Ok(match rule {
+            ValueRule::ImpliesValue { from, .. } => self.terms.tag_members(*from)?,
+            ValueRule::ValueImplies { key, value, .. } => self.terms.lookup(*key, value)?,
+            ValueRule::Bucket { key, .. } => self.terms.range(*key, std::ops::Bound::Unbounded, std::ops::Bound::Unbounded)?,
+        })
+    }
+
+    /// The objects that may lose a term with the rules of `previous` not in `current`
+    /// (INDEX-DESIGN§2.4 "Removing a rule"): a removed rule's input holders, less those
+    /// reaching its tag through a tag `tables` still imply it from. A tag a removed rule
+    /// derives, or one above it, keeps no one: its postings may hold objects about to
+    /// lose it.
+    fn suspects(&self, previous: &RulesInForce, current: &RulesInForce, tables: &ClosureTables) -> Result<RoaringTreemap, EngineError> {
+        let removed_rules: Vec<&ValueRule> = previous.value_rules.iter().filter(|rule| !current.value_rules.contains(rule)).collect();
+        let removed_implications: Vec<(TagId, TagId)> = previous.implications.difference(&current.implications).copied().collect();
+        let mut tainted = std::collections::BTreeSet::new();
+        let derived_tags = removed_implications.iter().map(|(_, to)| *to).chain(removed_rules.iter().filter_map(|rule| match rule {
+            ValueRule::ValueImplies { to: mimisbrunnr_ontology::Derives::Tag(to), .. } => Some(*to),
+            _ => None,
+        }));
+        for tag in derived_tags {
+            tainted.insert(tag);
+            tainted.extend(self.closures.ancestors(tag).iter().copied());
+        }
+        let keep = |tag: TagId| -> Result<RoaringTreemap, EngineError> {
+            let mut keep = RoaringTreemap::new();
+            for descendant in tables.descendants(tag).iter().filter(|descendant| !tainted.contains(*descendant)) {
+                keep |= self.terms.tag_members(*descendant)?;
+            }
+            Ok(keep)
+        };
+        let mut suspects = RoaringTreemap::new();
+        for (from, to) in removed_implications {
+            suspects |= self.terms.tag_members(from)? - keep(to)?;
+        }
+        for rule in removed_rules {
+            suspects |= match rule {
+                ValueRule::ValueImplies { to: mimisbrunnr_ontology::Derives::Tag(to), .. } => self.rule_inputs(rule)? - keep(*to)?,
+                _ => self.rule_inputs(rule)?,
+            };
+        }
+        Ok(suspects)
+    }
+
+    /// Remove module `module_id` from the ontology and withdraw what its rules alone
+    /// derived. Returns how many tags it dropped.
+    // TODO(ONTOLOGY9): scrub policies.
+    pub fn remove_ontology_module(&mut self, module_id: &str) -> Result<usize, EngineError> {
+        let previous = self.rules_in_force();
+        let removed = self.ontology.scrub(&module_id.to_string())?;
+        self.follow_rules(previous)?;
+        Ok(removed)
     }
 
     /// Everything `oid` asserts, for display: direct tags, the tags they

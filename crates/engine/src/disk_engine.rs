@@ -1153,13 +1153,20 @@ impl DiskEngine {
         self.change_ontology(durability, |engine| engine.upgrade_ontology_module(module))
     }
 
+    /// Remove an installed ontology module, its changed records journaled together with
+    /// `durability`, and withdraw what its rules alone derived. Returns how many tags it
+    /// dropped.
+    pub fn remove_ontology_module(&mut self, module_id: &str, durability: Durability) -> Result<usize, EngineError> {
+        self.change_ontology(durability, |engine| engine.remove_ontology_module(module_id))
+    }
+
     /// Apply `change` to the ontology and journal its records in one jset; on failure
     /// restore the ontology as it was.
-    fn change_ontology(
+    fn change_ontology<T>(
         &mut self,
         durability: Durability,
-        change: impl FnOnce(&mut Engine) -> Result<InstallResult, EngineError>,
-    ) -> Result<InstallResult, EngineError> {
+        change: impl FnOnce(&mut Engine) -> Result<T, EngineError>,
+    ) -> Result<T, EngineError> {
         if self.read_only {
             return Err(EngineError::ReadOnly);
         }

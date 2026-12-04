@@ -2667,3 +2667,137 @@ fn a_monthly_bucket_finds_the_month_and_moves_with_the_timestamp() {
     assert!(!month(&engine, "2026-11").contains(oid.to_u64()));
     assert!(month(&engine, "2026-12").contains(oid.to_u64()));
 }
+
+const FORMATS: &str = r#"
+[module]
+id = "formats"
+version = "1.0.0"
+name = "Formats"
+
+[[tags]]
+name = "flac"
+
+[[tags]]
+name = "mp3"
+
+[[tags]]
+name = "audio"
+
+[[tags]]
+name = "media"
+
+[[tags]]
+name = "lossless"
+
+[[tags]]
+name = "mime"
+kind = "attribute"
+"#;
+
+/// Rules over `formats`; version 2 drops `flac → audio` and the `mime` rule.
+fn listening(version: u8) -> String {
+    let dropped = r#"
+[[rules]]
+kind = "implies"
+from = "formats:flac"
+to = "formats:audio"
+
+[[rules]]
+kind = "value-implies"
+key = "formats:mime"
+value = "audio/flac"
+to = "formats:lossless"
+"#;
+    format!(
+        "[module]\nid = \"listening\"\nversion = \"{version}.0.0\"\nname = \"Listening\"\n\n[requires]\n\"formats\" = \">=1.0\"\n\n\
+         [[rules]]\nkind = \"implies\"\nfrom = \"formats:mp3\"\nto = \"formats:audio\"\n\n\
+         [[rules]]\nkind = \"implies\"\nfrom = \"formats:audio\"\nto = \"formats:media\"\n{}",
+        if version == 1 { dropped } else { "" }
+    )
+}
+
+/// Objects over `formats` and `listening` version 1: flac and mp3, flac only, flac and
+/// audio directly, the flac mime, the flac mime and lossless directly.
+struct Listeners {
+    both: ObjectId,
+    flac_only: ObjectId,
+    audio_direct: ObjectId,
+    mime_only: ObjectId,
+    lossless_direct: ObjectId,
+}
+
+fn tag_listeners(engine: &mut Engine) -> Listeners {
+    let tag = |engine: &Engine, name: &str| engine.resolve_tag_name(&format!("formats:{name}")).unwrap();
+    let (flac, mp3, audio, lossless, mime) =
+        (tag(engine, "flac"), tag(engine, "mp3"), tag(engine, "audio"), tag(engine, "lossless"), tag(engine, "mime"));
+    let mut object = |tags: &[TagId], with_mime: bool| {
+        let oid = engine.create_object();
+        for tag in tags {
+            engine.add_tag(oid, *tag).unwrap();
+        }
+        if with_mime {
+            engine.set_attr(oid, mime, Value::Text("audio/flac".into())).unwrap();
+        }
+        oid
+    };
+    Listeners {
+        both: object(&[flac, mp3], false),
+        flac_only: object(&[flac], false),
+        audio_direct: object(&[flac, audio], false),
+        mime_only: object(&[], true),
+        lossless_direct: object(&[lossless], true),
+    }
+}
+
+/// `(audio, media, lossless)` membership of `oid`.
+fn listening_terms(engine: &Engine, oid: ObjectId) -> (bool, bool, bool) {
+    let has = |name: &str| engine.terms.has(engine.resolve_tag_name(&format!("formats:{name}")).unwrap(), oid);
+    (has("audio"), has("media"), has("lossless"))
+}
+
+#[test]
+fn an_upgrade_dropping_rules_withdraws_what_they_alone_derived_reading_suspects_only() {
+    let mut engine = Engine::new(1);
+    engine.install_ontology_module(parse(FORMATS).unwrap()).unwrap();
+    engine.install_ontology_module(parse(&listening(1)).unwrap()).unwrap();
+    let objects = tag_listeners(&mut engine);
+    for oid in [objects.both, objects.flac_only, objects.audio_direct] {
+        assert!(listening_terms(&engine, oid).0);
+    }
+    assert_eq!(listening_terms(&engine, objects.mime_only), (false, false, true));
+
+    let reads = engine.rework_entry_reads;
+    engine.upgrade_ontology_module(parse(&listening(2)).unwrap()).unwrap();
+    assert_eq!(listening_terms(&engine, objects.both), (true, true, false), "mp3 still reaches audio");
+    assert_eq!(listening_terms(&engine, objects.flac_only), (false, false, false), "audio and its ancestor go");
+    assert_eq!(listening_terms(&engine, objects.audio_direct), (true, true, false), "audio is direct");
+    assert_eq!(listening_terms(&engine, objects.mime_only), (false, false, false));
+    assert_eq!(listening_terms(&engine, objects.lossless_direct), (false, false, true));
+    // Suspects: the flac objects not kept by mp3 (2) and the objects with the mime (2).
+    assert_eq!(engine.rework_entry_reads - reads, 4);
+}
+
+#[test]
+fn removing_a_module_withdraws_what_its_rules_derived_before_and_after_reopen() {
+    let tmp = TempDir::new().unwrap();
+    let (cfg, cfg_path) = small_pool(&tmp);
+    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    de.install_ontology_module(parse(FORMATS).unwrap(), SYNC).unwrap();
+    de.install_ontology_module(parse(&listening(1)).unwrap(), SYNC).unwrap();
+    let objects = tag_listeners(&mut de.engine);
+    de.checkpoint().unwrap();
+    de.remove_ontology_module("listening", SYNC).unwrap();
+    let expect = |engine: &Engine| {
+        assert_eq!(listening_terms(engine, objects.both), (false, false, false));
+        assert_eq!(listening_terms(engine, objects.flac_only), (false, false, false));
+        assert_eq!(listening_terms(engine, objects.audio_direct), (true, false, false), "audio is direct, media was derived");
+        assert_eq!(listening_terms(engine, objects.mime_only), (false, false, false));
+        assert_eq!(listening_terms(engine, objects.lossless_direct), (false, false, true));
+    };
+    expect(&de.engine);
+    drop(de);
+    // The removal is journaled only: replay withdraws the postings as the removal did.
+    let de = DiskEngine::open(&cfg_path).unwrap();
+    assert!(!de.engine.ontology.installed_modules.contains_key("listening"));
+    expect(&de.engine);
+}

@@ -461,7 +461,7 @@ pub fn run_ontology_remove<W: Write>(
     out: &mut W,
     module_id: &str,
 ) -> CommandResult {
-    let removed = engine.engine.ontology.scrub(&module_id.to_string())?;
+    let removed = engine.remove_ontology_module(module_id, SYNC)?;
     writeln!(out, "removed module={module_id} tags_dropped={removed}")?;
     Ok(())
 }
