@@ -442,20 +442,20 @@ name = "test"
 
 [[tags]]
 name = "electronic"
-semantics = "label"
+kind = "label"
 
 [[tags]]
 name = "media"
-semantics = "label"
+kind = "label"
 
 [[tags]]
 name = "artist"
-semantics = "attribute"
+kind = "attribute"
 value_type = "text"
 
 [[tags]]
 name = "year"
-semantics = "attribute"
+kind = "attribute"
 value_type = "int"
 
 [[implications]]

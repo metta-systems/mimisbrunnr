@@ -400,9 +400,6 @@ fn semantics_label(s: &TagSemantics) -> String {
     match s {
         TagSemantics::Label => "label".into(),
         TagSemantics::Attribute { value_type } => format!("attr({value_type:?})"),
-        TagSemantics::Grouping => "grouping".into(),
-        TagSemantics::OrderedCollection { .. } => "ordered".into(),
-        TagSemantics::Hierarchical => "hierarchical".into(),
     }
 }
 

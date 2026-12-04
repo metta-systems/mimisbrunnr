@@ -8,17 +8,20 @@ name = "Music Ontology"
 
 [[tags]]
 name = "artist"
-semantics = "attribute"
+kind = "attribute"
 value_type = "text"
 
 [[tags]]
 name = "playlist"
-semantics = "ordered-collection"
+kind = "attribute"
+value_type = "text"
+collection = "ordered"
 element_constraint = "audio"
 
 [[tags]]
 name = "genre"
-semantics = "grouping"
+kind = "label"
+collection = "grouping"
 extensible = true
 
 [[implications]]

@@ -1115,6 +1115,30 @@ impl DiskEngine {
         result
     }
 
+    /// Upgrade an installed ontology module, its changed records journaled together with
+    /// `durability`. On failure nothing changes.
+    pub fn upgrade_ontology_module(
+        &mut self,
+        module: OntologyModule,
+        durability: Durability,
+    ) -> Result<InstallResult, EngineError> {
+        if self.read_only {
+            return Err(EngineError::ReadOnly);
+        }
+        self.journal_ontology(durability)?;
+        let before = self.engine.ontology.clone();
+        let result = self
+            .engine
+            .upgrade_ontology_module(module)
+            .and_then(|result| self.journal_ontology(durability).map(|()| result));
+        if result.is_err() {
+            self.engine.ontology = before;
+            self.engine.refresh_closures();
+            self.engine.subscriptions.refresh_ontology_links(&self.engine.ontology);
+        }
+        result
+    }
+
     // -------------------------------------------------------------------
     // Snapshot + reconcile stubs.
     // -------------------------------------------------------------------

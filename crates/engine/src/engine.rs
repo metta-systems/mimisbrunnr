@@ -16,8 +16,19 @@ use mimisbrunnr_storage::{BucketAllocTable, FreespaceLru, JournalPin};
 use mimisbrunnr_transform::{TransformPipeline, TransformResult};
 use mimisbrunnr_types::{
     Assertion, ChangeInterest, NodeId, ObjectId, ObjectState, Query, SubscriptionId,
-    TagId, TagOrigin, Value,
+    TagId, TagOrigin, TagSemantics, Value, ValueType,
 };
+
+/// The value type `value` is of.
+fn value_type_of(value: &Value) -> ValueType {
+    match value {
+        Value::Text(_) => ValueType::Text,
+        Value::Int(_) => ValueType::Int,
+        Value::Float(_) => ValueType::Float,
+        Value::Timestamp(_) => ValueType::Timestamp,
+        Value::Blob(_) => ValueType::Blob,
+    }
+}
 use mimisbrunnr_unix::PathProjection;
 use mimisbrunnr_watch::{Retention, SubscriptionEngine};
 use roaring::RoaringTreemap;
@@ -259,6 +270,9 @@ impl Engine {
     /// Place `oid` at `order` in collection `term_id`, moving its one
     /// sequence key (INDEX-DESIGN§3.3).
     pub(crate) fn apply_set_order(&mut self, oid: ObjectId, term_id: u64, order: u64) -> Result<(), EngineError> {
+        if !self.is_sequenced(term_id) {
+            return Err(EngineError::NotSequenced { term_id });
+        }
         if !self.carries_directly(oid, term_id) {
             return Err(EngineError::NotInCollection { oid, term_id });
         }
@@ -267,6 +281,36 @@ impl Engine {
         }
         self.sequences.insert(term_id, order, oid);
         Ok(())
+    }
+
+    /// Whether `term_id` — a label, or a value of an attribute key — has the ordered or
+    /// ranked flavour, and so keeps a sequence (INDEX-DESIGN§3.3).
+    fn is_sequenced(&self, term_id: u64) -> bool {
+        let tag = match u32::try_from(term_id) {
+            Ok(tag) => TagId::new(tag),
+            Err(_) => match self.terms.term(term_id) {
+                Some((key, _)) => key,
+                None => return false,
+            },
+        };
+        self.ontology.tags.get(&tag).is_some_and(|def| def.collection.is_sequenced())
+    }
+
+    /// Take every value of single-valued `key` but `keep` off `oid`, as `SetAttr` on such
+    /// a key does in the same mutation, on replay too. Returns how many it took.
+    fn replace_single_value(&mut self, oid: ObjectId, key: TagId, keep: u64, modified_ns: i64) -> u16 {
+        if !self.ontology.tags.get(&key).is_some_and(|def| def.key_options.single) {
+            return 0;
+        }
+        let others: Vec<u64> = self.forward_index.entry(oid).map_or_else(Vec::new, |entry| {
+            entry
+                .terms
+                .iter()
+                .copied()
+                .filter(|&term_id| term_id != keep && self.terms.term(term_id).is_some_and(|(term_key, _)| term_key == key))
+                .collect()
+        });
+        others.into_iter().filter(|&term_id| self.apply_remove_term(oid, term_id, modified_ns)).count() as u16
     }
 
     /// Respace `term_id` at 2²⁰ intervals and rewrite the order slots it moves.
@@ -412,7 +456,9 @@ impl Engine {
         Ok(())
     }
 
-    /// Add the attribute `(key, value)` as a direct term.
+    /// Add the attribute `(key, value)` as a direct term; on a single-valued key it
+    /// replaces the object's other value. A declared attribute key takes values of its
+    /// type only.
     pub fn set_attr(
         &mut self,
         oid: ObjectId,
@@ -423,12 +469,19 @@ impl Engine {
         if self.object_table.get(raw).is_none() {
             return Err(EngineError::ObjectNotFound(oid));
         }
+        if let Some(TagSemantics::Attribute { value_type }) = self.ontology.tags.get(&key).map(|def| &def.semantics)
+            && value_type_of(&value) != *value_type
+        {
+            return Err(EngineError::ValueType { key, expected: *value_type });
+        }
         let ts = self.clock.now();
         let term_id = self.terms.intern(key, &value)?;
-        if self.apply_add_term(oid, term_id, ts.physical_ns)?
+        let added = self.apply_add_term(oid, term_id, ts.physical_ns)?;
+        let replaced = self.replace_single_value(oid, key, term_id, ts.physical_ns);
+        if (added || replaced > 0)
             && let Some(rec) = self.object_table.get_mut(raw)
         {
-            rec.attr_count = rec.attr_count.saturating_add(1);
+            rec.attr_count = rec.attr_count.saturating_add(u16::from(added)).saturating_sub(replaced);
             rec.modified_ns = ts.physical_ns;
         }
 
@@ -654,6 +707,38 @@ impl Engine {
         Ok(res)
     }
 
+    /// Upgrade an installed [`OntologyModule`]. A key it turns single-valued must hold at
+    /// most one value on every object; otherwise the upgrade fails naming the objects
+    /// that hold several, and changes nothing.
+    pub fn upgrade_ontology_module(&mut self, module: OntologyModule) -> Result<InstallResult, EngineError> {
+        for def in module.tags.iter().filter(|def| def.key_options.single) {
+            let Some(&key) = self.ontology.tags_by_uid.get(&mimisbrunnr_ontology::module_tag_uid(&module.id, &def.name))
+            else {
+                continue;
+            };
+            if self.ontology.tags[&key].key_options.single {
+                continue;
+            }
+            // shortcut: reads every forward entry; a key's postings would bound it to the
+            // key's holders (ONTOLOGY18 measures).
+            let objects: Vec<ObjectId> = self
+                .forward_index
+                .iter()
+                .filter(|(_, entry)| {
+                    entry.terms.iter().filter(|&&term_id| self.terms.term(term_id).is_some_and(|(term_key, _)| term_key == key)).count() > 1
+                })
+                .map(|(oid, _)| oid)
+                .collect();
+            if !objects.is_empty() {
+                return Err(EngineError::SeveralValues { key, objects });
+            }
+        }
+        let res = self.ontology.upgrade(module)?;
+        self.refresh_closures();
+        self.subscriptions.refresh_ontology_links(&self.ontology);
+        Ok(res)
+    }
+
     /// Look up a tag by name.
     pub fn resolve_tag_name(&self, name: &str) -> Option<TagId> {
         self.ontology.names.get(name).copied()
@@ -776,6 +861,7 @@ impl Engine {
         // value gets the `TermId` it had (INDEX-DESIGN§1.2).
         let term_id = self.terms.intern(key, &value)?;
         self.apply_add_term(oid, term_id, 0)?;
+        self.replace_single_value(oid, key, term_id, 0);
         Ok(())
     }
 

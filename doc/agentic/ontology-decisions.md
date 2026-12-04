@@ -22,7 +22,7 @@ A storage policy (chunking, deduplication, compression, encryption; SPECIFICATIO
 - (b) **Policies on attribute values.** A key declaration carries a policy per value (`storage` per value of a single-valued key, a `TagRecord` field or a value-policy record); the resolver treats values of one single-valued key as never coexisting, so conflicting policies on them are no conflict. Adds a policy source beside tags to every resolution and to ONTOLOGY-D5's precedence.
 - (c) **Through `ValueImplies` into policy labels.** `build-state = stale → cold-storage`, the label carrying the policy — expressible today; the resolver treats labels whose only sources are `ValueImplies` from distinct values of one single-valued key as never coexisting. No new record, but the exclusivity is inferred from the rule graph and breaks as soon as the label is also asserted directly or implied from elsewhere.
 
-Affects SPECIFICATION-DESIGN§3.5 and its sibling-tag case, [ONTOLOGY-D5](#ontology-d5--storage-policy-priority) (precedence of policy sources) and [ONTOLOGY16](ontology-implementation-plan.md).
+Affects SPECIFICATION-DESIGN§3.5 and its sibling-tag case, [ONTOLOGY-D5](#ontology-d5--storage-policy-priority) (precedence of policy sources) and the single-valued keys of `TagRecord` (ONTOLOGY-DESIGN§1).
 
 ## Future work
 

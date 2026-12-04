@@ -5,67 +5,67 @@ name = "Demo music labels"
 
 [[tags]]
 name = "electronic"
-semantics = "label"
+kind = "label"
 
 [[tags]]
 name = "ambient"
-semantics = "label"
+kind = "label"
 
 [[tags]]
 name = "rock"
-semantics = "label"
+kind = "label"
 
 [[tags]]
 name = "jazz"
-semantics = "label"
+kind = "label"
 
 [[tags]]
 name = "favorite"
-semantics = "label"
+kind = "label"
 
 [[tags]]
 name = "audio"
-semantics = "label"
+kind = "label"
 
 [[tags]]
 name = "video"
-semantics = "label"
+kind = "label"
 
 [[tags]]
 name = "media"
-semantics = "label"
+kind = "label"
 
 [[tags]]
 name = "portable"
-semantics = "label"
+kind = "label"
 
 [[tags]]
 name = "discontinued"
-semantics = "label"
+kind = "label"
 
 [[tags]]
 name = "artist"
-semantics = "attribute"
+kind = "attribute"
 value_type = "text"
 
 [[tags]]
 name = "album"
-semantics = "attribute"
+kind = "attribute"
 value_type = "text"
 
 [[tags]]
 name = "year"
-semantics = "attribute"
+kind = "attribute"
 value_type = "int"
 
 [[tags]]
 name = "bpm"
-semantics = "attribute"
+kind = "attribute"
 value_type = "int"
 
 [[tags]]
 name = "genre"
-semantics = "attribute"
+kind = "attribute"
 value_type = "text"
 
 [[implications]]

@@ -10,7 +10,7 @@ use mimisbrunnr_pool::PoolError;
 use mimisbrunnr_query::QueryError;
 use mimisbrunnr_storage::StorageError;
 use mimisbrunnr_transform::TransformError;
-use mimisbrunnr_types::ObjectId;
+use mimisbrunnr_types::{ObjectId, TagId, ValueType};
 use mimisbrunnr_unix::UnixError;
 use mimisbrunnr_journal::WalError;
 use mimisbrunnr_watch::WatchError;
@@ -61,6 +61,18 @@ pub enum EngineError {
     /// An object can take an order slot only for a term it carries directly.
     #[error("{oid} does not carry collection term {term_id:#x}")]
     NotInCollection { oid: ObjectId, term_id: u64 },
+
+    /// Order slots exist only in ordered and ranked collections.
+    #[error("term {term_id:#x} is not an ordered or ranked collection")]
+    NotSequenced { term_id: u64 },
+
+    /// An attribute value must be of its key's declared type.
+    #[error("a value of key {key} must be {expected:?}")]
+    ValueType { key: TagId, expected: ValueType },
+
+    /// A key becomes single-valued only while no object holds several of its values.
+    #[error("key {key} cannot become single-valued: {} objects hold several values", objects.len())]
+    SeveralValues { key: TagId, objects: Vec<ObjectId> },
 
     #[error("LSN {0} already applied")]
     LsnAlreadyApplied(u64),

@@ -52,7 +52,7 @@ Its `TagId` is allocated locally from 1 upward and never reused: the counter is 
 | ordered | each group keeps a user-defined order (INDEX-DESIGN§3.3) |
 | ranked | each group keeps members ordered by a score (INDEX-DESIGN§3.3) |
 
-`playlist` is an attribute key with the ordered flavour: `playlist = workout` is the workout playlist, a term with postings and a sequence. `project` is an attribute key with the grouping flavour.
+`playlist` is an attribute key with the ordered flavour (`collection = "ordered"` in module syntax): `playlist = workout` is the workout playlist, a term with postings and a sequence. `project` is an attribute key with the grouping flavour. Only terms of the ordered and ranked flavours take order slots (`SetOrder`).
 
 **Attribute key options:**
 

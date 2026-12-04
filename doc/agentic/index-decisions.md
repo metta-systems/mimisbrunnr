@@ -26,7 +26,7 @@ Recommendation: (b) — ties are what the equal-norm rule already handles, and o
 
 INDEX-DESIGN§4.2 encodes `Int` and `Timestamp` identically and marks both exact, so by the spec's rules on one key `Int(5)` and `Timestamp(5)` are told apart by nothing: interning one would find the other's term, and `Eq` or a range on either would match both. The code keeps them apart by comparing full values even for exact entries (`TermIndex::term_id_of`, `range_postings`; test `values_of_one_encoding_but_different_types_are_distinct_terms`), which the spec's `EXACT` flag exists to avoid.
 
-- **(a)** Keys are single-typed: an assertion whose value type differs from the key's declared type is refused (with ONTOLOGY16), and the shared encoding is harmless.
+- **(a)** Keys are single-typed: an assertion whose value type differs from the key's declared type is refused, and the shared encoding is harmless. `SetAttr` already refuses it on declared attribute keys; ad-hoc labels used as keys (`register_tag`) carry no type and still take any.
 - **(b)** A type tag in the dictionary key between `parent` and `value`.
 - **(c)** Distinct encodings for the two types inside the 16 bytes (a leading type byte, giving up a byte of range on both).
 

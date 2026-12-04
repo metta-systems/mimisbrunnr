@@ -105,6 +105,8 @@ mod tests {
             id: TagId::new(0),
             name: name.into(),
             semantics: TagSemantics::Label,
+            collection: Default::default(),
+            key_options: Default::default(),
             implies: vec![],
             storage: None,
         }

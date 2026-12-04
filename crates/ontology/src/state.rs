@@ -16,7 +16,7 @@ use mimisbrunnr_storage::{
     region::{Region, RegionParams, RunEntry},
 };
 use mimisbrunnr_types::{
-    ChunkParams, CompressionAlgo, ModuleId, StoragePolicy, TagDefinition,
+    ChunkParams, Collection, CompressionAlgo, KeyOptions, ModuleId, StoragePolicy, TagDefinition,
     TagId, TagRelation, TagSemantics, TagUid, ValueType,
 };
 
@@ -24,7 +24,7 @@ use crate::{
     error::{OntologyError, StorageAxis},
     implication_dag::ImplicationDag,
     materializer::Materializer,
-    module::{InstallResult, OntologyModule},
+    module::{InstallResult, OntologyModule, RuleTarget},
     records::{
         self, CompressionRecord, OntologyKey, RECORD_KIND_MODULE, RECORD_KIND_RULE, RECORD_KIND_TAG,
         RuleParams, RuleRecord, StoragePolicyRecord, TagRecord, Target, Uid,
@@ -170,15 +170,12 @@ impl OntologyState {
         let module_name = module.name.clone();
         let module_version = module.version.clone();
 
-        // TODO(ONTOLOGY16): hierarchical attribute keys (`hierarchy_sep`).
-        if let Some(def) = module.tags.iter().find(|def| def.semantics == TagSemantics::Hierarchical) {
-            return Err(OntologyError::HierarchicalTag(def.name.clone()));
-        }
-        // Single-valued keys replace mutual exclusion (ONTOLOGY16).
-        if let Some((from, _, to)) =
-            module.relations.iter().find(|(_, kind, _)| *kind == TagRelation::MutuallyExclusive)
+        if let Some(def) = module
+            .tags
+            .iter()
+            .find(|def| def.semantics == TagSemantics::Label && def.key_options != KeyOptions::default())
         {
-            return Err(OntologyError::MutuallyExclusive { from: from.clone(), to: to.clone() });
+            return Err(OntologyError::KeyOptionOnLabel(def.name.clone()));
         }
         // TODO(ONTOLOGY14): the compiled module's digest.
         let digest = *blake3::hash(module.to_toml()?.as_bytes()).as_bytes();
@@ -187,7 +184,6 @@ impl OntologyState {
         let mut tags_skipped = 0usize;
         let mut newly_registered_tags: Vec<TagId> = Vec::new();
         let mut module_relations: Vec<(TagId, TagRelation, TagId)> = Vec::new();
-        let mut element_constraints: Vec<(TagId, TagId)> = Vec::new();
 
         // Step 1: register tags. A bare name is this module's own tag, found
         // again by its uid on reinstall or upgrade; a qualified name
@@ -198,7 +194,7 @@ impl OntologyState {
                 && self.installed_modules.contains_key(owner)
             {
                 let shared = self.resolve(&def.name)?;
-                if !same_kind(&self.tags[&shared].semantics, &def.semantics) {
+                if !same_kind(&self.tags[&shared], &def) {
                     return Err(OntologyError::SharedTagMismatch(def.name));
                 }
                 tags_skipped += 1;
@@ -216,12 +212,6 @@ impl OntologyState {
             let id = self.allocate_tag_id();
             let mut new_def = def;
             new_def.id = id;
-            // A member constraint is a `Requires` rule on the collection.
-            if let TagSemantics::OrderedCollection { element_constraint } = &mut new_def.semantics
-                && let Some(constraint) = element_constraint.take()
-            {
-                element_constraints.push((id, constraint));
-            }
             self.dag.add_tag(id);
             self.uids.insert(id, uid);
             self.tags_by_uid.insert(uid, id);
@@ -240,16 +230,6 @@ impl OntologyState {
             installed_relations: Vec::new(),
         });
         self.rebuild_names();
-        for (collection, constraint) in element_constraints {
-            if !self.tags.contains_key(&constraint) {
-                return Err(OntologyError::TagNotFound(constraint));
-            }
-            let edge = (collection, TagRelation::Requires, constraint);
-            if !self.relations.contains(&edge) {
-                self.relations.push(edge);
-            }
-            module_relations.push(edge);
-        }
 
         // Step 1b: an alias is a name on its target's record; a tag this
         // module declared under the alias name goes.
@@ -278,8 +258,12 @@ impl OntologyState {
         // Step 2: add implications by name.
         let mut implications_added = 0usize;
         let mut module_implications: Vec<(TagId, TagId)> = Vec::new();
-        for (from_name, to_name) in module.implications {
+        for (from_name, target) in module.implications {
             let from = self.resolve_in_module(&module_id, &from_name)?;
+            let to_name = match target {
+                RuleTarget::Tag(name) => name,
+                RuleTarget::Value { key, value } => return Err(self.value_rule_error(&module_id, from_name, key, value)),
+            };
             let to = self.resolve_in_module(&module_id, &to_name)?;
             self.dag.add_implication(from, to)?;
             module_implications.push((from, to));
@@ -363,16 +347,23 @@ impl OntologyState {
             )));
         }
 
-        // Walk new tags: skip ones already registered with same semantics,
-        // error on semantics change.
+        // Walk new tags: skip ones already registered with the same declaration,
+        // error on any change but `single` (the caller checks no object holds
+        // several values of a key turning single).
+        // TODO(ONTOLOGY5): the uid diff with blocked-change reports.
+        let mut single_changes = Vec::new();
         for t in &new.tags {
             if let Some(&existing_id) = self.tags_by_uid.get(&module_tag_uid(&new.id, &t.name)) {
                 let existing = &self.tags[&existing_id];
-                if existing.semantics != t.semantics {
+                let options = KeyOptions { single: existing.key_options.single, ..t.key_options };
+                if existing.semantics != t.semantics || existing.collection != t.collection || existing.key_options != options {
                     return Err(OntologyError::ModuleParse(format!(
                         "upgrade would change semantics of tag `{}`",
                         t.name
                     )));
+                }
+                if existing.key_options.single != t.key_options.single {
+                    single_changes.push((existing_id, t.key_options.single));
                 }
             }
         }
@@ -409,6 +400,11 @@ impl OntologyState {
                 new_record.installed_implications = combined_imps;
                 new_record.installed_relations = combined_rels;
                 res.tags_skipped += prev_record.installed_tags.len();
+                for (tag, single) in single_changes {
+                    if let Some(def) = self.tags.get_mut(&tag) {
+                        def.key_options.single = single;
+                    }
+                }
                 Ok(res)
             }
             Err(e) => {
@@ -507,6 +503,30 @@ impl OntologyState {
             return Ok(tag);
         }
         self.resolve(name)
+    }
+
+    /// Why a rule from `from` deriving `Attr(key, value)` cannot install: the key is
+    /// single-valued, the value is not of its type, or such rules are not built yet.
+    fn value_rule_error(&self, module_id: &str, from: String, key: String, value: String) -> OntologyError {
+        let key_tag = match self.resolve_in_module(module_id, &key) {
+            Ok(tag) => tag,
+            Err(error) => return error,
+        };
+        let def = &self.tags[&key_tag];
+        if def.key_options.single {
+            return OntologyError::RuleDerivesSingleValue { from, key };
+        }
+        let parses = match def.semantics {
+            TagSemantics::Attribute { value_type: ValueType::Int | ValueType::Timestamp } => value.parse::<i64>().is_ok(),
+            TagSemantics::Attribute { value_type: ValueType::Float } => value.parse::<f64>().is_ok(),
+            TagSemantics::Attribute { value_type: ValueType::Text | ValueType::Blob } => true,
+            TagSemantics::Label => false,
+        };
+        if !parses {
+            return OntologyError::RuleValueType { key, value };
+        }
+        // TODO(ONTOLOGY6): rules deriving attribute values.
+        OntologyError::Unsupported("a rule deriving an attribute value")
     }
 
     /// One name per tag for listings: its bare name when that resolves to
@@ -749,6 +769,8 @@ impl OntologyState {
             id,
             name: name.into(),
             semantics: TagSemantics::Label,
+            collection: Collection::Plain,
+            key_options: KeyOptions::default(),
             implies: vec![],
             storage: None,
         });
@@ -907,12 +929,9 @@ impl OntologyState {
 
         for (id, def) in &self.tags {
             let uid = *self.uids.get(id).ok_or(OntologyError::MissingUid(*id))?;
-            let (kind, value_type, collection) = match def.semantics {
-                TagSemantics::Label => (0, 0, 0),
-                TagSemantics::Grouping => (0, 0, 1),
-                TagSemantics::OrderedCollection { .. } => (0, 0, 2),
-                TagSemantics::Attribute { value_type } => (1, value_type_code(value_type), 0),
-                TagSemantics::Hierarchical => return Err(OntologyError::HierarchicalTag(def.name.clone())),
+            let (kind, value_type) = match def.semantics {
+                TagSemantics::Label => (0, 0),
+                TagSemantics::Attribute { value_type } => (1, value_type_code(value_type)),
             };
             let record = TagRecord {
                 uid: uid.0,
@@ -925,9 +944,9 @@ impl OntologyState {
                     .collect(),
                 kind,
                 value_type,
-                collection,
-                hierarchy_sep: 0,
-                ngram: 0,
+                collection: collection_code(def.collection),
+                hierarchy_sep: def.key_options.hierarchy_sep.map_or(0, u64::from),
+                ngram: u64::from(def.key_options.ngram),
                 storage: def.storage.as_ref().map(|policy| storage_record(&def.name, policy)).transpose()?,
                 provenance: modules
                     .iter()
@@ -936,7 +955,7 @@ impl OntologyState {
                     .collect(),
                 record_field: 0,
                 inverse: None,
-                flags: 0,
+                flags: if def.key_options.single { TAG_FLAG_SINGLE } else { 0 },
             };
             records.insert(key(RECORD_KIND_TAG, u64::from(id.raw()), 0), record.encode());
         }
@@ -1013,12 +1032,24 @@ impl OntologyState {
         for (&(_, tag_id, _), bytes) in records.range((RECORD_KIND_TAG, 0, 0)..(RECORD_KIND_RULE, 0, 0)) {
             let record = TagRecord::decode(bytes)?;
             let id = TagId::new(u32::try_from(tag_id).map_err(|_| OntologyError::Unsupported("tag id above u32"))?);
-            let semantics = match (record.kind, record.collection, record.hierarchy_sep) {
-                (0, 0, _) => TagSemantics::Label,
-                (0, 1, _) => TagSemantics::Grouping,
-                (0, 2, _) => TagSemantics::OrderedCollection { element_constraint: None },
-                (1, 0, 0) => TagSemantics::Attribute { value_type: value_type_from_code(record.value_type)? },
-                _ => return Err(OntologyError::Unsupported("tag kind, collection or hierarchy")),
+            let semantics = match record.kind {
+                0 => TagSemantics::Label,
+                1 => TagSemantics::Attribute { value_type: value_type_from_code(record.value_type)? },
+                _ => return Err(OntologyError::Unsupported("tag kind")),
+            };
+            let collection = collection_from_code(record.collection)?;
+            let key_options = KeyOptions {
+                hierarchy_sep: match record.hierarchy_sep {
+                    0 => None,
+                    code => Some(
+                        u32::try_from(code)
+                            .ok()
+                            .and_then(char::from_u32)
+                            .ok_or(OntologyError::Unsupported("hierarchy separator code point"))?,
+                    ),
+                },
+                ngram: u8::try_from(record.ngram).map_err(|_| OntologyError::Unsupported("n-gram length"))?,
+                single: record.flags & TAG_FLAG_SINGLE != 0,
             };
             let storage = record.storage.as_ref().map(storage_policy).transpose()?;
             for uid in &record.provenance {
@@ -1031,7 +1062,15 @@ impl OntologyState {
             state.uids.insert(id, TagUid(record.uid));
             state.tags_by_uid.insert(TagUid(record.uid), id);
             state.dag.add_tag(id);
-            state.tags.insert(id, TagDefinition { id, name: record.name, semantics, implies: Vec::new(), storage });
+            state.tags.insert(id, TagDefinition {
+                id,
+                name: record.name,
+                semantics,
+                collection,
+                key_options,
+                implies: Vec::new(),
+                storage,
+            });
         }
 
         for (&(_, rule_id, _), bytes) in records.range((RECORD_KIND_RULE, 0, 0)..(RECORD_KIND_MODULE, 0, 0)) {
@@ -1069,12 +1108,33 @@ impl OntologyState {
     }
 }
 
-/// Whether a re-declaration matches a tag's kind, value type and collection
-/// flavour ("Sharing a tag").
-fn same_kind(existing: &TagSemantics, declared: &TagSemantics) -> bool {
-    match (existing, declared) {
-        (TagSemantics::OrderedCollection { .. }, TagSemantics::OrderedCollection { .. }) => true,
-        _ => existing == declared,
+/// `TagRecord.flags` bit 3 on an attribute key: single-valued.
+const TAG_FLAG_SINGLE: u64 = 1 << 3;
+
+/// Whether a re-declaration matches a tag's kind, value type, collection
+/// flavour and key options ("Sharing a tag").
+fn same_kind(existing: &TagDefinition, declared: &TagDefinition) -> bool {
+    existing.semantics == declared.semantics
+        && existing.collection == declared.collection
+        && existing.key_options == declared.key_options
+}
+
+fn collection_code(collection: Collection) -> u64 {
+    match collection {
+        Collection::Plain => 0,
+        Collection::Grouping => 1,
+        Collection::Ordered => 2,
+        Collection::Ranked => 3,
+    }
+}
+
+fn collection_from_code(code: u64) -> Result<Collection, OntologyError> {
+    match code {
+        0 => Ok(Collection::Plain),
+        1 => Ok(Collection::Grouping),
+        2 => Ok(Collection::Ordered),
+        3 => Ok(Collection::Ranked),
+        _ => Err(OntologyError::Unsupported("collection flavour")),
     }
 }
 
@@ -1146,6 +1206,8 @@ mod tests {
             id: TagId::new(0),
             name: name.into(),
             semantics: TagSemantics::Label,
+            collection: Collection::Plain,
+            key_options: KeyOptions::default(),
             implies: vec![],
             storage: None,
         }
@@ -1156,6 +1218,8 @@ mod tests {
             id: TagId::new(0),
             name: name.into(),
             semantics: TagSemantics::Label,
+            collection: Collection::Plain,
+            key_options: KeyOptions::default(),
             implies: vec![],
             storage: Some(storage),
         }
@@ -1169,7 +1233,7 @@ mod tests {
             tags,
             implications: imps
                 .iter()
-                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .map(|(a, b)| (a.to_string(), (*b).into()))
                 .collect(),
             relations: Vec::new(),
         }
@@ -1188,7 +1252,7 @@ mod tests {
             tags,
             implications: imps
                 .iter()
-                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .map(|(a, b)| (a.to_string(), (*b).into()))
                 .collect(),
             relations: rels
                 .iter()
@@ -1640,25 +1704,106 @@ mod tests {
         ));
     }
 
+    const FLAVOURS_SOURCE: &str = r#"
+[module]
+id = "flavours"
+version = "1.0.0"
+name = "Flavours"
+
+[[tags]]
+name = "location"
+kind = "attribute"
+value_type = "text"
+hierarchy = "/"
+
+[[tags]]
+name = "title"
+kind = "attribute"
+value_type = "text"
+ngram = 3
+
+[[tags]]
+name = "build-state"
+kind = "attribute"
+value_type = "text"
+single = true
+
+[[tags]]
+name = "playlist"
+kind = "attribute"
+value_type = "text"
+collection = "ordered"
+
+[[tags]]
+name = "project"
+kind = "attribute"
+value_type = "text"
+collection = "grouping"
+
+[[tags]]
+name = "top-ten"
+kind = "label"
+collection = "ranked"
+"#;
+
     #[test]
-    fn hierarchical_tags_and_mutual_exclusion_fail_install_and_change_nothing() {
+    fn key_flavours_and_options_round_trip_through_source_and_the_region() {
+        let module = OntologyModule::from_toml(FLAVOURS_SOURCE).unwrap();
+        assert_eq!(OntologyModule::from_toml(&module.to_toml().unwrap()).unwrap(), module);
+        let (_dir, dev) = fresh_device();
         let mut state = OntologyState::new();
-        let mut location = label("location");
-        location.semantics = TagSemantics::Hierarchical;
-        let err = state.install(module("geo", vec![label("place"), location], &[])).unwrap_err();
-        assert!(matches!(err, OntologyError::HierarchicalTag(name) if name == "location"));
-        let err = state
-            .install(
-                module_with_relations(
-                    "status",
-                    vec![label("active"), label("discontinued")],
-                    &[],
-                    &[("active", TagRelation::MutuallyExclusive, "discontinued")],
-                ),
-            )
-            .unwrap_err();
-        assert!(matches!(err, OntologyError::MutuallyExclusive { .. }));
+        state.install(module).unwrap();
+        state.flush_to_region(&dev, 0).unwrap();
+        let back = OntologyState::load_from_region(&dev, 0).unwrap();
+        let tag = |name: &str| &back.tags[&back.names[name]];
+        assert_eq!(tag("location").key_options, KeyOptions { hierarchy_sep: Some('/'), ..KeyOptions::default() });
+        assert_eq!(tag("title").key_options.ngram, 3);
+        assert!(tag("build-state").key_options.single);
+        assert_eq!(tag("playlist").collection, Collection::Ordered);
+        assert_eq!(tag("project").collection, Collection::Grouping);
+        assert_eq!((tag("top-ten").semantics.clone(), tag("top-ten").collection), (TagSemantics::Label, Collection::Ranked));
+        for name in ["location", "title", "build-state", "playlist", "project", "top-ten"] {
+            assert_eq!(tag(name), &state.tags[&state.names[name]], "{name} round-trips whole");
+        }
+    }
+
+    #[test]
+    fn key_options_on_labels_mutual_exclusion_and_rules_deriving_single_values_fail() {
+        let mut state = OntologyState::new();
+        let mut favourite = label("favourite");
+        favourite.key_options.single = true;
+        let err = state.install(module("labels", vec![favourite], &[])).unwrap_err();
+        assert!(matches!(err, OntologyError::KeyOptionOnLabel(name) if name == "favourite"));
+
+        let mutex = "[module]\nid = \"m\"\nversion = \"1\"\nname = \"m\"\n\n[[relations]]\nfrom = \"active\"\nkind = \"mutually-exclusive\"\nto = \"discontinued\"\n";
+        assert!(matches!(OntologyModule::from_toml(mutex), Err(OntologyError::MutuallyExclusive { .. })));
+
+        let deriving = |key: &str, value: &str| {
+            let source = format!(
+                "{FLAVOURS_SOURCE}\n[[tags]]\nname = \"rebuilt\"\nkind = \"label\"\n\n[[implications]]\nfrom = \"rebuilt\"\nto = {{ key = \"{key}\", value = \"{value}\" }}\n"
+            );
+            OntologyState::new().install(OntologyModule::from_toml(&source).unwrap()).unwrap_err()
+        };
+        assert!(matches!(
+            deriving("build-state", "stale"),
+            OntologyError::RuleDerivesSingleValue { from, key } if from == "rebuilt" && key == "build-state"
+        ));
+        assert!(matches!(deriving("playlist", "workout"), OntologyError::Unsupported(_)), "TODO(ONTOLOGY6)");
         assert!(state.tags.is_empty() && state.installed_modules.is_empty());
+    }
+
+    #[test]
+    fn an_upgrade_may_turn_a_key_single_and_nothing_else_about_it() {
+        let mut state = OntologyState::new();
+        let multi = FLAVOURS_SOURCE.replace("single = true\n", "");
+        state.install(OntologyModule::from_toml(&multi).unwrap()).unwrap();
+        let build_state = state.names["build-state"];
+        assert!(!state.tags[&build_state].key_options.single);
+        state.upgrade(OntologyModule::from_toml(FLAVOURS_SOURCE).unwrap()).unwrap();
+        assert!(state.tags[&build_state].key_options.single);
+        let reflavoured = FLAVOURS_SOURCE.replace("collection = \"ordered\"", "collection = \"ranked\"");
+        assert!(state.upgrade(OntologyModule::from_toml(&reflavoured).unwrap()).is_err());
+        assert_eq!(state.tags[&state.names["playlist"]].collection, Collection::Ordered);
     }
 
     #[test]
@@ -1671,11 +1816,12 @@ name = "Music"
 
 [[tags]]
 name = "audio"
-semantics = "label"
+kind = "label"
 
 [[tags]]
 name = "playlist"
-semantics = "ordered-collection"
+kind = "attribute"
+collection = "ordered"
 element_constraint = "audio"
 "#;
         let (_dir, dev) = fresh_device();
@@ -1685,7 +1831,7 @@ element_constraint = "audio"
         let back = OntologyState::load_from_region(&dev, 0).unwrap();
         let (playlist, audio) = (back.names["playlist"], back.names["audio"]);
         assert_eq!(back.relations, vec![(playlist, TagRelation::Requires, audio)]);
-        assert_eq!(back.tags[&playlist].semantics, TagSemantics::OrderedCollection { element_constraint: None });
+        assert_eq!(back.tags[&playlist].collection, Collection::Ordered);
         assert_eq!(
             back.installed_modules["systems.metta.music"].installed_relations,
             vec![(playlist, TagRelation::Requires, audio)]

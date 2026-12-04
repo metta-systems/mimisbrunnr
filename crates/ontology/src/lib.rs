@@ -24,11 +24,11 @@ pub use closure::ClosureTables;
 pub use error::{OntologyError, StorageAxis};
 pub use implication_dag::ImplicationDag;
 pub use materializer::Materializer;
-pub use module::{InstallResult, OntologyModule};
+pub use module::{InstallResult, OntologyModule, RuleTarget};
 pub use state::{LOCAL_MODULE_ID, ModuleRecord, OntologyState, RecordChange, module_tag_uid, module_uid};
 
 // Re-export the logical types so downstream callers can use the engine
 // without an extra `mimisbrunnr-types` dep just for tag definitions.
 pub use mimisbrunnr_types::{
-    TagDefinition, TagId, TagRelation, TagSemantics, ValueType,
+    Collection, KeyOptions, TagDefinition, TagId, TagRelation, TagSemantics, ValueType,
 };

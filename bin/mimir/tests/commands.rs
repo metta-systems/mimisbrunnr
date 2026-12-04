@@ -379,11 +379,11 @@ name = "Test Music"
 
 [[tags]]
 name = "song"
-semantics = "label"
+kind = "label"
 
 [[tags]]
 name = "album"
-semantics = "label"
+kind = "label"
 
 [[implications]]
 from = "song"
@@ -416,7 +416,7 @@ fn tagging_with_an_ambiguous_name_fails_and_a_qualified_name_works() {
     for module_id in ["test.music", "test.photos"] {
         let path = f._tmp.path().join(format!("{module_id}.toml"));
         let source = format!(
-            "[module]\nid = \"{module_id}\"\nversion = \"0.1.0\"\nname = \"x\"\n\n[[tags]]\nname = \"album\"\nsemantics = \"label\"\n"
+            "[module]\nid = \"{module_id}\"\nversion = \"0.1.0\"\nname = \"x\"\n\n[[tags]]\nname = \"album\"\nkind = \"label\"\n"
         );
         std::fs::write(&path, source).unwrap();
         capture(|w| commands::run_ontology_install(&mut engine, w, &path).unwrap());
@@ -460,11 +460,11 @@ name = "x"
 
 [[tags]]
 name = "a"
-semantics = "label"
+kind = "label"
 
 [[tags]]
 name = "b"
-semantics = "label"
+kind = "label"
 
 [[implications]]
 from = "a"

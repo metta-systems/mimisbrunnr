@@ -70,10 +70,18 @@ pub enum OntologyError {
     #[error("`{0}` re-declares a tag with a different kind or value type")]
     SharedTagMismatch(String),
 
-    /// Hierarchical tags wait for `hierarchy_sep` on attribute keys
-    /// (ONTOLOGY-DESIGN "Tags and attribute keys").
-    #[error("tag `{0}` is hierarchical; hierarchical attribute keys are not supported yet")]
-    HierarchicalTag(String),
+    /// `hierarchy`, `ngram` and `single` are options of attribute keys.
+    #[error("label `{0}` declares an attribute key option")]
+    KeyOptionOnLabel(String),
+
+    /// A rule may not derive a value of a single-valued key (ONTOLOGY-DESIGN "Rules and
+    /// constraints").
+    #[error("rule from `{from}` derives a value of single-valued key `{key}`")]
+    RuleDerivesSingleValue { from: String, key: String },
+
+    /// A rule's attribute value does not parse as its key's value type.
+    #[error("`{value}` is not a value of key `{key}`'s type")]
+    RuleValueType { key: String, value: String },
 
     /// Mutual exclusion is a single-valued attribute key, not a relation.
     #[error("`{from}` mutually-exclusive `{to}`: declare one single-valued attribute key instead")]

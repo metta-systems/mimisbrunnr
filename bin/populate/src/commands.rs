@@ -488,11 +488,11 @@ name = "vehicles"
 
 [[tags]]
 name = "vehicle"
-semantics = "label"
+kind = "label"
 
 [[tags]]
 name = "car"
-semantics = "label"
+kind = "label"
 
 [[implications]]
 from = "car"

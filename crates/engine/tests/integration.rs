@@ -29,6 +29,8 @@ fn label(name: &str) -> TagDefinition {
         id: TagId::new(0),
         name: name.into(),
         semantics: TagSemantics::Label,
+        collection: Default::default(),
+        key_options: Default::default(),
         implies: vec![],
         storage: None,
     }
@@ -990,24 +992,72 @@ fn ordered_members(engine: &mut Engine, term_id: u64) -> Vec<ObjectId> {
     members.into_iter().map(|(_, oid)| oid).collect()
 }
 
+/// Keys and labels of each collection flavour and key option.
+const COLLECTIONS: &str = r#"
+[module]
+id = "collections"
+version = "1.0.0"
+name = "Collections"
+
+[[tags]]
+name = "playlist"
+kind = "attribute"
+value_type = "text"
+collection = "ordered"
+
+[[tags]]
+name = "top"
+kind = "label"
+collection = "ranked"
+
+[[tags]]
+name = "queue"
+kind = "label"
+collection = "ordered"
+
+[[tags]]
+name = "build-state"
+kind = "attribute"
+value_type = "text"
+single = true
+
+[[tags]]
+name = "year"
+kind = "attribute"
+value_type = "int"
+
+[[tags]]
+name = "location"
+kind = "attribute"
+value_type = "text"
+hierarchy = "/"
+"#;
+
+fn install_collections(engine: &mut Engine) {
+    engine.install_ontology_module(OntologyModule::from_toml(COLLECTIONS).unwrap()).unwrap();
+}
+
 #[test]
 fn a_1000_member_playlist_keeps_its_order_through_inserts_a_renumber_and_reopen() {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
     let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
-    let playlist = de.engine.register_tag("playlist");
-    let term = u64::from(playlist.raw());
+    de.install_ontology_module(OntologyModule::from_toml(COLLECTIONS).unwrap(), SYNC).unwrap();
+    let playlist = de.engine.resolve_tag_name("playlist").unwrap();
+    let workout = Value::Text("workout".into());
     let mut expected = Vec::new();
     for _ in 0..1_000 {
         let oid = de.create_object(BUFFERED).unwrap();
-        de.add_tag(oid, playlist, BUFFERED).unwrap();
+        de.set_attr(oid, playlist, workout.clone(), BUFFERED).unwrap();
+        let term = de.engine.terms.term_id_of(playlist, &workout).unwrap();
         de.append_to_collection(oid, term, BUFFERED).unwrap();
         expected.push(oid);
     }
+    let term = de.engine.terms.term_id_of(playlist, &workout).unwrap();
     // Insert repeatedly just after member 10 until the gap closes and forces a renumber.
     for _ in 0..25 {
         let oid = de.create_object(BUFFERED).unwrap();
-        de.add_tag(oid, playlist, BUFFERED).unwrap();
+        de.set_attr(oid, playlist, workout.clone(), BUFFERED).unwrap();
         de.insert_into_collection(oid, term, Some(expected[10]), Some(expected[11]), BUFFERED).unwrap();
         expected.insert(11, oid);
     }
@@ -1026,9 +1076,116 @@ fn a_1000_member_playlist_keeps_its_order_through_inserts_a_renumber_and_reopen(
 }
 
 #[test]
+fn set_order_is_refused_outside_ordered_and_ranked_collections() {
+    let mut e = Engine::new(1);
+    install_collections(&mut e);
+    let plain = e.register_tag("plain");
+    let oid = e.create_object();
+    e.add_tag(oid, plain).unwrap();
+    let term = u64::from(plain.raw());
+    assert!(matches!(e.set_order(oid, term, 1), Err(EngineError::NotSequenced { term_id }) if term_id == term));
+    let year = e.resolve_tag_name("year").unwrap();
+    e.set_attr(oid, year, Value::Int(2026)).unwrap();
+    let year_term = e.terms.term_id_of(year, &Value::Int(2026)).unwrap();
+    assert!(matches!(e.set_order(oid, year_term, 1), Err(EngineError::NotSequenced { .. })));
+    let queue = e.resolve_tag_name("queue").unwrap();
+    e.add_tag(oid, queue).unwrap();
+    e.set_order(oid, u64::from(queue.raw()), 1).unwrap();
+}
+
+#[test]
+fn a_value_of_the_wrong_type_for_its_key_fails() {
+    let mut e = Engine::new(1);
+    install_collections(&mut e);
+    let year = e.resolve_tag_name("year").unwrap();
+    let oid = e.create_object();
+    let err = e.set_attr(oid, year, Value::Text("2026".into())).unwrap_err();
+    assert!(matches!(err, EngineError::ValueType { key, expected: mimisbrunnr_types::ValueType::Int } if key == year));
+    assert!(e.assertions_of(oid).is_empty(), "nothing was set");
+    e.set_attr(oid, year, Value::Int(2026)).unwrap();
+}
+
+#[test]
+fn setting_a_single_valued_key_replaces_its_value_before_and_after_replay() {
+    let tmp = TempDir::new().unwrap();
+    let (cfg, cfg_path) = small_pool(&tmp);
+    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    de.install_ontology_module(OntologyModule::from_toml(COLLECTIONS).unwrap(), SYNC).unwrap();
+    let build_state = de.engine.resolve_tag_name("build-state").unwrap();
+    let (current, stale) = (Value::Text("current".into()), Value::Text("stale".into()));
+    let oid = de.create_object(SYNC).unwrap();
+    de.set_attr(oid, build_state, current.clone(), SYNC).unwrap();
+    de.checkpoint().unwrap();
+    de.set_attr(oid, build_state, stale.clone(), SYNC).unwrap(); // journaled only
+    let values = |engine: &Engine| -> Vec<Value> {
+        engine
+            .assertions_of(oid)
+            .into_iter()
+            .filter_map(|(assertion, _)| match assertion {
+                Assertion::Attr { key, value } if key == build_state => Some(value),
+                _ => None,
+            })
+            .collect()
+    };
+    let holds_current = |engine: &Engine| {
+        engine.terms.lookup_postings(build_state, &current).is_some_and(|objects| objects.contains(oid.to_u64()))
+    };
+    assert_eq!(values(&de.engine), vec![stale.clone()]);
+    assert!(!holds_current(&de.engine), "the replaced value leaves its postings");
+    drop(de);
+
+    let de = DiskEngine::open(&cfg_path).unwrap();
+    assert_eq!(values(&de.engine), vec![stale], "replay replaces it too");
+    assert!(!holds_current(&de.engine));
+}
+
+#[test]
+fn a_hierarchical_key_installs_and_its_separator_round_trips_through_reopen() {
+    let tmp = TempDir::new().unwrap();
+    let (cfg, cfg_path) = small_pool(&tmp);
+    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    de.install_ontology_module(OntologyModule::from_toml(COLLECTIONS).unwrap(), SYNC).unwrap();
+    de.checkpoint().unwrap();
+    drop(de);
+    let de = DiskEngine::open(&cfg_path).unwrap();
+    let location = de.engine.resolve_tag_name("location").unwrap();
+    assert_eq!(de.engine.ontology.tags[&location].key_options.hierarchy_sep, Some('/'));
+    let top = de.engine.resolve_tag_name("top").unwrap();
+    assert_eq!(de.engine.ontology.tags[&top].collection, mimisbrunnr_types::Collection::Ranked);
+}
+
+#[test]
+fn declaring_an_existing_key_single_reports_objects_holding_several_values_and_changes_none() {
+    let tmp = TempDir::new().unwrap();
+    let (cfg, cfg_path) = small_pool(&tmp);
+    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let multi = COLLECTIONS.replace("single = true\n", "");
+    de.install_ontology_module(OntologyModule::from_toml(&multi).unwrap(), SYNC).unwrap();
+    let build_state = de.engine.resolve_tag_name("build-state").unwrap();
+    let (both, one) = (de.create_object(SYNC).unwrap(), de.create_object(SYNC).unwrap());
+    for value in ["current", "stale"] {
+        de.set_attr(both, build_state, Value::Text(value.into()), SYNC).unwrap();
+    }
+    de.set_attr(one, build_state, Value::Text("current".into()), SYNC).unwrap();
+    let assertions = de.engine.assertions_of(both);
+
+    let err = de.upgrade_ontology_module(OntologyModule::from_toml(COLLECTIONS).unwrap(), SYNC).unwrap_err();
+    assert!(matches!(&err, EngineError::SeveralValues { key, objects } if *key == build_state && objects == &vec![both]));
+    assert!(!de.engine.ontology.tags[&build_state].key_options.single, "the key stays multi-valued");
+    assert_eq!(de.engine.assertions_of(both), assertions, "no value was dropped");
+
+    de.remove_attr(both, build_state, &Value::Text("stale".into()), SYNC).unwrap();
+    de.upgrade_ontology_module(OntologyModule::from_toml(COLLECTIONS).unwrap(), SYNC).unwrap();
+    drop(de);
+    let de = DiskEngine::open(&cfg_path).unwrap();
+    assert!(de.engine.ontology.tags[&build_state].key_options.single, "the upgrade is journaled");
+}
+
+#[test]
 fn a_ranked_collection_scans_in_score_order() {
     let mut e = Engine::new(1);
-    let top = e.register_tag("top");
+    install_collections(&mut e);
+    let top = e.resolve_tag_name("top").unwrap();
     let term = u64::from(top.raw());
     let scores = [3.5f32, -1.0, 9.25, 0.0, 2.0];
     let objects: Vec<ObjectId> = scores.iter().map(|_| e.create_object()).collect();
@@ -1045,7 +1202,8 @@ fn a_ranked_collection_scans_in_score_order() {
 #[test]
 fn removing_moving_and_deleting_a_member_read_only_its_own_sequence_key() {
     let mut e = Engine::new(1);
-    let playlist = e.register_tag("playlist");
+    install_collections(&mut e);
+    let playlist = e.resolve_tag_name("queue").unwrap();
     let term = u64::from(playlist.raw());
     let objects: Vec<ObjectId> = (0..10).map(|_| e.create_object()).collect();
     for (index, oid) in objects.iter().enumerate() {

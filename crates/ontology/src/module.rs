@@ -7,8 +7,8 @@
 use std::collections::BTreeMap;
 
 use mimisbrunnr_types::{
-    ChunkParams, ChunkingAlgo, CompressionAlgo, EncryptionMode, ModuleId, StoragePolicy,
-    TagDefinition, TagId, TagRelation, TagSemantics, ValueType,
+    ChunkParams, ChunkingAlgo, Collection, CompressionAlgo, EncryptionMode, KeyOptions, ModuleId,
+    StoragePolicy, TagDefinition, TagId, TagRelation, TagSemantics, ValueType,
 };
 use serde::{Deserialize, Serialize};
 
@@ -25,14 +25,35 @@ pub struct OntologyModule {
     pub version: String,
     pub name: String,
     pub tags: Vec<TagDefinition>,
-    /// `(from_name, to_name)` pairs. Names are resolved to IDs at install
-    /// time; this avoids the TOML having to spell out numeric IDs.
-    pub implications: Vec<(String, String)>,
+    /// `Implies { from, to }` rules by name. Names are resolved to IDs at
+    /// install time; this avoids the TOML having to spell out numeric IDs.
+    pub implications: Vec<(String, RuleTarget)>,
     /// `(from_name, kind, to_name)` triples for the non-implication relations
-    /// (`MutuallyExclusive` / `Requires` / `Alias`). `ImpliedBy` belongs in
-    /// `implications`; install rejects it here.
+    /// (`Requires` / `Alias`). `ImpliedBy` belongs in `implications`; install
+    /// rejects it here.
     #[serde(default)]
     pub relations: Vec<(String, TagRelation, String)>,
+}
+
+/// What a rule derives, by name: a tag, or an attribute value `Attr(key, value)`
+/// (ONTOLOGY-DESIGN "Rules and constraints"); the value parses as the key's type at install.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum RuleTarget {
+    Tag(String),
+    Value { key: String, value: String },
+}
+
+impl From<&str> for RuleTarget {
+    fn from(name: &str) -> Self {
+        Self::Tag(name.into())
+    }
+}
+
+impl From<String> for RuleTarget {
+    fn from(name: String) -> Self {
+        Self::Tag(name)
+    }
 }
 
 /// Result of installing an [`OntologyModule`] into an
@@ -72,9 +93,22 @@ struct TomlHeader {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct TomlTag {
     name: String,
-    semantics: String,
+    /// `label` or `attribute`.
+    kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     value_type: Option<String>,
+    /// `plain` (default), `grouping`, `ordered` or `ranked`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    collection: Option<String>,
+    /// Attribute keys: the path separator of a hierarchical key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hierarchy: Option<char>,
+    /// Attribute keys: the n-gram length for `Contains`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ngram: Option<u8>,
+    /// Attribute keys: at most one value per object.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    single: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     element_constraint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -116,14 +150,15 @@ enum TomlEncryption {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct TomlImplication {
     from: String,
-    to: String,
+    /// A tag name, or `{ key = "…", value = "…" }`.
+    to: RuleTarget,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct TomlRelation {
     from: String,
-    /// One of: `mutex` / `mutually-exclusive`, `requires`, `alias`.
-    /// `implied-by` is rejected here — use `[[implications]]` instead.
+    /// One of: `requires`, `alias`. `implied-by` is rejected here — use
+    /// `[[implications]]` instead — and mutual exclusion is a single-valued key.
     kind: String,
     to: String,
 }
@@ -147,36 +182,26 @@ impl OntologyModule {
 
         let mut tags = Vec::with_capacity(parsed.tags.len());
         for t in &parsed.tags {
-            let semantics = parse_semantics(&t.semantics, t.value_type.as_deref())?;
-            // OrderedCollection.element_constraint references must be
-            // resolvable at install time, but we only have names here. Leave
-            // as `None` for now — the engine resolves via a second pass on
-            // install when a real ID exists. (SPECIFICATION-DESIGN§4 only requires
-            // `element_constraint` be optional.)
-            let semantics = if let TagSemantics::OrderedCollection { .. } = semantics {
-                if let Some(name) = &t.element_constraint {
-                    if !name_index.contains_key(name.as_str()) {
-                        return Err(OntologyError::UnknownTag(name.clone()));
-                    }
-                    // Resolved at install time; encode the placeholder.
-                    semantics
-                } else {
-                    semantics
-                }
-            } else {
-                semantics
-            };
+            let semantics = parse_kind(&t.kind, t.value_type.as_deref())?;
+            // A member constraint becomes a `Requires` rule on the collection below.
+            if let Some(name) = &t.element_constraint
+                && !name_index.contains_key(name.as_str())
+            {
+                return Err(OntologyError::UnknownTag(name.clone()));
+            }
             let storage = parse_storage(t.storage.as_ref())?;
             tags.push(TagDefinition {
                 id: TagId::new(0),
                 name: t.name.clone(),
                 semantics,
+                collection: parse_collection(t.collection.as_deref())?,
+                key_options: KeyOptions { hierarchy_sep: t.hierarchy, ngram: t.ngram.unwrap_or(0), single: t.single },
                 implies: Vec::new(),
                 storage,
             });
         }
 
-        let implications: Vec<(String, String)> = parsed
+        let implications: Vec<(String, RuleTarget)> = parsed
             .implications
             .into_iter()
             .map(|i| (i.from, i.to))
@@ -193,6 +218,9 @@ impl OntologyModule {
             })
             .collect();
         for r in parsed.relations {
+            if matches!(r.kind.as_str(), "mutex" | "mutually-exclusive") {
+                return Err(OntologyError::MutuallyExclusive { from: r.from, to: r.to });
+            }
             let kind = parse_relation_kind(&r.kind)?;
             relations.push((r.from, kind, r.to));
         }
@@ -219,13 +247,16 @@ impl OntologyModule {
             .tags
             .iter()
             .map(|t| {
-                let (semantics, value_type, element_constraint) =
-                    encode_semantics(&t.semantics, &self.tags);
+                let (kind, value_type) = encode_kind(&t.semantics);
                 TomlTag {
                     name: t.name.clone(),
-                    semantics,
+                    kind,
                     value_type,
-                    element_constraint,
+                    collection: (t.collection != Collection::Plain).then(|| collection_name(t.collection).into()),
+                    hierarchy: t.key_options.hierarchy_sep,
+                    ngram: (t.key_options.ngram != 0).then_some(t.key_options.ngram),
+                    single: t.key_options.single,
+                    element_constraint: None,
                     storage: encode_storage(t.storage.as_ref()),
                 }
             })
@@ -259,10 +290,10 @@ impl OntologyModule {
     }
 }
 
-fn parse_semantics(s: &str, value_type: Option<&str>) -> Result<TagSemantics, OntologyError> {
+fn parse_kind(s: &str, value_type: Option<&str>) -> Result<TagSemantics, OntologyError> {
     match s {
         "label" => Ok(TagSemantics::Label),
-        "attribute" | "attr" => {
+        "attribute" => {
             let vt = match value_type.unwrap_or("text") {
                 "text" => ValueType::Text,
                 "int" => ValueType::Int,
@@ -277,23 +308,13 @@ fn parse_semantics(s: &str, value_type: Option<&str>) -> Result<TagSemantics, On
             };
             Ok(TagSemantics::Attribute { value_type: vt })
         }
-        "grouping" => Ok(TagSemantics::Grouping),
-        "ordered-collection" | "ordered" => Ok(TagSemantics::OrderedCollection {
-            element_constraint: None,
-        }),
-        "hierarchical" => Ok(TagSemantics::Hierarchical),
-        other => Err(OntologyError::ModuleParse(format!(
-            "unknown semantics `{other}`"
-        ))),
+        other => Err(OntologyError::ModuleParse(format!("unknown tag kind `{other}`"))),
     }
 }
 
-fn encode_semantics(
-    sem: &TagSemantics,
-    _all_tags: &[TagDefinition],
-) -> (String, Option<String>, Option<String>) {
+fn encode_kind(sem: &TagSemantics) -> (String, Option<String>) {
     match sem {
-        TagSemantics::Label => ("label".into(), None, None),
+        TagSemantics::Label => ("label".into(), None),
         TagSemantics::Attribute { value_type } => {
             let vt = match value_type {
                 ValueType::Text => "text",
@@ -302,17 +323,32 @@ fn encode_semantics(
                 ValueType::Timestamp => "timestamp",
                 ValueType::Blob => "blob",
             };
-            ("attribute".into(), Some(vt.into()), None)
+            ("attribute".into(), Some(vt.into()))
         }
-        TagSemantics::Grouping => ("grouping".into(), None, None),
-        TagSemantics::OrderedCollection { .. } => ("ordered-collection".into(), None, None),
-        TagSemantics::Hierarchical => ("hierarchical".into(), None, None),
+    }
+}
+
+fn parse_collection(s: Option<&str>) -> Result<Collection, OntologyError> {
+    match s.unwrap_or("plain") {
+        "plain" => Ok(Collection::Plain),
+        "grouping" => Ok(Collection::Grouping),
+        "ordered" => Ok(Collection::Ordered),
+        "ranked" => Ok(Collection::Ranked),
+        other => Err(OntologyError::ModuleParse(format!("unknown collection flavour `{other}`"))),
+    }
+}
+
+fn collection_name(collection: Collection) -> &'static str {
+    match collection {
+        Collection::Plain => "plain",
+        Collection::Grouping => "grouping",
+        Collection::Ordered => "ordered",
+        Collection::Ranked => "ranked",
     }
 }
 
 fn parse_relation_kind(s: &str) -> Result<TagRelation, OntologyError> {
     match s {
-        "mutex" | "mutually-exclusive" => Ok(TagRelation::MutuallyExclusive),
         "requires" => Ok(TagRelation::Requires),
         "alias" => Ok(TagRelation::Alias),
         "implies" | "implied-by" | "is-a" => Err(OntologyError::ModuleParse(format!(
@@ -326,7 +362,6 @@ fn parse_relation_kind(s: &str) -> Result<TagRelation, OntologyError> {
 
 fn relation_kind_to_str(kind: TagRelation) -> &'static str {
     match kind {
-        TagRelation::MutuallyExclusive => "mutually-exclusive",
         TagRelation::Requires => "requires",
         TagRelation::Alias => "alias",
         // ImpliedBy doesn't appear in the TOML relations list (it lives in
@@ -465,16 +500,18 @@ name = "Music Ontology"
 
 [[tags]]
 name = "artist"
-semantics = "attribute"
+kind = "attribute"
 value_type = "text"
 
 [[tags]]
 name = "playlist"
-semantics = "ordered-collection"
+kind = "attribute"
+collection = "ordered"
 
 [[tags]]
 name = "genre"
-semantics = "grouping"
+kind = "label"
+collection = "grouping"
 
 [[implications]]
 from = "rock"
@@ -496,11 +533,8 @@ to = "audio"
                 value_type: ValueType::Text
             }
         ));
-        assert!(matches!(
-            m.tags[1].semantics,
-            TagSemantics::OrderedCollection { .. }
-        ));
-        assert_eq!(m.tags[2].semantics, TagSemantics::Grouping);
+        assert_eq!(m.tags[1].collection, Collection::Ordered);
+        assert_eq!((m.tags[2].semantics.clone(), m.tags[2].collection), (TagSemantics::Label, Collection::Grouping));
     }
 
     #[test]
@@ -514,6 +548,8 @@ to = "audio"
                     id: TagId::new(0),
                     name: "file".into(),
                     semantics: TagSemantics::Label,
+                    collection: Collection::Plain,
+                    key_options: KeyOptions::default(),
                     implies: vec![],
                     storage: Some(StoragePolicy {
                         chunking: Some(ChunkParams {
@@ -530,6 +566,8 @@ to = "audio"
                     id: TagId::new(0),
                     name: "binary".into(),
                     semantics: TagSemantics::Label,
+                    collection: Collection::Plain,
+                    key_options: KeyOptions::default(),
                     implies: vec![],
                     storage: None,
                 },
@@ -551,35 +589,31 @@ version = "0.0.1"
 name = "x"
 
 [[tags]]
-name = "active"
-semantics = "label"
-
-[[tags]]
-name = "discontinued"
-semantics = "label"
-
-[[tags]]
 name = "usb-c"
-semantics = "label"
+kind = "label"
 
 [[tags]]
 name = "electronics"
-semantics = "label"
+kind = "label"
 
-[[relations]]
-from = "active"
-kind = "mutually-exclusive"
-to = "discontinued"
+[[tags]]
+name = "notebook"
+kind = "label"
 
 [[relations]]
 from = "usb-c"
 kind = "requires"
 to = "electronics"
+
+[[relations]]
+from = "laptop"
+kind = "alias"
+to = "notebook"
 "#;
         let m = OntologyModule::from_toml(src).unwrap();
         assert_eq!(m.relations.len(), 2);
-        assert_eq!(m.relations[0].1, TagRelation::MutuallyExclusive);
-        assert_eq!(m.relations[1].1, TagRelation::Requires);
+        assert_eq!(m.relations[0].1, TagRelation::Requires);
+        assert_eq!(m.relations[1].1, TagRelation::Alias);
     }
 
     #[test]
@@ -592,7 +626,7 @@ name = "x"
 
 [[tags]]
 name = "a"
-semantics = "label"
+kind = "label"
 
 [[relations]]
 from = "a"
@@ -615,6 +649,8 @@ to = "a"
                     id: TagId::new(0),
                     name: "active".into(),
                     semantics: TagSemantics::Label,
+                    collection: Collection::Plain,
+                    key_options: KeyOptions::default(),
                     implies: vec![],
                     storage: None,
                 },
@@ -622,6 +658,8 @@ to = "a"
                     id: TagId::new(0),
                     name: "discontinued".into(),
                     semantics: TagSemantics::Label,
+                    collection: Collection::Plain,
+                    key_options: KeyOptions::default(),
                     implies: vec![],
                     storage: None,
                 },
@@ -629,7 +667,7 @@ to = "a"
             implications: vec![],
             relations: vec![(
                 "active".into(),
-                TagRelation::MutuallyExclusive,
+                TagRelation::Requires,
                 "discontinued".into(),
             )],
         };
@@ -639,7 +677,7 @@ to = "a"
     }
 
     #[test]
-    fn unknown_semantics_errors() {
+    fn unknown_kind_errors() {
         let src = r#"
 [module]
 id = "x"
@@ -648,7 +686,7 @@ name = "x"
 
 [[tags]]
 name = "x"
-semantics = "quantum"
+kind = "quantum"
 "#;
         assert!(OntologyModule::from_toml(src).is_err());
     }
@@ -658,7 +696,7 @@ semantics = "quantum"
         let src = r#"
 [[tags]]
 name = "x"
-semantics = "label"
+kind = "label"
 "#;
         assert!(OntologyModule::from_toml(src).is_err());
     }

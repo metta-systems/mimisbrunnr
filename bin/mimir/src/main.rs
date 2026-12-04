@@ -30,8 +30,8 @@ use mimisbrunnr::engine::DiskEngine;
 mimir drives a Mímisbrunnr pool's DiskEngine.
 
 Tag-name resolution: subcommands that take tag names auto-register any \
-tag that the ontology doesn't yet know as a Label-semantics tag. To get \
-richer semantics (Attribute, Grouping, …), install an ontology module \
+tag that the ontology doesn't yet know as a plain label. For attribute \
+keys and collection flavours (grouping, ordered, …), install an ontology module \
 via `mimir ontology install <module.toml>` first."
 )]
 struct Cli {

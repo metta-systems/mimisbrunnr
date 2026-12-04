@@ -328,6 +328,8 @@ mod tests {
             id: TagId::new(0),
             name: name.into(),
             semantics: mimisbrunnr_types::TagSemantics::Label,
+            collection: Default::default(),
+            key_options: Default::default(),
             implies: vec![],
             storage: None,
         }
@@ -341,7 +343,7 @@ mod tests {
             tags: names.iter().map(|n| label(n)).collect(),
             implications: implications
                 .iter()
-                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .map(|(a, b)| (a.to_string(), (*b).into()))
                 .collect(),
             relations: vec![],
         };

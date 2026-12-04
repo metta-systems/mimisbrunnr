@@ -8,28 +8,28 @@ name = "Unix Path Ontology"
 
 [[tags]]
 name = "unix-path"
-semantics = "attribute"
+kind = "attribute"
 value_type = "text"
 description = "Where this object appears in the pool's Unix view"
 
 [[tags]]
 name = "unix-mode"
-semantics = "attribute"
+kind = "attribute"
 value_type = "int"
 description = "Unix permission bits for this object"
 
 [[tags]]
 name = "unix-uid"
-semantics = "attribute"
+kind = "attribute"
 value_type = "int"
 
 [[tags]]
 name = "unix-gid"
-semantics = "attribute"
+kind = "attribute"
 value_type = "int"
 
 [[tags]]
 name = "symlink-target"
-semantics = "attribute"
+kind = "attribute"
 value_type = "text"
 description = "If this entry is a symlink in the projection, what it points to"

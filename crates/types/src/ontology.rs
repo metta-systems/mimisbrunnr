@@ -19,19 +19,45 @@ pub enum ValueType {
     Blob,
 }
 
-/// Semantics carried by a tag (SPECIFICATION-DESIGN§3.1).
+/// Kind of a tag (ONTOLOGY-DESIGN "Tags and attribute keys").
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TagSemantics {
     /// Bare label: `electronic`, `favorite`.
     Label,
-    /// Key-value attribute: `artist = "Aphex Twin"`.
+    /// Key of `Attr(key, value)`: `artist = "Aphex Twin"`.
     Attribute { value_type: ValueType },
-    /// Unordered group.
+}
+
+/// Collection flavour of a label or an attribute key (ONTOLOGY-DESIGN "Tags and attribute keys").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum Collection {
+    /// Membership only.
+    #[default]
+    Plain,
+    /// The label, or each value of the key, is a named group.
     Grouping,
-    /// Ordered collection: playlists, albums, recipe books.
-    OrderedCollection { element_constraint: Option<TagId> },
-    /// Hierarchical: `location:europe/france/paris`.
-    Hierarchical,
+    /// Each group keeps a user-defined order.
+    Ordered,
+    /// Each group keeps members ordered by a score.
+    Ranked,
+}
+
+impl Collection {
+    /// Whether each group keeps a sequence (INDEX-DESIGN§3.3): ordered and ranked.
+    pub fn is_sequenced(self) -> bool {
+        matches!(self, Self::Ordered | Self::Ranked)
+    }
+}
+
+/// Options of an attribute key (ONTOLOGY-DESIGN "Attribute key options").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub struct KeyOptions {
+    /// Values are paths split by this separator.
+    pub hierarchy_sep: Option<char>,
+    /// `Contains` uses n-gram postings of this length; 0 = none.
+    pub ngram: u8,
+    /// The key holds at most one value per object.
+    pub single: bool,
 }
 
 /// Definition of a single tag in the ontology (SPECIFICATION-DESIGN§3.1).
@@ -40,6 +66,11 @@ pub struct TagDefinition {
     pub id: TagId,
     pub name: String,
     pub semantics: TagSemantics,
+    #[serde(default)]
+    pub collection: Collection,
+    /// Attribute keys only; a label declares none.
+    #[serde(default)]
+    pub key_options: KeyOptions,
     pub implies: Vec<TagId>,
     /// Per-tag storage policy (SPECIFICATION-DESIGN§3.5). Most user-facing tags omit
     /// this; only tags meant to drive storage behaviour declare one.
@@ -51,11 +82,6 @@ pub struct TagDefinition {
 pub enum TagRelation {
     /// `child` "is-a" `parent`. (`car` ⇒ `vehicle`.)
     ImpliedBy,
-    /// Cannot coexist on the same object. (`active` vs `discontinued`.)
-    ///
-    /// TODO(ONTOLOGY16): goes; mutually exclusive states are values of one
-    /// single-valued attribute key (ONTOLOGY-DESIGN "Tags and attribute keys").
-    MutuallyExclusive,
     /// Presence demands the other tag be present too. (`usb-c` requires
     /// `electronics`.)
     Requires,
@@ -72,9 +98,6 @@ mod tests {
         for s in [
             TagSemantics::Label,
             TagSemantics::Attribute { value_type: ValueType::Int },
-            TagSemantics::Grouping,
-            TagSemantics::OrderedCollection { element_constraint: Some(TagId::new(7)) },
-            TagSemantics::Hierarchical,
         ] {
             let mut buf = Vec::new();
             ciborium::ser::into_writer(&s, &mut buf).unwrap();
@@ -88,7 +111,9 @@ mod tests {
         let def = TagDefinition {
             id: TagId::new(42),
             name: "vm-disk".into(),
-            semantics: TagSemantics::Label,
+            semantics: TagSemantics::Attribute { value_type: ValueType::Text },
+            collection: Collection::Ranked,
+            key_options: KeyOptions { hierarchy_sep: Some('/'), ngram: 3, single: true },
             implies: vec![TagId::new(1), TagId::new(2)],
             storage: None,
         };
@@ -102,7 +127,6 @@ mod tests {
     fn relation_variants_distinct() {
         let rs = [
             TagRelation::ImpliedBy,
-            TagRelation::MutuallyExclusive,
             TagRelation::Requires,
             TagRelation::Alias,
         ];
