@@ -104,6 +104,39 @@ pub struct PlannedQuery {
     pub field_filters: Vec<FieldFilter>,
     /// `ORDER BY sequence(...)`: collection order.
     pub order: Option<SequenceOrder>,
+    /// `LIKE` patterns no index answers, from the `WHERE` clause's top-level `AND`:
+    /// matched against the values of the objects the pushed-down query leaves.
+    pub like_filters: Vec<LikeFilter>,
+}
+
+/// `key LIKE pattern` with `%` or `_` inside the pattern.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LikeFilter {
+    pub key: TagId,
+    pub pattern: String,
+}
+
+impl LikeFilter {
+    /// Whether `text` matches the pattern: `%` any run of characters, `_` one character.
+    pub fn matches(&self, text: &str) -> bool {
+        let pattern: Vec<char> = self.pattern.chars().collect();
+        let text: Vec<char> = text.chars().collect();
+        // reachable[j]: the pattern so far matches text[..j].
+        let mut reachable = vec![false; text.len() + 1];
+        reachable[0] = true;
+        for wildcard in pattern {
+            let mut next = vec![false; text.len() + 1];
+            for j in 0..=text.len() {
+                next[j] = match wildcard {
+                    '%' => reachable[j] || (j > 0 && next[j - 1]),
+                    '_' => j > 0 && reachable[j - 1],
+                    literal => j > 0 && reachable[j - 1] && text[j - 1] == literal,
+                };
+            }
+            reachable = next;
+        }
+        reachable[text.len()]
+    }
 }
 
 /// The collection whose sequence orders the result: the label `tag`, or the term
@@ -174,9 +207,9 @@ fn plan_query(
     validate_from(&select.from)?;
 
     let (projection, aggregate) = plan_projection(&select.projection)?;
-    let (where_query, field_filters) = match &select.selection {
+    let WherePlan { query: where_query, field_filters, like_filters } = match &select.selection {
         Some(expr) => plan_where(expr, ontology)?,
-        None => (universe(), Vec::new()),
+        None => WherePlan { query: universe(), field_filters: Vec::new(), like_filters: Vec::new() },
     };
 
     let (limit, offset) = plan_limit_offset(&query.limit_clause)?;
@@ -189,7 +222,26 @@ fn plan_query(
         projection,
         field_filters,
         order,
+        like_filters,
     })
+}
+
+/// A `LIKE` with `%` or `_` inside: `Contains` of its longest literal run narrows the
+/// result through the index, the filter decides.
+fn complex_like(expr: &sp::Expr, ontology: &OntologyState) -> Result<Option<(Query, LikeFilter)>, SqlError> {
+    let sp::Expr::Like { expr, pattern, negated: false, escape_char: None, .. } = expr else {
+        return Ok(None);
+    };
+    let pattern = literal_text(pattern)?;
+    let inner = pattern.strip_prefix('%').unwrap_or(&pattern);
+    let inner = inner.strip_suffix('%').unwrap_or(inner);
+    if !inner.contains(['%', '_']) {
+        return Ok(None);
+    }
+    let key = resolve_tag(&identifier_name(expr)?, ontology)?;
+    let run = pattern.split(['%', '_']).max_by_key(|run| run.len()).unwrap_or_default();
+    let narrowing = Query::HasAttr { key, op: CmpOp::Contains, value: Value::Text(run.to_string()) };
+    Ok(Some((narrowing, LikeFilter { key, pattern })))
 }
 
 /// `ORDER BY sequence(key, 'value')` or `sequence(label)`, ascending or descending
@@ -249,15 +301,20 @@ fn universe() -> Query {
 
 /// The pushed-down query of a `WHERE` clause and the record-field comparisons among its
 /// top-level `AND` conjuncts, which filter that query's result.
-fn plan_where(expr: &sp::Expr, ontology: &OntologyState) -> Result<(Query, Vec<FieldFilter>), SqlError> {
+fn plan_where(expr: &sp::Expr, ontology: &OntologyState) -> Result<WherePlan, SqlError> {
     let mut conjuncts = Vec::new();
     collect_conjuncts(expr, &mut conjuncts);
     let mut queries = Vec::new();
     let mut filters = Vec::new();
+    let mut likes = Vec::new();
     for conjunct in conjuncts {
-        match field_filter(conjunct)? {
-            Some(filter) => filters.push(filter),
-            None => flatten_and(plan_expr(conjunct, ontology)?, &mut queries),
+        if let Some(filter) = field_filter(conjunct)? {
+            filters.push(filter);
+        } else if let Some((narrowing, like)) = complex_like(conjunct, ontology)? {
+            flatten_and(narrowing, &mut queries);
+            likes.push(like);
+        } else {
+            flatten_and(plan_expr(conjunct, ontology)?, &mut queries);
         }
     }
     let query = match queries.len() {
@@ -265,7 +322,14 @@ fn plan_where(expr: &sp::Expr, ontology: &OntologyState) -> Result<(Query, Vec<F
         1 => queries.remove(0),
         _ => Query::And(queries),
     };
-    Ok((query, filters))
+    Ok(WherePlan { query, field_filters: filters, like_filters: likes })
+}
+
+/// A `WHERE` clause: the pushed-down query and the filters on its result.
+struct WherePlan {
+    query: Query,
+    field_filters: Vec<FieldFilter>,
+    like_filters: Vec<LikeFilter>,
 }
 
 fn collect_conjuncts<'expr>(expr: &'expr sp::Expr, out: &mut Vec<&'expr sp::Expr>) {
@@ -929,17 +993,33 @@ mod tests {
     }
 
     #[test]
-    fn like_mid_string_unsupported() {
+    fn like_with_internal_wildcards_narrows_by_its_longest_run_and_filters() {
         let ont = ontology_with(&["name"]);
-        let err = plan("SELECT * FROM objects WHERE name LIKE 'mid%dle'", &ont).unwrap_err();
-        assert!(matches!(err, SqlError::UnsupportedPattern(_)));
+        let name = ont.names["name"];
+        let p = plan("SELECT * FROM objects WHERE name LIKE 'mid%dl_e'", &ont).unwrap();
+        assert_eq!(p.query, Query::HasAttr { key: name, op: CmpOp::Contains, value: Value::Text("mid".into()) });
+        assert_eq!(p.like_filters, [LikeFilter { key: name, pattern: "mid%dl_e".into() }]);
+        let err = plan("SELECT * FROM objects WHERE name LIKE 'a_b' OR name = 'x'", &ont).unwrap_err();
+        assert!(matches!(err, SqlError::UnsupportedPattern(_)), "only in the top-level AND");
     }
 
     #[test]
-    fn like_underscore_unsupported() {
-        let ont = ontology_with(&["name"]);
-        let err = plan("SELECT * FROM objects WHERE name LIKE 'a_b'", &ont).unwrap_err();
-        assert!(matches!(err, SqlError::UnsupportedPattern(_)));
+    fn like_patterns_match_as_sql_says() {
+        let like = |pattern: &str| LikeFilter { key: TagId::new(1), pattern: pattern.into() };
+        for (pattern, text, expected) in [
+            ("mid%dle", "middle", true),
+            ("mid%dle", "mid-way riddle", true),
+            ("mid%dle", "middles", false),
+            ("a_b", "acb", true),
+            ("a_b", "ab", false),
+            ("a_b", "aéb", true),
+            ("%_%", "", false),
+            ("%_%", "x", true),
+            ("%%", "", true),
+            ("_%_", "ab", true),
+        ] {
+            assert_eq!(like(pattern).matches(text), expected, "`{text}` LIKE `{pattern}`");
+        }
     }
 
     #[test]

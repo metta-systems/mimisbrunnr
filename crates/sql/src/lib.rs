@@ -27,7 +27,8 @@
 //! Out of scope (return [`SqlError::Unsupported`]):
 //! - JOIN, subqueries, GROUP BY, ORDER BY, SELECT DISTINCT, HAVING.
 //! - INSERT / UPDATE / DELETE.
-//! - LIKE patterns with internal `%` or `_` (return [`SqlError::UnsupportedPattern`]).
+//! - LIKE patterns with internal `%` or `_` outside the `WHERE` clause's top-level `AND`
+//!   (return [`SqlError::UnsupportedPattern`]).
 //!
 //! ## Public surface
 //!
@@ -49,4 +50,4 @@ pub use engine::{Cell, RecordFields, RecordReader, SqlEngine, SqlOutput};
 pub use error::SqlError;
 pub use explain::explain;
 pub use parser::SqlParser;
-pub use planner::{Aggregate, FieldFilter, PlannedQuery, Projection, RecordField, SequenceOrder, SqlPlanner};
+pub use planner::{Aggregate, FieldFilter, LikeFilter, PlannedQuery, Projection, RecordField, SequenceOrder, SqlPlanner};

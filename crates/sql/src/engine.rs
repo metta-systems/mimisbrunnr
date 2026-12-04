@@ -142,6 +142,18 @@ impl<'a> SqlEngine<'a> {
             let records = self.records()?;
             ids.retain(|oid| records(*oid).is_some_and(|fields| planned.field_filters.iter().all(|filter| filter.matches(*oid, &fields))));
         }
+        // A `LIKE` filter holds when one of the object's text values of its key matches.
+        let terms = self.executor.terms;
+        let forward_index = self.executor.forward_index;
+        ids.retain(|oid| {
+            planned.like_filters.iter().all(|like| {
+                forward_index.entry(*oid).is_some_and(|entry| {
+                    entry.terms.iter().any(|term_id| {
+                        matches!(terms.term(*term_id), Some((key, mimisbrunnr_types::Value::Text(text))) if key == like.key && like.matches(text))
+                    })
+                })
+            })
+        });
         Ok(ids)
     }
 
@@ -160,7 +172,7 @@ impl<'a> SqlEngine<'a> {
     pub fn run(&self, planned: &PlannedQuery) -> Result<SqlOutput, SqlError> {
         match planned.aggregate {
             Aggregate::Count => {
-                let total = if planned.field_filters.is_empty() {
+                let total = if planned.field_filters.is_empty() && planned.like_filters.is_empty() {
                     self.executor.evaluate(&planned.query)?.len()
                 } else {
                     self.filtered(planned)?.len() as u64
@@ -438,6 +450,26 @@ kind = "label"
         ] {
             assert!(matches!(run(refused), Err(SqlError::Unsupported(_))), "{refused}");
         }
+    }
+
+    #[test]
+    fn like_with_internal_wildcards_filters_the_pushed_down_result() {
+        let mut f = Fixture::new(&["name", "song"]);
+        let (name, song) = (f.ont.names["name"], f.ont.names["song"]);
+        for (local, value) in [(1, "middle"), (2, "mid-riddle"), (3, "middles"), (4, "amid idle"), (5, "muddle")] {
+            f.set(name, Value::Text(value.into()), local);
+            let term_id = f.tag.0.term_id_of(name, &Value::Text(value.into())).unwrap();
+            f.fwd.add_term(oid(local), term_id, 0);
+        }
+        for local in [1, 2, 3] {
+            f.tag.add_member(song, oid(local));
+        }
+        let run = |sql: &str| f.engine().execute(sql).unwrap();
+        let SqlOutput::Rows(ids) = run("SELECT * FROM objects WHERE name LIKE 'mid%dle'") else { panic!() };
+        assert_eq!(ids.iter().map(|o| o.local_seq()).collect::<Vec<_>>(), [1, 2]);
+        let SqlOutput::Rows(ids) = run("SELECT * FROM objects WHERE name LIKE '%mid%dle' AND tag = 'song'") else { panic!() };
+        assert_eq!(ids.iter().map(|o| o.local_seq()).collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(run("SELECT COUNT(*) FROM objects WHERE name LIKE 'm_ddle'"), SqlOutput::Count(2), "middle and muddle");
     }
 
     #[test]
