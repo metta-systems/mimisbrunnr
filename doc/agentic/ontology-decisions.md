@@ -40,6 +40,15 @@ ONTOLOGY-DESIGN "Upgrade" blocks removing a carried tag and changing a kept tag'
 
 Affects [ONTOLOGY8](ontology-implementation-plan.md) and ONTOLOGY-DESIGN "Upgrade".
 
+## ONTOLOGY-D15 — Order of a compiled module's tags and rules
+
+ONTOLOGY-DESIGN§1's `CompiledModule` lists its tags and rules in source order, and the digest covers that order. An installed module keeps neither order exactly: after a reopen its tags come back by `TagId` and its implications by rule id, and an `implies` into a value sits apart from tag-to-tag ones. So `mimir ontology export` reproduces the digest when the source declared its own tags first and its rules in that same order (as the commands that build sources do), and otherwise compiles to an equal module under another digest; reordering a source likewise changes its digest. Options:
+
+- (a) **Canonical order:** the compiler sorts tags by uid and rules by their encoding before sealing, so the digest depends only on the content; every export, and every reordering of a source, compiles to the same digest. Changes the digest of every compiled module once.
+- (b) **Source order** as now; the digest identifies one source text, and export matches it only for sources in installed order.
+
+Affects ONTOLOGY-DESIGN§1 (`CompiledModule`), `mimir ontology export`, and upgrades that compare digests to detect an unchanged module.
+
 ## Future work
 
 - `extensible` tags: whether other modules may add rules under a tag (SPECIFICATION-DESIGN§4.1).

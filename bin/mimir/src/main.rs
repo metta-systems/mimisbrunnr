@@ -129,7 +129,39 @@ struct QueryArgs {
 enum OntologyAction {
     /// List installed modules.
     List,
-    /// Compile a module source `<file.toml>` and install it.
+    /// `list` plus the orphan count and the rules not yet active.
+    Status,
+    /// The implication DAG, whole or around one tag.
+    Graph {
+        #[arg(long)]
+        tag: Option<String>,
+    },
+    /// Write an installed module back out as source.
+    Export {
+        module_id: String,
+        #[arg(short = 'o')]
+        output: Option<PathBuf>,
+    },
+    /// Compile a module source into a compiled module (touches no pool).
+    Compile {
+        source: PathBuf,
+        #[arg(short = 'o')]
+        output: Option<PathBuf>,
+    },
+    /// Start a module source file (touches no pool).
+    CreateModule { id: String, file: PathBuf },
+    /// Add a tag declaration to a module source (touches no pool).
+    AddTag {
+        file: PathBuf,
+        name: String,
+        #[arg(long, default_value = "label")]
+        kind: String,
+        #[arg(long)]
+        value_type: Option<String>,
+    },
+    /// Add an `implies` rule to a module source (touches no pool).
+    AddRule { file: PathBuf, from: String, to: String },
+    /// Install a compiled module or a module source.
     Install {
         file: PathBuf,
         /// The application installing it; the module stays while any installer remains.
@@ -227,7 +259,25 @@ fn resolve_pool_toml(p: &std::path::Path) -> PathBuf {
     }
 }
 
+/// The module-source commands, which touch no pool: run, or hand the command back.
+fn run_host<W: Write>(out: &mut W, cmd: Commands) -> Result<Option<Commands>, CommandError> {
+    use mimir::module_source;
+    let Commands::Ontology { action } = cmd else { return Ok(Some(cmd)) };
+    match action {
+        OntologyAction::Compile { source, output } => module_source::run_compile(out, &source, output.as_deref())?,
+        OntologyAction::CreateModule { id, file } => module_source::run_create_module(out, &id, &file)?,
+        OntologyAction::AddTag { file, name, kind, value_type } => {
+            module_source::run_add_tag(out, &file, &name, &kind, value_type.as_deref())?;
+        }
+        OntologyAction::AddRule { file, from, to } => module_source::run_add_rule(out, &file, &from, &to)?,
+        action => return Ok(Some(Commands::Ontology { action })),
+    }
+    Ok(None)
+}
+
 fn dispatch(cli: Cli) -> Result<(), CommandError> {
+    let Some(command) = run_host(&mut io::stdout().lock(), cli.command)? else { return Ok(()) };
+    let cli = Cli { command, ..cli };
     let pool_toml = resolve_pool_toml(&cli.pool);
     let mut engine = DiskEngine::open(&pool_toml).map_err(CommandError::Engine)?;
     let mut stdout = io::stdout().lock();
@@ -315,6 +365,22 @@ fn run<W: Write>(
                 commands::run_ontology_list(engine, out)?;
                 Ok(false)
             }
+            OntologyAction::Status => {
+                commands::run_ontology_status(engine, out)?;
+                Ok(false)
+            }
+            OntologyAction::Graph { tag } => {
+                commands::run_ontology_graph(engine, out, tag.as_deref())?;
+                Ok(false)
+            }
+            OntologyAction::Export { module_id, output } => {
+                commands::run_ontology_export(engine, out, &module_id, output.as_deref())?;
+                Ok(false)
+            }
+            OntologyAction::Compile { .. }
+            | OntologyAction::CreateModule { .. }
+            | OntologyAction::AddTag { .. }
+            | OntologyAction::AddRule { .. } => unreachable!("host commands run before the pool opens"),
             OntologyAction::Install { file, installer } => {
                 commands::run_ontology_install(engine, out, &file, &installer)?;
                 Ok(true)

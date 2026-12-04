@@ -733,3 +733,45 @@ fn round_trip_through_commit_and_reopen() {
     let info = capture(|w| commands::run_info(&mut reopened, w, &oid_str).unwrap());
     assert!(info.contains("tag=song"), "{info}");
 }
+
+#[test]
+fn a_module_built_with_the_source_commands_installs_compiled_like_its_source_and_exports_back() {
+    use mimir::module_source;
+    let f = Fixture::new();
+    let dir = f._tmp.path();
+    let source = dir.join("listening.toml");
+    capture(|w| module_source::run_create_module(w, "listening", &source).unwrap());
+    capture(|w| module_source::run_add_tag(w, &source, "flac", "label", None).unwrap());
+    capture(|w| module_source::run_add_tag(w, &source, "audio", "label", None).unwrap());
+    capture(|w| module_source::run_add_tag(w, &source, "media", "label", None).unwrap());
+    capture(|w| module_source::run_add_tag(w, &source, "bpm", "attribute", Some("int")).unwrap());
+    capture(|w| module_source::run_add_rule(w, &source, "flac", "audio").unwrap());
+    capture(|w| module_source::run_add_rule(w, &source, "audio", "media").unwrap());
+    assert!(module_source::run_add_tag(&mut Vec::new(), &source, "bad", "colour", None).is_err(), "the source must still parse");
+    let compiled = dir.join("listening.compiled");
+    let out = capture(|w| module_source::run_compile(w, &source, Some(&compiled)).unwrap());
+    assert!(out.contains("module=listening"), "{out}");
+
+    let mut from_compiled = f.open();
+    capture(|w| commands::run_ontology_install(&mut from_compiled, w, &compiled, "user").unwrap());
+    let from_source = Fixture::new();
+    let mut from_source = from_source.open();
+    capture(|w| commands::run_ontology_install(&mut from_source, w, &source, "user").unwrap());
+    assert_eq!(from_compiled.engine.ontology.installed_modules["listening"], from_source.engine.ontology.installed_modules["listening"]);
+
+    let digest = module_source::read_module(&compiled).unwrap().module.digest;
+    let exported = capture(|w| commands::run_ontology_export(&mut from_compiled, w, "listening", None).unwrap());
+    assert_eq!(mimisbrunnr_ontology_compiler::compile(&exported).unwrap().module.digest, digest, "{exported}");
+
+    let graph = capture(|w| commands::run_ontology_graph(&mut from_compiled, w, Some("audio")).unwrap());
+    assert!(graph.contains("ancestors: listening:media") && graph.contains("descendants: listening:flac"), "{graph}");
+    let graph = capture(|w| commands::run_ontology_graph(&mut from_compiled, w, None).unwrap());
+    assert!(graph.starts_with("implications=2"), "{graph}");
+    let status = capture(|w| commands::run_ontology_status(&mut from_compiled, w).unwrap());
+    assert!(status.contains("id=listening") && status.contains("installers=user") && status.contains("orphans=0"), "{status}");
+    from_compiled.checkpoint().unwrap();
+    drop(from_compiled);
+    let mut reopened = f.open();
+    let exported = capture(|w| commands::run_ontology_export(&mut reopened, w, "listening", None).unwrap());
+    assert_eq!(mimisbrunnr_ontology_compiler::compile(&exported).unwrap().module.digest, digest, "after reopen: {exported}");
+}

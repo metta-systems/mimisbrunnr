@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod commands;
+pub mod module_source;
 pub mod oid;
 pub mod value_parse;
 

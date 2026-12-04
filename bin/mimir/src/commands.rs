@@ -432,16 +432,15 @@ pub fn run_ontology_list<W: Write>(
     Ok(())
 }
 
-/// `mimir ontology install <module-toml-path> [--installer NAME]`: compiles the source and
-/// installs it for `installer`.
+/// `mimir ontology install <file> [--installer NAME]`: installs a compiled module, or
+/// compiles a module source and installs it, for `installer`.
 pub fn run_ontology_install<W: Write>(
     engine: &mut DiskEngine,
     out: &mut W,
     path: &Path,
     installer: &str,
 ) -> CommandResult {
-    let body = std::fs::read_to_string(path)?;
-    let compiled = mimisbrunnr_ontology_compiler::compile(&body)?;
+    let compiled = crate::module_source::read_module(path)?;
     let res = engine.install_compiled_module(compiled, installer, SYNC)?;
     writeln!(
         out,
@@ -491,6 +490,59 @@ pub fn run_ontology_remove<W: Write>(
 ) -> CommandResult {
     let dropped = engine.remove_ontology_module(module_id, policy, SYNC)?;
     writeln!(out, "removed module={module_id} policy={policy:?} tags_dropped={}", dropped.len())?;
+    Ok(())
+}
+
+/// `mimir ontology status`: `list`, the orphan count and the rules not yet active.
+pub fn run_ontology_status<W: Write>(engine: &mut DiskEngine, out: &mut W) -> CommandResult {
+    run_ontology_list(engine, out)?;
+    writeln!(out, "orphans={}", engine.engine.ontology.orphans().len())?;
+    // TODO(ONTOLOGY22): rules installing or removing by a resumable rework.
+    writeln!(out, "rules_pending=0")?;
+    Ok(())
+}
+
+/// `mimir ontology graph [--tag <t>]`: every implication `from -> to`, or one tag's
+/// ancestors and descendants.
+pub fn run_ontology_graph<W: Write>(engine: &mut DiskEngine, out: &mut W, tag: Option<&str>) -> CommandResult {
+    let ontology = &engine.engine.ontology;
+    let names = |tags: Vec<TagId>| -> String {
+        let mut names: Vec<String> = tags.into_iter().map(|tag| ontology.qualified_name(tag)).collect();
+        names.sort();
+        names.join(" ")
+    };
+    match tag {
+        Some(name) => {
+            let tag = ontology.resolve(name)?;
+            let closures = &engine.engine.closures;
+            writeln!(out, "tag={}", ontology.qualified_name(tag))?;
+            writeln!(out, "ancestors: {}", names(closures.ancestors(tag).to_vec()))?;
+            writeln!(out, "descendants: {}", names(closures.descendants(tag).to_vec()))?;
+        }
+        None => {
+            let mut edges: Vec<(String, String)> =
+                ontology.dag.edges().map(|(from, to)| (ontology.qualified_name(from), ontology.qualified_name(to))).collect();
+            edges.sort();
+            writeln!(out, "implications={}", edges.len())?;
+            for (from, to) in edges {
+                writeln!(out, "{from} -> {to}")?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `mimir ontology export <module> [-o <file>]`: the installed module as source, to `file`
+/// or the output.
+pub fn run_ontology_export<W: Write>(engine: &mut DiskEngine, out: &mut W, module_id: &str, file: Option<&Path>) -> CommandResult {
+    let source = crate::module_source::export_source(&engine.engine.ontology, module_id)?;
+    match file {
+        Some(file) => {
+            std::fs::write(file, source)?;
+            writeln!(out, "exported module={module_id} file={}", file.display())?;
+        }
+        None => out.write_all(source.as_bytes())?,
+    }
     Ok(())
 }
 

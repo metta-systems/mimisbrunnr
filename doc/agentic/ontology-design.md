@@ -240,10 +240,10 @@ Ontology records are snapshot-aware, so the records changed between two of a nod
 | `scrub --orphans` | Remove every orphan tag from every object and the ontology |
 | `migrate <tag> --to <tag>` | Reassign a tag's objects to another tag before a blocked removal |
 | `conflicts` | Objects violating constraints, by constraint |
-| `compile <source> [-o <file>]` | Compile a module source into a compiled module on the host |
+| `compile <source> [-o <file>]` | Compile a module source into a compiled module on the host (`<source>.compiled` by default) |
 | `export <module> [-o <file>]` | Write an installed module back out as source |
 | `create-module <id> <file>` | Start a module source file |
-| `add-tag <file> <name> [--kind …]` | Add a tag declaration to a module source |
+| `add-tag <file> <name> [--kind …] [--value-type …]` | Add a tag declaration to a module source |
 | `add-rule <file> <from> <to>` | Add an `implies` rule to a module source |
 
 The source-editing commands (`create-module`, `add-tag`, `add-rule`) and `compile` work on files through the host-side compiler and touch no pool.
