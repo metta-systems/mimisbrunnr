@@ -117,6 +117,15 @@ fn label(name: &str) -> TagDefinition {
     }
 }
 
+/// Install a module `relations-<name>` declaring predicate `name`; returns its id.
+fn predicate(engine: &mut Engine, name: &str) -> TagId {
+    let source = format!(
+        "[module]\nid = \"relations-{name}\"\nversion = \"1.0.0\"\nname = \"relations\"\n\n[[tags]]\nname = \"{name}\"\nkind = \"predicate\"\n"
+    );
+    engine.install_ontology_module(parse(&source).unwrap()).unwrap();
+    engine.resolve_tag_name(name).unwrap()
+}
+
 fn small_pool(tmp: &TempDir) -> (PoolConfig, PathBuf) {
     let p0 = tmp.path().join("disk0.img");
     let cfg = PoolConfig {
@@ -269,7 +278,7 @@ fn deleting_an_object_removes_it_from_exactly_the_postings_of_its_closure() {
     let mut e = Engine::new(1);
     let (car, vehicle) = install_car_vehicle(&mut e);
     let year = e.register_tag("year");
-    let made_by = e.register_tag("made_by");
+    let made_by = predicate(&mut e, "made_by");
     let doomed = e.create_object();
     let other = e.create_object();
     let maker = e.create_object();
@@ -296,7 +305,7 @@ fn implied_postings_and_direct_forward_entries_survive_reopen_and_replay() {
     let (cfg, cfg_path) = small_pool(&tmp);
     let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
     let (car, vehicle) = install_car_vehicle(&mut de.engine);
-    let made_by = de.engine.register_tag("made_by");
+    let made_by = predicate(&mut de.engine, "made_by");
     let committed = de.create_object(SYNC).unwrap();
     let maker = de.create_object(SYNC).unwrap();
     de.add_tag(committed, car, SYNC).unwrap();
@@ -434,7 +443,7 @@ fn far_ids_from_two_nodes_appear_in_a_query_a_facet_and_a_subscription() {
 #[test]
 fn add_relation_records_forward_assertion() {
     let mut e = Engine::new(1);
-    let pred = e.register_tag("links");
+    let pred = predicate(&mut e, "links");
     let src = e.create_object();
     let dst = e.create_object();
     e.add_relation(src, pred, dst).unwrap();
@@ -448,7 +457,7 @@ fn add_relation_records_forward_assertion() {
 #[test]
 fn remove_relation_drops_assertion() {
     let mut e = Engine::new(1);
-    let pred = e.register_tag("links");
+    let pred = predicate(&mut e, "links");
     let src = e.create_object();
     let dst = e.create_object();
     e.add_relation(src, pred, dst).unwrap();
@@ -2898,7 +2907,10 @@ fn an_applied_batch_violating_requires_is_accepted_and_reported_until_a_later_ba
     apply(&mut engine, OpKind::AddTag { oid, tag: lossless });
     let violations = engine.constraint_violations().unwrap();
     assert_eq!(violations.len(), 1);
-    assert_eq!((engine.term_name(&violations[0].tag).as_str(), violations[0].objects.as_slice()), ("builds:lossless", [oid].as_slice()));
+    assert_eq!(
+        (engine.constraint_name(&violations[0].constraint).as_str(), violations[0].objects.as_slice()),
+        ("requires tag=\"builds:lossless\" needs=\"builds:audio\"", [oid].as_slice())
+    );
     apply(&mut engine, OpKind::AddTag { oid, tag: flac });
     assert!(engine.constraint_violations().unwrap().is_empty(), "the second batch makes it audio");
 }
@@ -2923,4 +2935,101 @@ fn installing_a_constraint_reports_existing_violators_without_changing_them() {
     for oid in &violators {
         assert!(engine.terms.has(lossless, *oid), "reported, not changed");
     }
+}
+
+// ----------------------------------------------------------------------
+// Relation predicates (ONTOLOGY-DESIGN "Relation predicates")
+// ----------------------------------------------------------------------
+
+const SOFTWARE: &str = r#"
+[module]
+id = "software"
+version = "1.0.0"
+name = "Software"
+
+[[tags]]
+name = "derived-from"
+kind = "predicate"
+inverse = "produces"
+transitive = true
+
+[[tags]]
+name = "part-of"
+kind = "predicate"
+composite = true
+
+[[tags]]
+name = "links"
+kind = "predicate"
+
+[[tags]]
+name = "role"
+kind = "attribute"
+
+[[tags]]
+name = "object-file"
+
+[[constraints]]
+kind = "relation-target"
+predicate = "links"
+needs = { key = "role", value = "library" }
+"#;
+
+#[test]
+fn a_predicate_is_no_tag_and_a_relation_target_constraint_guards_its_edges() {
+    let mut engine = Engine::new(1);
+    engine.install_ontology_module(parse(SOFTWARE).unwrap()).unwrap();
+    let tag = |engine: &Engine, name: &str| engine.resolve_tag_name(name).unwrap();
+    let (derived_from, links, role, object_file) =
+        (tag(&engine, "derived-from"), tag(&engine, "links"), tag(&engine, "role"), tag(&engine, "object-file"));
+    let program = engine.create_object();
+    assert!(matches!(
+        engine.add_tag(program, derived_from),
+        Err(EngineError::Ontology(mimisbrunnr_ontology::OntologyError::PredicateAsTag(_)))
+    ));
+    let other = engine.create_object();
+    assert!(matches!(
+        engine.add_relation(program, object_file, other),
+        Err(EngineError::Ontology(mimisbrunnr_ontology::OntologyError::NotAPredicate(_)))
+    ));
+
+    let plain = engine.create_object();
+    let err = engine.add_relation(program, links, plain).unwrap_err();
+    assert!(matches!(&err, EngineError::RelationTarget { needs, .. } if needs == "software:role = library"), "{err}");
+    assert!(engine.forward_index.entry_of(program).is_none_or(|entry| entry.terms.is_empty()), "the subject is unchanged");
+    let library = engine.create_object();
+    engine.set_attr(library, role, Value::Text("library".into())).unwrap();
+    engine.add_relation(program, links, library).unwrap();
+    assert!(engine.constraint_violations().unwrap().is_empty());
+}
+
+#[test]
+fn deleting_a_whole_deletes_its_parts_each_journaled_and_replay_repeats_them() {
+    let tmp = TempDir::new().unwrap();
+    let (cfg, cfg_path) = small_pool(&tmp);
+    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    de.install_ontology_module(parse(SOFTWARE).unwrap(), SYNC).unwrap();
+    let (part_of, derived_from) =
+        (de.engine.resolve_tag_name("part-of").unwrap(), de.engine.resolve_tag_name("derived-from").unwrap());
+    let main_o = de.create_object(SYNC).unwrap();
+    let text = de.create_object(SYNC).unwrap();
+    let debug_info = de.create_object(SYNC).unwrap();
+    let vesper = de.create_object(SYNC).unwrap();
+    de.add_relation(text, part_of, main_o, SYNC).unwrap();
+    de.add_relation(debug_info, part_of, main_o, SYNC).unwrap();
+    de.add_relation(vesper, derived_from, main_o, SYNC).unwrap();
+    de.checkpoint().unwrap();
+    de.delete_object(main_o, SYNC).unwrap();
+    let alive = |engine: &Engine, oid: ObjectId| {
+        engine.object_table.get(oid.to_u64()).unwrap().state().unwrap() != mimisbrunnr_types::ObjectState::Tombstoned
+    };
+    let expect = |engine: &Engine| {
+        assert!(!alive(engine, main_o) && !alive(engine, text) && !alive(engine, debug_info));
+        assert!(alive(engine, vesper), "vesper only derives from main.o");
+    };
+    expect(&de.engine);
+    drop(de);
+    // The deletions are journaled only, one `DeleteObject` each: replay repeats all three.
+    let de = DiskEngine::open(&cfg_path).unwrap();
+    expect(&de.engine);
 }

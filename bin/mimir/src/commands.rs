@@ -466,9 +466,8 @@ fn write_violations<W: Write>(
         let objects: Vec<String> = violation.objects.iter().map(ToString::to_string).collect();
         writeln!(
             out,
-            "violated requires tag={:?} needs={:?} objects={} [{}]",
-            engine.engine.term_name(&violation.tag),
-            engine.engine.term_name(&violation.needs),
+            "violated {} objects={} [{}]",
+            engine.engine.constraint_name(&violation.constraint),
             objects.len(),
             objects.join(" ")
         )?;

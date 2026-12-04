@@ -9,8 +9,8 @@ use std::collections::BTreeMap;
 
 use mimisbrunnr_ontology::{CompiledModule, OntologyError, OntologyModule, RuleTarget, ValueRuleSource};
 use mimisbrunnr_types::{
-    ChunkParams, ChunkingAlgo, Collection, CompressionAlgo, EncryptionMode, KeyOptions, StoragePolicy, TagDefinition, TagId,
-    TagRelation, TagSemantics, ValueType,
+    ChunkParams, ChunkingAlgo, Collection, CompressionAlgo, EncryptionMode, KeyOptions, PredicateOptions, StoragePolicy,
+    TagDefinition, TagId, TagRelation, TagSemantics, ValueType,
 };
 use serde::Deserialize;
 
@@ -52,6 +52,14 @@ struct SourceTag {
     single: bool,
     #[serde(default)]
     aliases: Vec<String>,
+    /// Predicates: the name reading the edges backwards.
+    inverse: Option<String>,
+    #[serde(default)]
+    symmetric: bool,
+    #[serde(default)]
+    transitive: bool,
+    #[serde(default)]
+    composite: bool,
     storage: Option<SourceStorage>,
 }
 
@@ -99,6 +107,8 @@ fn granularity_code(name: &str) -> Result<u64, OntologyError> {
 struct SourceConstraint {
     kind: String,
     tag: Option<RuleTarget>,
+    /// A `relation-target` constraint's predicate.
+    predicate: Option<String>,
     needs: Option<RuleTarget>,
 }
 
@@ -161,7 +171,19 @@ fn parse_source(source: &str) -> Result<Parsed, OntologyError> {
         relations.extend(tag.aliases.iter().map(|alias| (alias.clone(), TagRelation::Alias, tag.name.clone())));
         tags.push(TagDefinition {
             id: TagId::new(0),
-            semantics: parse_kind(&tag.kind, tag.value_type.as_deref())?,
+            semantics: match tag.kind.as_str() {
+                "predicate" => TagSemantics::Predicate(PredicateOptions {
+                    inverse: tag.inverse.clone(),
+                    symmetric: tag.symmetric,
+                    transitive: tag.transitive,
+                    composite: tag.composite,
+                    annotation: tag.value_type.as_deref().map(parse_value_type).transpose()?,
+                }),
+                _ if tag.inverse.is_some() || tag.symmetric || tag.transitive || tag.composite => {
+                    return Err(OntologyError::ModuleParse(format!("`{}` is no predicate: it takes no predicate options", tag.name)));
+                }
+                kind => parse_kind(kind, tag.value_type.as_deref())?,
+            },
             collection: parse_collection(tag.collection.as_deref())?,
             key_options: KeyOptions { hierarchy_sep: tag.hierarchy, ngram: tag.ngram.unwrap_or(0), single: tag.single },
             implies: Vec::new(),
@@ -195,8 +217,11 @@ fn parse_source(source: &str) -> Result<Parsed, OntologyError> {
                 tag: constraint.tag.ok_or_else(|| missing("requires", "tag"))?,
                 needs: constraint.needs.ok_or_else(|| missing("requires", "needs"))?,
             }),
-            // TODO(ONTOLOGY21): relation-target.
-            other => return Err(OntologyError::ModuleParse(format!("constraint kind `{other}` is not supported yet"))),
+            "relation-target" => value_rules.push(ValueRuleSource::RelationTarget {
+                predicate: constraint.predicate.ok_or_else(|| missing("relation-target", "predicate"))?,
+                needs: constraint.needs.ok_or_else(|| missing("relation-target", "needs"))?,
+            }),
+            other => return Err(OntologyError::ModuleParse(format!("unknown constraint kind `{other}`"))),
         }
     }
     Ok(Parsed {
@@ -217,22 +242,21 @@ fn parse_source(source: &str) -> Result<Parsed, OntologyError> {
 fn parse_kind(kind: &str, value_type: Option<&str>) -> Result<TagSemantics, OntologyError> {
     match kind {
         "label" if value_type.is_none() => Ok(TagSemantics::Label),
-        "attribute" => {
-            let value_type = match value_type.unwrap_or("text") {
-                "text" => ValueType::Text,
-                "int" => ValueType::Int,
-                "float" => ValueType::Float,
-                "timestamp" => ValueType::Timestamp,
-                "blob" => ValueType::Blob,
-                other => return Err(OntologyError::ModuleParse(format!("unknown value type `{other}`"))),
-            };
-            Ok(TagSemantics::Attribute { value_type })
-        }
+        "attribute" => Ok(TagSemantics::Attribute { value_type: parse_value_type(value_type.unwrap_or("text"))? }),
         "label" => Err(OntologyError::ModuleParse("a label has no value type".into())),
-        // TODO(ONTOLOGY21): relation predicates.
-        "predicate" => Err(OntologyError::ModuleParse("tag kind `predicate` is not supported yet".into())),
         other => Err(OntologyError::ModuleParse(format!("unknown tag kind `{other}`"))),
     }
+}
+
+fn parse_value_type(name: &str) -> Result<ValueType, OntologyError> {
+    Ok(match name {
+        "text" => ValueType::Text,
+        "int" => ValueType::Int,
+        "float" => ValueType::Float,
+        "timestamp" => ValueType::Timestamp,
+        "blob" => ValueType::Blob,
+        other => return Err(OntologyError::ModuleParse(format!("unknown value type `{other}`"))),
+    })
 }
 
 fn parse_collection(collection: Option<&str>) -> Result<Collection, OntologyError> {

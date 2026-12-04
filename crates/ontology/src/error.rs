@@ -124,6 +124,18 @@ pub enum OntologyError {
     #[error("rule from `{from}` derives a value of single-valued key `{key}`")]
     RuleDerivesSingleValue { from: String, key: String },
 
+    /// A name used as a relation predicate names another kind of tag.
+    #[error("`{0}` is not a relation predicate")]
+    NotAPredicate(String),
+
+    /// A predicate names relation edges and is never asserted as a plain tag.
+    #[error("`{0}` is a relation predicate, not a tag to assert")]
+    PredicateAsTag(String),
+
+    /// A symmetric predicate reads both ways and has no inverse name.
+    #[error("symmetric predicate `{0}` declares an inverse name")]
+    SymmetricWithInverse(String),
+
     /// A `Bucket` reads a key another `Bucket` writes: a bucket of a bucket is written
     /// from the source key (ONTOLOGY-DESIGN "Rules and constraints").
     #[error("key `{0}` is both a bucket's input and another bucket's output")]

@@ -398,6 +398,7 @@ fn semantics_label(s: &TagSemantics) -> String {
     match s {
         TagSemantics::Label => "label".into(),
         TagSemantics::Attribute { value_type } => format!("attr({value_type:?})"),
+        TagSemantics::Predicate(_) => "predicate".into(),
     }
 }
 

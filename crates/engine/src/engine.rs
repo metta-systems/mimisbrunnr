@@ -195,6 +195,24 @@ impl Engine {
     /// Delete `oid`: tombstone the record, drop assertions from every index,
     /// emit subscription hooks. Per SPECIFICATION-DESIGN§7 the ID is **never** reused.
     pub fn delete_object(&mut self, oid: ObjectId) -> Result<(), EngineError> {
+        self.delete_with_parts(oid).map(|_| ())
+    }
+
+    /// Delete `oid` and its parts through composite edges, transitively, parts first; each
+    /// deletion is its own `DeleteObject`. Returns the deleted objects in order.
+    pub fn delete_with_parts(&mut self, oid: ObjectId) -> Result<Vec<ObjectId>, EngineError> {
+        if self.object_table.get(oid.to_u64()).is_none() {
+            return Err(EngineError::ObjectNotFound(oid));
+        }
+        let mut deleted = self.parts_of(oid)?;
+        deleted.push(oid);
+        for doomed in &deleted {
+            self.delete_one(*doomed)?;
+        }
+        Ok(deleted)
+    }
+
+    fn delete_one(&mut self, oid: ObjectId) -> Result<(), EngineError> {
         let raw = oid.to_u64();
         let rec = self
             .object_table
@@ -585,7 +603,7 @@ impl Engine {
             ValueRule::ImpliesValue { from, .. } => self.terms.tag_members(*from)?,
             ValueRule::ValueImplies { key, value, .. } => self.terms.lookup(*key, value)?,
             ValueRule::Bucket { key, .. } => self.terms.range(*key, std::ops::Bound::Unbounded, std::ops::Bound::Unbounded)?,
-            ValueRule::Requires { .. } => RoaringTreemap::new(),
+            ValueRule::Requires { .. } | ValueRule::RelationTarget { .. } => RoaringTreemap::new(),
         })
     }
 
@@ -653,6 +671,20 @@ impl Engine {
         }
     }
 
+    /// Constraint `rule` as a user reads it: `requires tag=… needs=…` or `relation-target
+    /// predicate=… needs=…`.
+    pub fn constraint_name(&self, rule: &ValueRule) -> String {
+        match rule {
+            ValueRule::Requires { tag, needs } => format!("requires tag={:?} needs={:?}", self.term_name(tag), self.term_name(needs)),
+            ValueRule::RelationTarget { predicate, needs } => format!(
+                "relation-target predicate={:?} needs={:?}",
+                self.ontology.qualified_name(*predicate),
+                self.term_name(needs)
+            ),
+            other => format!("{other:?}"),
+        }
+    }
+
     /// `term` as a user reads it: `name` or `key = value`.
     pub fn term_name(&self, term: &Term) -> String {
         match term {
@@ -679,28 +711,103 @@ impl Engine {
     /// The violations of the constraints not among `previous`: what installing them reports.
     fn new_constraint_violations(&self, previous: &[ValueRule]) -> Result<Vec<ConstraintViolation>, EngineError> {
         let mut violations = self.constraint_violations()?;
-        violations.retain(|violation| {
-            !previous.contains(&ValueRule::Requires { tag: violation.tag.clone(), needs: violation.needs.clone() })
-        });
+        violations.retain(|violation| !previous.contains(&violation.constraint));
         Ok(violations)
     }
 
-    /// The objects violating each constraint that some object violates: those holding its
-    /// `tag` and not its `needs`. Writes applied from elsewhere (replay of a peer's or an
-    /// import's changes) are not checked, and show here.
+    /// The objects violating each constraint that some object violates: for a `Requires`,
+    /// those holding its `tag` and not its `needs`; for a `RelationTarget`, those with an
+    /// edge of its predicate to a target without its `needs`. Writes applied from elsewhere
+    /// (replay of a peer's or an import's changes) are not checked, and show here.
     pub fn constraint_violations(&self) -> Result<Vec<ConstraintViolation>, EngineError> {
         let mut violations = Vec::new();
-        for (tag, needs) in self.requires() {
-            let objects = self.holders(tag)? - self.holders(needs)?;
+        for rule in &self.ontology.value_rules {
+            let objects = match rule {
+                ValueRule::Requires { tag, needs } => self.holders(tag)? - self.holders(needs)?,
+                ValueRule::RelationTarget { predicate, needs } => {
+                    let holders = self.holders(needs)?;
+                    let mut subjects = RoaringTreemap::new();
+                    for (term_id, target) in self.terms.relations_of(*predicate)? {
+                        if !holders.contains(target.to_u64())
+                            && let Some(members) = self.terms.term_objects(term_id)?
+                        {
+                            subjects |= members.as_ref();
+                        }
+                    }
+                    subjects
+                }
+                _ => continue,
+            };
             if !objects.is_empty() {
-                violations.push(ConstraintViolation {
-                    tag: tag.clone(),
-                    needs: needs.clone(),
-                    objects: objects.iter().map(ObjectId::from_u64).collect(),
-                });
+                violations.push(ConstraintViolation { constraint: rule.clone(), objects: objects.iter().map(ObjectId::from_u64).collect() });
             }
         }
         Ok(violations)
+    }
+
+    /// Fail when `predicate` is no relation predicate, or when a `RelationTarget` on it
+    /// needs what `target` does not hold.
+    fn check_relation(&self, oid: ObjectId, predicate: TagId, target: ObjectId) -> Result<(), EngineError> {
+        if !self.ontology.is_predicate(predicate) {
+            return Err(mimisbrunnr_ontology::OntologyError::NotAPredicate(self.ontology.qualified_name(predicate)).into());
+        }
+        for rule in &self.ontology.value_rules {
+            if let ValueRule::RelationTarget { predicate: constrained, needs } = rule
+                && *constrained == predicate
+                // shortcut: reads every holder of `needs`; the target's own closure would do.
+                && !self.holders(needs)?.contains(target.to_u64())
+            {
+                return Err(EngineError::RelationTarget {
+                    oid,
+                    predicate: self.ontology.qualified_name(predicate),
+                    target,
+                    needs: self.term_name(needs),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Fail when `tag` is a relation predicate: it names edges and is never asserted.
+    fn check_assertable(&self, tag: TagId) -> Result<(), EngineError> {
+        if self.ontology.is_predicate(tag) {
+            return Err(mimisbrunnr_ontology::OntologyError::PredicateAsTag(self.ontology.qualified_name(tag)).into());
+        }
+        Ok(())
+    }
+
+    /// `oid`'s parts: the objects with a composite edge to it, transitively, parts of parts
+    /// first (ONTOLOGY-DESIGN "Relation predicates").
+    fn parts_of(&self, oid: ObjectId) -> Result<Vec<ObjectId>, EngineError> {
+        let composites: Vec<TagId> = self
+            .ontology
+            .tags
+            .keys()
+            .copied()
+            .filter(|tag| self.ontology.predicate(*tag).is_some_and(|options| options.composite))
+            .collect();
+        let mut parts = Vec::new();
+        let mut seen = std::collections::BTreeSet::from([oid]);
+        let mut pending = vec![(oid, false)];
+        while let Some((whole, expanded)) = pending.pop() {
+            if expanded {
+                if whole != oid {
+                    parts.push(whole);
+                }
+                continue;
+            }
+            pending.push((whole, true));
+            for predicate in &composites {
+                let Some(term_id) = self.terms.relation_term_id(*predicate, whole)? else { continue };
+                let Some(members) = self.terms.term_objects(term_id)? else { continue };
+                for part in members.iter().map(ObjectId::from_u64) {
+                    if seen.insert(part) {
+                        pending.push((part, false));
+                    }
+                }
+            }
+        }
+        Ok(parts)
     }
 
     /// The objects that may lose a term with the rules of `previous` not in `current`
@@ -782,6 +889,7 @@ impl Engine {
         if self.object_table.get(raw).is_none() {
             return Err(EngineError::ObjectNotFound(oid));
         }
+        self.check_assertable(tag)?;
         self.check_requires(oid, |tags, _| {
             tags.insert(tag);
         })?;
@@ -803,6 +911,7 @@ impl Engine {
         if self.object_table.get(raw).is_none() {
             return Err(EngineError::ObjectNotFound(oid));
         }
+        self.check_assertable(tag)?;
         self.check_requires(oid, |tags, _| {
             tags.remove(&tag);
         })?;
@@ -884,6 +993,7 @@ impl Engine {
         if self.object_table.get(raw).is_none() {
             return Err(EngineError::ObjectNotFound(oid));
         }
+        self.check_relation(oid, predicate, target)?;
         let ts = self.clock.now();
         let term_id = self.terms.intern_relation(predicate, target)?;
         self.apply_add_term(oid, term_id, ts.physical_ns)?;

@@ -25,6 +25,9 @@ pub enum ValueRule {
     /// `Requires { tag, needs }`: a local write must not leave an object carrying `tag`
     /// without `needs`, both checked against its derived closure.
     Requires { tag: Term, needs: Term },
+    /// `RelationTarget { predicate, needs }`: a local write must not add a `predicate` edge
+    /// to a target without `needs`, checked against the target's derived closure.
+    RelationTarget { predicate: TagId, needs: Term },
 }
 
 /// Granularity codes (ONTOLOGY-DESIGN§1): timestamps by calendar unit, integers by

@@ -893,8 +893,9 @@ impl DiskEngine {
         if self.read_only {
             return Err(EngineError::ReadOnly);
         }
-        self.engine.delete_object(oid)?;
-        self.append_wal(&OpKind::DeleteObject { oid }, durability)?;
+        for deleted in self.engine.delete_with_parts(oid)? {
+            self.append_wal(&OpKind::DeleteObject { oid: deleted }, durability)?;
+        }
         Ok(())
     }
 

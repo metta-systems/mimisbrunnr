@@ -432,3 +432,89 @@ fn dependencies_gate_install_upgrade_and_removal() {
     state.scrub(&"systems.metta.core".to_owned()).unwrap();
     assert!(state.installed_modules.is_empty());
 }
+
+const RELATIONS: &str = r#"
+[module]
+id = "relations"
+version = "1.0.0"
+name = "Relations"
+
+[[tags]]
+name = "derived-from"
+kind = "predicate"
+inverse = "produces"
+transitive = true
+value_type = "blob"
+
+[[tags]]
+name = "part-of"
+kind = "predicate"
+composite = true
+
+[[tags]]
+name = "duplicate-of"
+kind = "predicate"
+symmetric = true
+
+[[tags]]
+name = "links"
+kind = "predicate"
+
+[[tags]]
+name = "role"
+kind = "attribute"
+
+[[constraints]]
+kind = "relation-target"
+predicate = "links"
+needs = { key = "role", value = "library" }
+"#;
+
+#[test]
+fn predicates_round_trip_resolve_their_inverse_and_reject_bad_declarations() {
+    use mimisbrunnr_ontology::{Term, ValueRule};
+    use mimisbrunnr_types::{PredicateOptions, TagSemantics, Value, ValueType};
+
+    let dir = TempDir::new().unwrap();
+    let device = device(&dir);
+    let mut state = OntologyState::new();
+    state.install_compiled(compile(RELATIONS).unwrap(), "test").unwrap();
+    state.flush_to_region(&device, 0).unwrap();
+    let back = OntologyState::load_from_region(&device, 0).unwrap();
+    let derived_from = back.resolve("derived-from").unwrap();
+    assert_eq!(
+        back.tags[&derived_from].semantics,
+        TagSemantics::Predicate(PredicateOptions {
+            inverse: Some("produces".into()),
+            transitive: true,
+            annotation: Some(ValueType::Blob),
+            ..PredicateOptions::default()
+        })
+    );
+    assert!(back.predicate(back.resolve("part-of").unwrap()).unwrap().composite);
+    assert!(back.predicate(back.resolve("duplicate-of").unwrap()).unwrap().symmetric);
+    assert_eq!(back.resolve_relation("produces").unwrap(), (derived_from, true));
+    assert_eq!(back.resolve_relation("relations:produces").unwrap(), (derived_from, true));
+    assert_eq!(back.resolve_relation("derived-from").unwrap(), (derived_from, false));
+    assert!(matches!(back.resolve_relation("role"), Err(OntologyError::NotAPredicate(_))));
+    let (links, role) = (back.resolve("links").unwrap(), back.resolve("role").unwrap());
+    assert_eq!(back.value_rules, [ValueRule::RelationTarget { predicate: links, needs: Term::Value(role, Value::Text("library".into())) }]);
+
+    // An inverse name is a name like any other: one shared with a tag is ambiguous.
+    let clash = "[module]\nid = \"factory\"\nversion = \"1.0.0\"\nname = \"Factory\"\n\n[[tags]]\nname = \"produces\"\n";
+    state.install_compiled(compile(clash).unwrap(), "test").unwrap();
+    assert!(matches!(state.resolve("produces"), Err(OntologyError::AmbiguousName { .. })));
+    assert!(state.resolve_relation("relations:produces").unwrap().1);
+
+    let symmetric_inverse = RELATIONS.replace("symmetric = true", "symmetric = true\ninverse = \"duplicated-by\"");
+    assert!(matches!(
+        OntologyState::new().install_compiled(compile(&symmetric_inverse).unwrap(), "test"),
+        Err(OntologyError::SymmetricWithInverse(name)) if name == "duplicate-of"
+    ));
+    let label_target = RELATIONS.replace("predicate = \"links\"", "predicate = \"role\"");
+    assert!(matches!(
+        OntologyState::new().install_compiled(compile(&label_target).unwrap(), "test"),
+        Err(OntologyError::NotAPredicate(_))
+    ));
+    assert!(matches!(compile(&RELATIONS.replace("kind = \"attribute\"", "kind = \"attribute\"\ncomposite = true")), Err(OntologyError::ModuleParse(_))));
+}

@@ -12,7 +12,7 @@ use crate::{
     error::OntologyError,
     records::{ModuleRecord, RuleParams, RuleRecord, Target, Uid},
     state::{module_tag_uid, module_uid, tag_record},
-    value_rules::Term,
+    value_rules::ValueRule,
 };
 
 /// An ontology module by name.
@@ -45,6 +45,8 @@ pub enum ValueRuleSource {
     Bucket { key: String, out_key: String, granularity: u64 },
     /// A `Requires` constraint; a tag naming an attribute key matches any value of it.
     Requires { tag: RuleTarget, needs: RuleTarget },
+    /// A `RelationTarget` constraint on predicate `predicate`.
+    RelationTarget { predicate: String, needs: RuleTarget },
 }
 
 /// What a rule derives, by name: a tag, or an attribute value `Attr(key, value)`
@@ -81,11 +83,11 @@ pub struct InstallResult {
     pub violations: Vec<ConstraintViolation>,
 }
 
-/// The objects carrying a `Requires` constraint's `tag` without its `needs`.
+/// The objects violating a constraint: carrying a `Requires`' `tag` without its `needs`, or
+/// holding a `RelationTarget` predicate's edge to a target without its `needs`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConstraintViolation {
-    pub tag: Term,
-    pub needs: Term,
+    pub constraint: ValueRule,
     pub objects: Vec<ObjectId>,
 }
 
@@ -161,6 +163,9 @@ impl OntologyModule {
                     RuleParams::Bucket { key: resolve(key)?, out_key: resolve(out_key)?, granularity: *granularity }
                 }
                 ValueRuleSource::Requires { tag, needs } => RuleParams::Requires { tag: target(tag)?, needs: target(needs)? },
+                ValueRuleSource::RelationTarget { predicate, needs } => {
+                    RuleParams::RelationTarget { predicate: resolve(predicate)?, needs: target(needs)? }
+                }
             };
             rules.push(RuleRecord { params, provenance: Vec::new(), state: 0 });
         }

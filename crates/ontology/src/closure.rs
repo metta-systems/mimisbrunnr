@@ -43,7 +43,7 @@ impl ClosureTables {
                 ValueRule::ValueImplies { key, .. } | ValueRule::Bucket { key, .. } => {
                     tables.value_rules.entry(*key).or_default().push(rule.clone());
                 }
-                ValueRule::Requires { .. } => {}
+                ValueRule::Requires { .. } | ValueRule::RelationTarget { .. } => {}
             }
         }
         tables

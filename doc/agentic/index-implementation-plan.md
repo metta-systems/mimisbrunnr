@@ -4,7 +4,7 @@ Design: [index-design.md](index-design.md) · Decisions: [index-decisions.md](in
 
 ## Postings and order
 
-- [ ] **INDEX20 — Edge annotations.** `ForwardHead.annotation_count` and the `AnnotationSlot` array after the order slots, inline up to 96 bytes and out of line through a `BlobRef` above (INDEX-DESIGN§2.1); `SetRelationAnnotation` sets, replaces and clears a slot, `RemoveRelation` drops it (JOURNAL-DESIGN§1.3). Prerequisite: [ONTOLOGY21](ontology-implementation-plan.md). Acceptance: a 32-byte hash annotation round-trips through flush and reopen; a 200-byte annotation goes out of line and round-trips; an annotation of the wrong value type and one on an absent edge fail with defined errors; clearing and edge removal leave no slot; the INDEX-DESIGN§2.1 example object without annotations still encodes in 64 bytes.
+- [ ] **INDEX20 — Edge annotations.** `ForwardHead.annotation_count` and the `AnnotationSlot` array after the order slots, inline up to 96 bytes and out of line through a `BlobRef` above (INDEX-DESIGN§2.1); `SetRelationAnnotation` sets, replaces and clears a slot, `RemoveRelation` drops it (JOURNAL-DESIGN§1.3). Acceptance: a 32-byte hash annotation round-trips through flush and reopen; a 200-byte annotation goes out of line and round-trips; an annotation of the wrong value type and one on an absent edge fail with defined errors; clearing and edge removal leave no slot; the INDEX-DESIGN§2.1 example object without annotations still encodes in 64 bytes.
 
 ## Hierarchies and n-grams
 

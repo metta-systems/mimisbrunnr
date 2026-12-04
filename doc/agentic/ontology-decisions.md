@@ -20,6 +20,16 @@ A storage policy (chunking, deduplication, compression, encryption; SPECIFICATIO
 
 Affects SPECIFICATION-DESIGN§3.5 and its sibling-tag case, [ONTOLOGY-D5](#ontology-d5--storage-policy-priority) (precedence of policy sources) and the single-valued keys of `TagRecord` (ONTOLOGY-DESIGN§1).
 
+## ONTOLOGY-D13 — How the core ontology reaches a pool
+
+The core ontology declares the record fields (`size`, `created`, `modified`, `changed`; `TagRecord` kind 2) and the system labels (`_object`, `_presence:remote`, `_writing`; flags bit 0), and a module that declares either fails to install. Nothing says how the core itself gets into a pool, nor under which module id. Options:
+
+- (a) **Built by the engine at pool creation.** `DiskEngine::create` (and `brunnr create`) installs a compiled `systems.metta.core` module (`core = true`) that code builds directly, not from source syntax; module syntax never accepts record fields or system labels. Every new pool starts with the seven tags.
+- (b) **A shipped source file with privileged syntax.** Module syntax accepts `kind = "record-field"` and `system = true` only in a module with `core = true`; the core ships as a TOML file compiled at build time and installed at pool creation. Any module marked `core` could then declare them.
+- (c) **Installed on first use.** No core at creation; the engine registers the record fields and system labels the first time a rule or query names them. Pools stay empty until then, but their tag ids then depend on usage order.
+
+Affects [ONTOLOGY17](ontology-implementation-plan.md), [QUERY13](query-implementation-plan.md) (record fields in SQL) and the tests that count a fresh pool's tags.
+
 ## Future work
 
 - `extensible` tags: whether other modules may add rules under a tag (SPECIFICATION-DESIGN§4.1).

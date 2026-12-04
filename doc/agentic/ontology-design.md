@@ -142,6 +142,12 @@ kind = "attribute"
 name = "flac"                                # kind defaults to "label"
 aliases = ["free-lossless-audio"]
 
+[[tags]]
+name = "remix-of"
+kind = "predicate"                           # options: inverse, symmetric, transitive,
+inverse = "remixed-as"                       #   composite; value_type = the annotation type
+transitive = true
+
 [[rules]]
 kind = "implies"
 from = "flac"

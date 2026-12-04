@@ -521,6 +521,19 @@ impl TermIndex {
         Ok(term_id)
     }
 
+    /// The relation terms of `predicate`: each term id with its target, ascending by target.
+    pub fn relations_of(&self, predicate: TagId) -> Result<Vec<(u64, ObjectId)>, IndexError> {
+        let start = DictKey::relation(predicate, ObjectId::from_u64(0), 0);
+        let end = DictKey { value: NormalisedValue([u8::MAX; crate::NORMALISED_VALUE_LEN]), term_id: u64::MAX, snapshot: u32::MAX, ..start };
+        let mut relations = Vec::new();
+        for dict_key in self.keys_in(start, end)? {
+            if let Some(term) = self.relation_term(dict_key.term_id)? {
+                relations.push((dict_key.term_id, term.target));
+            }
+        }
+        Ok(relations)
+    }
+
     /// The predicate and target of relation term `term_id`.
     pub fn relation(&self, term_id: u64) -> Result<Option<(TagId, ObjectId)>, IndexError> {
         Ok(self.relation_term(term_id)?.map(|term| (term.predicate, term.target)))

@@ -26,6 +26,24 @@ pub enum TagSemantics {
     Label,
     /// Key of `Attr(key, value)`: `artist = "Aphex Twin"`.
     Attribute { value_type: ValueType },
+    /// A relation predicate naming edges `Relation(predicate, target)` (ONTOLOGY-DESIGN
+    /// "Relation predicates"): `derived-from`, `part-of`.
+    Predicate(PredicateOptions),
+}
+
+/// What a relation predicate's declaration gives it (ONTOLOGY-DESIGN "Relation predicates").
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PredicateOptions {
+    /// The name reading the same edges backwards: `produces` for `derived-from`.
+    pub inverse: Option<String>,
+    /// One stored edge reads both ways; no inverse name.
+    pub symmetric: bool,
+    /// `Related` and traversal follow the closure.
+    pub transitive: bool,
+    /// From a part to its whole: deleting the whole deletes its parts.
+    pub composite: bool,
+    /// The type of the one annotation each edge may carry.
+    pub annotation: Option<ValueType>,
 }
 
 /// Collection flavour of a label or an attribute key (ONTOLOGY-DESIGN "Tags and attribute keys").

@@ -83,6 +83,11 @@ pub enum EngineError {
     #[error("{oid} would carry {tag} without {needs}, which it requires")]
     Requires { oid: ObjectId, tag: String, needs: String },
 
+    /// A local write would add a `predicate` edge to a target without what the predicate's
+    /// `RelationTarget` needs; nothing changed.
+    #[error("{oid} cannot take a {predicate} edge to {target}: the target lacks {needs}")]
+    RelationTarget { oid: ObjectId, predicate: String, target: ObjectId, needs: String },
+
     #[error("LSN {0} already applied")]
     LsnAlreadyApplied(u64),
 

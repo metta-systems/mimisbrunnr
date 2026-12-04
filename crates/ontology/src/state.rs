@@ -17,7 +17,7 @@ use mimisbrunnr_storage::{
 };
 use mimisbrunnr_types::{
     ChunkParams, Collection, CompressionAlgo, KeyOptions, ModuleId, StoragePolicy, TagDefinition,
-    TagId, TagSemantics, TagUid, Value, ValueType,
+    PredicateOptions, TagId, TagSemantics, TagUid, Value, ValueType,
 };
 
 use crate::{
@@ -102,6 +102,9 @@ pub struct OntologyState {
     /// Bare names (canonical or alias) several tags carry, with those tags;
     /// they resolve only qualified (ONTOLOGY-DESIGN "Names").
     pub ambiguous: BTreeMap<String, Vec<TagId>>,
+    /// The names, bare and qualified, that are a predicate's inverse: they read its edges
+    /// backwards.
+    pub inverse_names: BTreeSet<String>,
     /// Alias name → the tag it names; stored in that tag's record.
     pub aliases: BTreeMap<String, TagId>,
     /// The next `TagId` to allocate; ids are never reused. TODO(ENGINE7):
@@ -251,8 +254,16 @@ impl OntologyState {
         self.check_requires(&module_id, &module.requires)?;
         let declared: Vec<TagDefinition> =
             compiled.tags.iter().map(|record| tag_definition(TagId::new(0), record)).collect::<Result<_, _>>()?;
-        if let Some(def) = declared.iter().find(|def| def.semantics == TagSemantics::Label && def.key_options != KeyOptions::default()) {
+        if let Some(def) = declared
+            .iter()
+            .find(|def| !matches!(def.semantics, TagSemantics::Attribute { .. }) && def.key_options != KeyOptions::default())
+        {
             return Err(OntologyError::KeyOptionOnLabel(def.name.clone()));
+        }
+        if let Some(def) = declared.iter().find(
+            |def| matches!(&def.semantics, TagSemantics::Predicate(options) if options.symmetric && options.inverse.is_some()),
+        ) {
+            return Err(OntologyError::SymmetricWithInverse(def.name.clone()));
         }
         // A gram is held whole in the dictionary's 14 exact bytes (INDEX-DESIGN§4.1).
         if let Some(def) = declared.iter().find(|def| def.key_options.ngram > 14) {
@@ -335,20 +346,17 @@ impl OntologyState {
                     module_value_rules.push(self.bucket_rule(key, out_key, *granularity)?);
                 }
                 RuleParams::Requires { tag, needs } => {
-                    let side = |target: &Target<Uid>| -> Result<Term, OntologyError> {
-                        Ok(match target {
-                            Target::Tag(tag) => Term::Tag(tag_of(self, tag)?),
-                            Target::Value(key, value) => {
-                                let key = tag_of(self, key)?;
-                                Term::Value(key, self.input_value(key, value)?)
-                            }
-                        })
-                    };
-                    let (tag, needs) = (side(tag)?, side(needs)?);
+                    let (tag, needs) = (self.constraint_side(tag, tag_of)?, self.constraint_side(needs, tag_of)?);
                     module_value_rules.push(ValueRule::Requires { tag, needs });
                 }
-                // TODO(ONTOLOGY21): RelationTarget.
-                _ => return Err(OntologyError::Unsupported("rule kind or value target")),
+                RuleParams::RelationTarget { predicate, needs } => {
+                    let predicate = tag_of(self, predicate)?;
+                    if !self.is_predicate(predicate) {
+                        return Err(OntologyError::NotAPredicate(self.qualified_name(predicate)));
+                    }
+                    let needs = self.constraint_side(needs, tag_of)?;
+                    module_value_rules.push(ValueRule::RelationTarget { predicate, needs });
+                }
             }
         }
         for rule in &module_value_rules {
@@ -649,6 +657,29 @@ impl OntologyState {
 
     /// The tag `name` names: a qualified name `module:name`, or a bare name
     /// or alias that only one tag carries (ONTOLOGY-DESIGN "Names").
+    /// Resolve `name` to a relation predicate and whether it reads the edges backwards (an
+    /// inverse name).
+    pub fn resolve_relation(&self, name: &str) -> Result<(TagId, bool), OntologyError> {
+        let tag = self.resolve(name)?;
+        if !self.is_predicate(tag) {
+            return Err(OntologyError::NotAPredicate(self.qualified_name(tag)));
+        }
+        Ok((tag, self.inverse_names.contains(name)))
+    }
+
+    /// Whether `tag` is a relation predicate.
+    pub fn is_predicate(&self, tag: TagId) -> bool {
+        matches!(self.tags.get(&tag).map(|def| &def.semantics), Some(TagSemantics::Predicate(_)))
+    }
+
+    /// The options of predicate `tag`, if it is one.
+    pub fn predicate(&self, tag: TagId) -> Option<&PredicateOptions> {
+        match self.tags.get(&tag).map(|def| &def.semantics) {
+            Some(TagSemantics::Predicate(options)) => Some(options),
+            _ => None,
+        }
+    }
+
     pub fn resolve(&self, name: &str) -> Result<TagId, OntologyError> {
         if let Some(&tag) = self.names.get(name) {
             return Ok(tag);
@@ -688,6 +719,21 @@ impl OntologyState {
             return Err(OntologyError::RuleDerivesSingleValue { from: from_name, key: key_name });
         }
         self.typed_value(key, value).ok_or_else(|| OntologyError::RuleValueType { key: key_name, value: value.to_string() })
+    }
+
+    /// A constraint side: a tag, or a value of an attribute key in its type.
+    fn constraint_side(
+        &self,
+        target: &Target<Uid>,
+        tag_of: impl Fn(&Self, &Uid) -> Result<TagId, OntologyError>,
+    ) -> Result<Term, OntologyError> {
+        Ok(match target {
+            Target::Tag(tag) => Term::Tag(tag_of(self, tag)?),
+            Target::Value(key, value) => {
+                let key = tag_of(self, key)?;
+                Term::Value(key, self.input_value(key, value)?)
+            }
+        })
     }
 
     /// The value a `ValueImplies` reads on `key`, of the key's type.
@@ -775,13 +821,28 @@ impl OntologyState {
         }
         let tag_names = self.tags.iter().map(|(tag, def)| (def.name.as_str(), *tag));
         let alias_names = self.aliases.iter().map(|(alias, tag)| (alias.as_str(), *tag));
-        for (name, tag) in tag_names.chain(alias_names) {
+        let inverse_names: Vec<(&str, TagId)> = self
+            .tags
+            .iter()
+            .filter_map(|(tag, def)| match &def.semantics {
+                TagSemantics::Predicate(PredicateOptions { inverse: Some(inverse), .. }) => Some((inverse.as_str(), *tag)),
+                _ => None,
+            })
+            .collect();
+        self.inverse_names.clear();
+        for (name, tag) in tag_names.chain(alias_names).chain(inverse_names.iter().copied()) {
             let tags = bare.entry(name).or_default();
             if !tags.contains(&tag) {
                 tags.push(tag);
             }
             if let Some(module) = declaring.get(&tag) {
                 qualified.insert(format!("{module}:{name}"), tag);
+            }
+        }
+        for (name, tag) in inverse_names {
+            self.inverse_names.insert(name.to_owned());
+            if let Some(module) = declaring.get(&tag) {
+                self.inverse_names.insert(format!("{module}:{name}"));
             }
         }
         self.ambiguous.clear();
@@ -1255,6 +1316,7 @@ fn rule_mentions(rule: &ValueRule, tag: TagId) -> bool {
         ValueRule::ValueImplies { key, to, .. } => *key == tag || term_mentions(to, tag),
         ValueRule::Bucket { key, out_key, .. } => *key == tag || *out_key == tag,
         ValueRule::Requires { tag: left, needs } => term_mentions(left, tag) || term_mentions(needs, tag),
+        ValueRule::RelationTarget { predicate, needs } => *predicate == tag || term_mentions(needs, tag),
     }
 }
 
@@ -1283,6 +1345,9 @@ fn value_rule_params(rule: &ValueRule) -> RuleParams {
             RuleParams::Bucket { key: key.raw(), out_key: out_key.raw(), granularity: *granularity }
         }
         ValueRule::Requires { tag, needs } => RuleParams::Requires { tag: target_of(tag), needs: target_of(needs) },
+        ValueRule::RelationTarget { predicate, needs } => {
+            RuleParams::RelationTarget { predicate: predicate.raw(), needs: target_of(needs) }
+        }
     }
 }
 
@@ -1297,8 +1362,10 @@ fn value_rule_of(params: &RuleParams) -> Result<ValueRule, OntologyError> {
             ValueRule::Bucket { key: TagId::new(*key), out_key: TagId::new(*out_key), granularity: *granularity }
         }
         RuleParams::Requires { tag, needs } => ValueRule::Requires { tag: term_of(tag), needs: term_of(needs) },
-        // TODO(ONTOLOGY21): RelationTarget.
-        _ => return Err(OntologyError::Unsupported("rule kind or value target")),
+        RuleParams::RelationTarget { predicate, needs } => {
+            ValueRule::RelationTarget { predicate: TagId::new(*predicate), needs: term_of(needs) }
+        }
+        RuleParams::Implies { to: Target::Tag(_), .. } => return Err(OntologyError::Unsupported("tag-to-tag Implies is no value rule")),
     })
 }
 
@@ -1317,10 +1384,24 @@ pub const DEFAULT_INSTALLER: &str = "user";
 
 /// The record of tag `def` under `uid`, with its aliases and provenance.
 pub(crate) fn tag_record(def: &TagDefinition, uid: Uid, aliases: Vec<String>, provenance: Vec<Uid>) -> Result<TagRecord, OntologyError> {
-    let (kind, value_type) = match def.semantics {
-        TagSemantics::Label => (0, 0),
-        TagSemantics::Attribute { value_type } => (1, value_type_code(value_type)),
+    let (kind, value_type, inverse, mut flags) = match &def.semantics {
+        TagSemantics::Label => (0, 0, None, 0),
+        TagSemantics::Attribute { value_type } => (1, value_type_code(*value_type), None, 0),
+        TagSemantics::Predicate(options) => {
+            let flag = |set: bool, bit: u64| if set { bit } else { 0 };
+            (
+                3,
+                options.annotation.map_or(NO_ANNOTATION, value_type_code),
+                options.inverse.clone(),
+                flag(options.symmetric, TAG_FLAG_SYMMETRIC)
+                    | flag(options.transitive, TAG_FLAG_TRANSITIVE)
+                    | flag(options.composite, TAG_FLAG_COMPOSITE),
+            )
+        }
     };
+    if def.key_options.single {
+        flags |= TAG_FLAG_SINGLE;
+    }
     Ok(TagRecord {
         uid,
         name: def.name.clone(),
@@ -1333,16 +1414,34 @@ pub(crate) fn tag_record(def: &TagDefinition, uid: Uid, aliases: Vec<String>, pr
         storage: def.storage.as_ref().map(|policy| storage_record(&def.name, policy)).transpose()?,
         provenance,
         record_field: 0,
-        inverse: None,
-        flags: if def.key_options.single { TAG_FLAG_SINGLE } else { 0 },
+        inverse,
+        flags,
     })
 }
+
+/// `TagRecord.value_type` of a predicate without an annotation.
+const NO_ANNOTATION: u64 = 255;
+/// `TagRecord.flags` bits of a predicate.
+const TAG_FLAG_SYMMETRIC: u64 = 1 << 1;
+const TAG_FLAG_TRANSITIVE: u64 = 1 << 2;
+const TAG_FLAG_COMPOSITE: u64 = 1 << 4;
 
 /// The definition a tag record holds, as tag `id`.
 pub(crate) fn tag_definition(id: TagId, record: &TagRecord) -> Result<TagDefinition, OntologyError> {
     let semantics = match record.kind {
         0 => TagSemantics::Label,
         1 => TagSemantics::Attribute { value_type: value_type_from_code(record.value_type)? },
+        3 => TagSemantics::Predicate(PredicateOptions {
+            inverse: record.inverse.clone(),
+            symmetric: record.flags & TAG_FLAG_SYMMETRIC != 0,
+            transitive: record.flags & TAG_FLAG_TRANSITIVE != 0,
+            composite: record.flags & TAG_FLAG_COMPOSITE != 0,
+            annotation: match record.value_type {
+                NO_ANNOTATION => None,
+                code => Some(value_type_from_code(code)?),
+            },
+        }),
+        // TODO(ONTOLOGY17): record fields.
         _ => return Err(OntologyError::Unsupported("tag kind")),
     };
     let key_options = KeyOptions {
