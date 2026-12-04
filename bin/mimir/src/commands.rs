@@ -482,53 +482,36 @@ pub fn run_ontology_conflicts<W: Write>(engine: &mut DiskEngine, out: &mut W) ->
     write_violations(engine, out, &violations)
 }
 
-/// `mimir ontology remove <module-id>`
+/// `mimir ontology remove <module-id> [--unique | --purge]`
 pub fn run_ontology_remove<W: Write>(
     engine: &mut DiskEngine,
     out: &mut W,
     module_id: &str,
+    policy: mimisbrunnr::ontology::ScrubPolicy,
 ) -> CommandResult {
-    let removed = engine.remove_ontology_module(module_id, SYNC)?;
-    writeln!(out, "removed module={module_id} tags_dropped={removed}")?;
+    let dropped = engine.remove_ontology_module(module_id, policy, SYNC)?;
+    writeln!(out, "removed module={module_id} policy={policy:?} tags_dropped={}", dropped.len())?;
     Ok(())
 }
 
-/// `mimir ontology orphans` — tags not registered by any installed module
-/// other than `local` (ad-hoc tags).
+/// `mimir ontology scrub --orphans`
+pub fn run_ontology_scrub_orphans<W: Write>(engine: &mut DiskEngine, out: &mut W) -> CommandResult {
+    let dropped = engine.scrub_orphans(SYNC)?;
+    writeln!(out, "scrubbed orphans={}", dropped.len())?;
+    Ok(())
+}
+
+/// `mimir ontology orphans` — tags no installed module declares, with the number of
+/// objects carrying each.
 pub fn run_ontology_orphans<W: Write>(
     engine: &mut DiskEngine,
     out: &mut W,
 ) -> CommandResult {
-    use std::collections::BTreeSet;
-    let mut owned: BTreeSet<TagId> = BTreeSet::new();
-    for m in engine
-        .engine
-        .ontology
-        .installed_modules
-        .values()
-        .filter(|m| m.id != mimisbrunnr::ontology::LOCAL_MODULE_ID)
-    {
-        owned.extend(m.installed_tags.iter().copied());
-    }
-    let mut orphans: Vec<TagId> = engine
-        .engine
-        .ontology
-        .tags
-        .keys()
-        .copied()
-        .filter(|t| !owned.contains(t))
-        .collect();
-    orphans.sort();
+    let orphans = engine.engine.ontology.orphans();
     writeln!(out, "orphans={}", orphans.len())?;
-    for t in &orphans {
-        let name = engine
-            .engine
-            .ontology
-            .tags
-            .get(t)
-            .map(|d| d.name.as_str())
-            .unwrap_or("?");
-        writeln!(out, "{name}\t{}", t.raw())?;
+    for tag in &orphans {
+        let name = engine.engine.ontology.tags.get(tag).map_or("?", |def| def.name.as_str());
+        writeln!(out, "{name}\t{}\tobjects={}", tag.raw(), engine.engine.tag_holder_count(*tag)?)?;
     }
     Ok(())
 }
@@ -564,16 +547,17 @@ pub fn run_ontology_show<W: Write>(
     Ok(())
 }
 
-/// Stub for `mimir ontology adopt`. Returns `Unimplemented` (ONTOLOGY3).
+/// `mimir ontology adopt <tag> --into <module>`
 pub fn run_ontology_adopt<W: Write>(
-    _engine: &mut DiskEngine,
-    _out: &mut W,
-    _orphan: &str,
-    _module_id: &str,
+    engine: &mut DiskEngine,
+    out: &mut W,
+    orphan: &str,
+    module_id: &str,
 ) -> CommandResult {
-    Err(CommandError::Unimplemented(
-        "ontology adopt: needs module mutation in OntologyState",
-    ))
+    let tag = resolve_existing_tag(engine, orphan)?;
+    engine.adopt_orphan(tag, module_id, SYNC)?;
+    writeln!(out, "adopted tag={orphan} into={module_id}")?;
+    Ok(())
 }
 
 // =========================================================================

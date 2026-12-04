@@ -137,15 +137,32 @@ enum OntologyAction {
         installer: String,
     },
     /// Remove an installed module by id.
-    Remove { module_id: String },
-    /// Show tags not registered by any installed module.
+    Remove {
+        module_id: String,
+        /// Remove the tags no other module declares from every object (RemoveUnique).
+        #[arg(long, conflicts_with = "purge")]
+        unique: bool,
+        /// Remove every tag the module declares from every object (Purge).
+        #[arg(long)]
+        purge: bool,
+    },
+    /// Show tags no installed module declares, with their object counts.
     Orphans,
+    /// Remove every orphan tag from every object and the ontology.
+    Scrub {
+        #[arg(long, required = true)]
+        orphans: bool,
+    },
     /// List the objects violating constraints, by constraint.
     Conflicts,
     /// Print a tag definition + its implication closure.
     Show { tag: String },
-    /// Adopt an orphan tag into a module. (not implemented yet)
-    Adopt { orphan: String, into: String },
+    /// Adopt an orphan tag into an installed module.
+    Adopt {
+        orphan: String,
+        #[arg(long)]
+        into: String,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -302,8 +319,18 @@ fn run<W: Write>(
                 commands::run_ontology_install(engine, out, &file, &installer)?;
                 Ok(true)
             }
-            OntologyAction::Remove { module_id } => {
-                commands::run_ontology_remove(engine, out, &module_id)?;
+            OntologyAction::Remove { module_id, unique, purge } => {
+                use mimisbrunnr::ontology::ScrubPolicy;
+                let policy = match (unique, purge) {
+                    (_, true) => ScrubPolicy::Purge,
+                    (true, false) => ScrubPolicy::RemoveUnique,
+                    (false, false) => ScrubPolicy::Preserve,
+                };
+                commands::run_ontology_remove(engine, out, &module_id, policy)?;
+                Ok(true)
+            }
+            OntologyAction::Scrub { orphans: _ } => {
+                commands::run_ontology_scrub_orphans(engine, out)?;
                 Ok(true)
             }
             OntologyAction::Orphans => {
@@ -320,7 +347,7 @@ fn run<W: Write>(
             }
             OntologyAction::Adopt { orphan, into } => {
                 commands::run_ontology_adopt(engine, out, &orphan, &into)?;
-                Ok(false)
+                Ok(true)
             }
         },
 

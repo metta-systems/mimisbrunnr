@@ -74,6 +74,19 @@ pub struct ModuleRecord {
     pub installed_value_rules: Vec<ValueRule>,
 }
 
+/// What removing a module does to the tags it declared (ONTOLOGY-DESIGN "Removal and scrub
+/// policies").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScrubPolicy {
+    /// Tags no other module declares stay, on objects too, as orphans.
+    #[default]
+    Preserve,
+    /// Tags no other module declares go from every object and the ontology.
+    RemoveUnique,
+    /// Every tag the module declares goes from every object and the ontology.
+    Purge,
+}
+
 /// Identity of a rule record, independent of its rule id.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum RuleIdentity {
@@ -587,11 +600,12 @@ impl OntologyState {
         self.rebuild_names();
     }
 
-    /// Remove a module (SPECIFICATION-DESIGN§4.6 `RemoveUnique` policy). Tags exclusive to
-    /// this module are removed; tags also registered by another installed
-    /// module are kept. Implications added by this module are removed iff
-    /// they aren't reproduced by another installed module's record.
-    pub fn scrub(&mut self, module_id: &ModuleId) -> Result<usize, OntologyError> {
+    /// Remove a module under scrub policy `policy` (ONTOLOGY-DESIGN "Removal and scrub
+    /// policies"): rules and constraints no other module declares go under every policy;
+    /// under `Preserve` the tags no other module declares stay as orphans, under
+    /// `RemoveUnique` they go, under `Purge` every tag the module declares goes. Returns
+    /// the tags removed from the ontology, for the engine to take off every object.
+    pub fn scrub(&mut self, module_id: &ModuleId, policy: ScrubPolicy) -> Result<Vec<TagId>, OntologyError> {
         if self.installed_modules.get(module_id).is_some_and(|record| record.core) {
             return Err(OntologyError::CoreModule(module_id.clone()));
         }
@@ -636,23 +650,52 @@ impl OntologyState {
         self.drop_unshared_value_rules(&record);
         self.advance_epoch_if_rules(&record);
 
-        let mut removed = 0usize;
-        for &tag in &record.installed_tags {
-            if shared_tags.contains(&tag) {
-                continue;
+        let removed: Vec<TagId> = match policy {
+            ScrubPolicy::Preserve => Vec::new(),
+            ScrubPolicy::RemoveUnique => record.installed_tags.iter().copied().filter(|tag| !shared_tags.contains(tag)).collect(),
+            ScrubPolicy::Purge => record.installed_tags.clone(),
+        };
+        for &tag in &removed {
+            for other in self.installed_modules.values_mut() {
+                other.installed_tags.retain(|kept| *kept != tag);
             }
-            self.tags.remove(&tag);
-            if let Some(uid) = self.uids.remove(&tag) {
-                self.tags_by_uid.remove(&uid);
-            }
-            self.aliases.retain(|_, target| *target != tag);
-            self.value_rules.retain(|rule| !rule_mentions(rule, tag));
-            self.dag.remove_tag(tag);
-            removed += 1;
+            self.remove_tag(tag);
         }
         self.rebuild_names();
-
         Ok(removed)
+    }
+
+    /// The tags no installed module declares: orphans a `Preserve` removal left.
+    pub fn orphans(&self) -> Vec<TagId> {
+        let declared: BTreeSet<TagId> = self.installed_modules.values().flat_map(|module| module.installed_tags.iter().copied()).collect();
+        let mut orphans: Vec<TagId> = self.tags.keys().copied().filter(|tag| !declared.contains(tag)).collect();
+        orphans.sort();
+        orphans
+    }
+
+    /// Add installed module `module_id` to the provenance of orphan `tag`: the module now
+    /// declares it, and removing the module treats it as the module's own.
+    pub fn adopt(&mut self, tag: TagId, module_id: &ModuleId) -> Result<(), OntologyError> {
+        if !self.orphans().contains(&tag) {
+            return Err(OntologyError::NotAnOrphan(self.qualified_name(tag)));
+        }
+        let module = self.installed_modules.get_mut(module_id).ok_or_else(|| OntologyError::ModuleNotInstalled(module_id.clone()))?;
+        module.installed_tags.push(tag);
+        self.rebuild_names();
+        Ok(())
+    }
+
+    /// Remove every orphan from the ontology; returns them, for the engine to take off
+    /// every object.
+    pub fn scrub_orphans(&mut self) -> Vec<TagId> {
+        let orphans = self.orphans();
+        for &tag in &orphans {
+            self.remove_tag(tag);
+        }
+        if !orphans.is_empty() {
+            self.rules_epoch += 1;
+        }
+        orphans
     }
 
     /// The tag `name` names: a qualified name `module:name`, or a bare name
@@ -1678,7 +1721,7 @@ mod tests {
         assert_eq!(state.uids[&music], module_tag_uid("systems.metta.music", "album"));
 
         // Removing one of them makes the bare name unique again.
-        state.scrub(&"systems.metta.photos".to_string()).unwrap();
+        state.scrub(&"systems.metta.photos".to_string(), ScrubPolicy::RemoveUnique).unwrap();
         assert_eq!(state.resolve("album").unwrap(), music);
     }
 
@@ -1857,9 +1900,9 @@ mod tests {
             Err(OntologyError::SharedTagMismatch(_))
         ));
 
-        let removed = state.scrub(&"A".to_string()).unwrap();
+        let removed = state.scrub(&"A".to_string(), ScrubPolicy::RemoveUnique).unwrap();
         // `audio` was exclusive to A → removed; `media` now claimed by B too → stays.
-        assert_eq!(removed, 1);
+        assert_eq!(removed.len(), 1);
         assert!(state.names.contains_key("media"));
         assert!(!state.names.contains_key("audio"));
         assert!(state.names.contains_key("video"));
@@ -1868,7 +1911,7 @@ mod tests {
     #[test]
     fn scrub_unknown_module_errors() {
         let mut state = OntologyState::new();
-        let err = state.scrub(&"ghost".to_string()).unwrap_err();
+        let err = state.scrub(&"ghost".to_string(), ScrubPolicy::Preserve).unwrap_err();
         assert!(matches!(err, OntologyError::ModuleNotInstalled(_)));
     }
 
@@ -1991,7 +2034,7 @@ mod tests {
         assert_eq!(back.flush_to_region(&dev, 0).unwrap(), 1);
 
         // Scrubbing the module whites out its tags, its rule and its record.
-        back.scrub(&"core".to_string()).unwrap();
+        back.scrub(&"core".to_string(), ScrubPolicy::RemoveUnique).unwrap();
         assert_eq!(back.flush_to_region(&dev, 0).unwrap(), 4);
         let reopened = OntologyState::load_from_region(&dev, 0).unwrap();
         assert_eq!(reopened.installed_modules.len(), 1);
@@ -2045,7 +2088,7 @@ mod tests {
         assert_eq!(ids, [1, 2, 3]);
         assert_eq!(adhoc, TagId::new(1));
         // Removing the newest tags does not lower the counter.
-        state.scrub(&"m".to_string()).unwrap();
+        state.scrub(&"m".to_string(), ScrubPolicy::RemoveUnique).unwrap();
         assert_eq!(state.register_ad_hoc("later"), TagId::new(4));
         assert!(matches!(
             state.install(module(LOCAL_MODULE_ID, vec![], &[])),
@@ -2307,7 +2350,7 @@ mod tests {
         };
         state.installed_modules.insert("B".into(), b_record);
 
-        state.scrub(&"A".to_string()).unwrap();
+        state.scrub(&"A".to_string(), ScrubPolicy::RemoveUnique).unwrap();
         // (a, Requires, b) is shared → kept; (a, Requires, c) was exclusive → gone.
         assert_eq!(state.value_rules, [shared]);
     }

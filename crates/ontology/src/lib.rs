@@ -32,7 +32,7 @@ pub use value_rules::{
     GRANULARITY_DAY, GRANULARITY_HOUR, GRANULARITY_MONTH, GRANULARITY_POW2_BASE, GRANULARITY_WEEK,
     GRANULARITY_YEAR, Term, ValueRule, bucket,
 };
-pub use state::{DEFAULT_INSTALLER, LOCAL_MODULE_ID, ModuleRecord, OntologyState, RecordChange, module_tag_uid, module_uid};
+pub use state::{DEFAULT_INSTALLER, LOCAL_MODULE_ID, ModuleRecord, OntologyState, RecordChange, ScrubPolicy, module_tag_uid, module_uid};
 
 // Re-export the logical types so downstream callers can use the engine
 // without an extra `mimisbrunnr-types` dep just for tag definitions.

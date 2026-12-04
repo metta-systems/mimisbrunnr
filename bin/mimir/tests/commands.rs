@@ -431,7 +431,7 @@ to = "album"
     assert!(listing.contains("test.music") && listing.contains("installers=user,music-app"), "{listing}");
 
     let remove = capture(|w| {
-        commands::run_ontology_remove(&mut engine, w, "test.music").unwrap();
+        commands::run_ontology_remove(&mut engine, w, "test.music", mimisbrunnr::ontology::ScrubPolicy::RemoveUnique).unwrap();
     });
     assert!(remove.contains("tags_dropped=2"), "{remove}");
 }
@@ -461,17 +461,54 @@ fn tagging_with_an_ambiguous_name_fails_and_a_qualified_name_works() {
 }
 
 #[test]
-fn ontology_orphans_lists_ad_hoc_tags() {
+fn a_preserved_removal_leaves_orphans_that_scrub_orphans_removes() {
     let f = Fixture::new();
     let mut engine = f.open();
-
-    // Register an ad-hoc tag — it's not part of any installed module.
+    // An ad-hoc tag belongs to the `local` module: no orphan.
     let _ = engine.engine.register_tag("freeform");
+    let path = f._tmp.path().join("mixing.toml");
+    std::fs::write(&path, "[module]\nid = \"mixing\"\nversion = \"1.0.0\"\nname = \"Mixing\"\n\n[[tags]]\nname = \"bpm-tagged\"\n").unwrap();
+    capture(|w| commands::run_ontology_install(&mut engine, w, &path, "user").unwrap());
+    let tag = engine.engine.resolve_tag_name("bpm-tagged").unwrap();
+    let oid = engine.create_object(mimisbrunnr::engine::Durability::Sync).unwrap();
+    engine.add_tag(oid, tag, mimisbrunnr::engine::Durability::Sync).unwrap();
+    capture(|w| commands::run_ontology_remove(&mut engine, w, "mixing", mimisbrunnr::ontology::ScrubPolicy::Preserve).unwrap());
 
-    let out = capture(|w| {
-        commands::run_ontology_orphans(&mut engine, w).unwrap();
-    });
-    assert!(out.contains("freeform"), "{out}");
+    let out = capture(|w| commands::run_ontology_orphans(&mut engine, w).unwrap());
+    assert!(out.starts_with("orphans=1") && out.contains("bpm-tagged") && out.contains("objects=1"), "{out}");
+    assert!(!out.contains("freeform"), "{out}");
+    let out = capture(|w| commands::run_ontology_scrub_orphans(&mut engine, w).unwrap());
+    assert_eq!(out.trim(), "scrubbed orphans=1");
+    assert!(engine.engine.forward_index.direct_tags(oid).unwrap().is_empty());
+}
+
+#[test]
+fn an_adopted_orphan_is_no_orphan_and_survives_its_previous_owner_leaving_again() {
+    use mimisbrunnr::ontology::ScrubPolicy;
+    let f = Fixture::new();
+    let mut engine = f.open();
+    let install = |engine: &mut DiskEngine, id: &str, tags: &str| {
+        let path = f._tmp.path().join(format!("{id}.toml"));
+        std::fs::write(&path, format!("[module]\nid = \"{id}\"\nversion = \"1.0.0\"\nname = \"{id}\"\n{tags}")).unwrap();
+        capture(|w| commands::run_ontology_install(engine, w, &path, "user").unwrap());
+    };
+    install(&mut engine, "mixing", "\n[[tags]]\nname = \"bpm\"\nkind = \"attribute\"\nvalue_type = \"int\"\n");
+    install(&mut engine, "music", "");
+    let bpm = engine.engine.resolve_tag_name("bpm").unwrap();
+    capture(|w| commands::run_ontology_remove(&mut engine, w, "mixing", ScrubPolicy::Preserve).unwrap());
+    assert_eq!(engine.engine.ontology.orphans(), [bpm]);
+    let out = capture(|w| commands::run_ontology_adopt(&mut engine, w, "bpm", "music").unwrap());
+    assert!(out.contains("adopted"), "{out}");
+    assert!(engine.engine.ontology.orphans().is_empty());
+    assert!(commands::run_ontology_adopt(&mut engine, &mut Vec::new(), "bpm", "music").is_err(), "no longer an orphan");
+
+    // Its previous owner returns and leaves under RemoveUnique: `music` still declares it.
+    install(&mut engine, "mixing", "\n[[tags]]\nname = \"bpm\"\nkind = \"attribute\"\nvalue_type = \"int\"\n");
+    capture(|w| commands::run_ontology_remove(&mut engine, w, "mixing", ScrubPolicy::RemoveUnique).unwrap());
+    assert!(engine.engine.ontology.tags.contains_key(&bpm));
+    drop(engine);
+    let engine = f.open();
+    assert!(engine.engine.ontology.tags.contains_key(&bpm) && engine.engine.ontology.orphans().is_empty(), "adoption survives reopen");
 }
 
 #[test]

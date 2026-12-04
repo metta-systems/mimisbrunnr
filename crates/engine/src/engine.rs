@@ -11,8 +11,8 @@ use mimisbrunnr_meta::{
     BackpointerTable, ExtentLocator, OBJECT_RECORD_SIZE, ObjectRecord, ObjectTable,
 };
 use mimisbrunnr_ontology::{
-    ClosureTables, CompiledModule, ConstraintViolation, DEFAULT_INSTALLER, Derived, InstallResult, OntologyModule, OntologyState, Term,
-    ValueRule,
+    ClosureTables, CompiledModule, ConstraintViolation, DEFAULT_INSTALLER, Derived, InstallResult, OntologyModule, OntologyState,
+    ScrubPolicy, Term, ValueRule,
 };
 use mimisbrunnr_query::QueryExecutor;
 use mimisbrunnr_storage::{BucketAllocTable, FreespaceLru, JournalPin};
@@ -847,14 +847,88 @@ impl Engine {
         Ok(suspects)
     }
 
-    /// Remove module `module_id` from the ontology and withdraw what its rules alone
-    /// derived. Returns how many tags it dropped.
-    // TODO(ONTOLOGY9): scrub policies.
-    pub fn remove_ontology_module(&mut self, module_id: &str) -> Result<usize, EngineError> {
+    /// Remove module `module_id` under scrub policy `policy`: the tags the policy drops
+    /// leave every object and the ontology, and what the module's rules alone derived is
+    /// withdrawn. Returns the dropped tags and the removals made on objects, as ops.
+    pub fn remove_ontology_module(&mut self, module_id: &str, policy: ScrubPolicy) -> Result<(Vec<TagId>, Vec<OpKind>), EngineError> {
+        let mut next = self.ontology.clone();
+        let dropped = next.scrub(&module_id.to_string(), policy)?;
+        self.replace_ontology(next, dropped)
+    }
+
+    /// Remove every orphan tag from every object and the ontology (`scrub --orphans`).
+    /// Returns the dropped tags and the removals made on objects, as ops.
+    pub fn scrub_orphans(&mut self) -> Result<(Vec<TagId>, Vec<OpKind>), EngineError> {
+        let mut next = self.ontology.clone();
+        let dropped = next.scrub_orphans();
+        self.replace_ontology(next, dropped)
+    }
+
+    /// Take `dropped` off every object, then make `next` the ontology and follow its rules.
+    fn replace_ontology(&mut self, next: OntologyState, dropped: Vec<TagId>) -> Result<(Vec<TagId>, Vec<OpKind>), EngineError> {
+        let ts = self.clock.now();
+        let mut ops = Vec::new();
+        for &tag in &dropped {
+            ops.extend(self.strip_tag(tag, ts.physical_ns)?);
+        }
         let previous = self.rules_in_force();
-        let removed = self.ontology.scrub(&module_id.to_string())?;
+        self.ontology = next;
         self.follow_rules(previous)?;
-        Ok(removed)
+        for op in &ops {
+            self.oplog.record(op.clone(), 0, ts);
+        }
+        Ok((dropped, ops))
+    }
+
+    /// How many objects hold `tag`: a label's members, a key's holders of any value, a
+    /// predicate's subjects.
+    pub fn tag_holder_count(&self, tag: TagId) -> Result<u64, EngineError> {
+        Ok(match self.ontology.predicate(tag) {
+            Some(_) => {
+                let mut subjects = RoaringTreemap::new();
+                for (term_id, _) in self.terms.relations_of(tag)? {
+                    if let Some(members) = self.terms.term_objects(term_id)? {
+                        subjects |= members.as_ref();
+                    }
+                }
+                subjects.len()
+            }
+            None => self.holders(&Term::Tag(tag))?.len(),
+        })
+    }
+
+    /// Take `tag` off every object asserting it directly: a label, every value of a key, or
+    /// every edge of a predicate. Unchecked against constraints: the tag is going away.
+    fn strip_tag(&mut self, tag: TagId, modified_ns: i64) -> Result<Vec<OpKind>, EngineError> {
+        let mut ops = Vec::new();
+        let semantics = self.ontology.tags.get(&tag).map(|def| def.semantics.clone());
+        let mut terms = Vec::new();
+        match semantics {
+            Some(TagSemantics::Attribute { .. }) => {
+                for (value, _) in self.terms.values_of(tag)? {
+                    terms.extend(self.terms.term_id_of(tag, &value)?);
+                }
+            }
+            Some(TagSemantics::Predicate(_)) => terms.extend(self.terms.relations_of(tag)?.into_iter().map(|(term_id, _)| term_id)),
+            _ => {
+                for raw in &self.terms.tag_members(tag)? {
+                    let oid = ObjectId::from_u64(raw);
+                    if self.apply_remove_tag(oid, tag, modified_ns)? {
+                        ops.push(OpKind::RemoveTag { oid, tag });
+                    }
+                }
+            }
+        }
+        for term_id in terms {
+            let holders = self.terms.term_objects(term_id)?.map(std::borrow::Cow::into_owned).unwrap_or_default();
+            for raw in &holders {
+                let oid = ObjectId::from_u64(raw);
+                if self.apply_remove_term(oid, term_id, modified_ns)? {
+                    ops.push(OpKind::RemoveAttr { oid, term_id });
+                }
+            }
+        }
+        Ok(ops)
     }
 
     /// Everything `oid` asserts, for display: direct tags, the tags they

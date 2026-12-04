@@ -30,6 +30,16 @@ The core ontology declares the record fields (`size`, `created`, `modified`, `ch
 
 Affects [ONTOLOGY17](ontology-implementation-plan.md), [QUERY13](query-implementation-plan.md) (record fields in SQL) and the tests that count a fresh pool's tags.
 
+## ONTOLOGY-D14 — What a forced upgrade does to carried data
+
+ONTOLOGY-DESIGN "Upgrade" blocks removing a carried tag and changing a kept tag's kind, value type, collection flavour, `hierarchy` or `ngram`, and applies them with `--force`, the report carrying "object counts and migration plans". It does not say what `--force` does to the objects carrying such a tag, nor what a migration plan is. Options:
+
+- (a) **Forcing drops what no longer fits.** A forced removal takes the tag off every object, as `Purge` does; a forced kind or value-type change takes the tag's old assertions (the label, or every value of the key) off every object before the new declaration applies; leaving the ordered or ranked flavour drops the key's sequences and order slots, entering it starts them empty; a forced `hierarchy` or `ngram` change rebuilds the key's trie or gram postings and loses nothing. The migration plan is, per blocked change, the object count and the `mimir ontology migrate <tag> --to <tag>` command that moves those objects first.
+- (b) **As (a), but a value-type change converts values** that parse as the new type (`"42"` → 42, an integer → its text) and drops only the rest; the report counts both.
+- (c) **No data-losing force.** `--force` applies only the `hierarchy`/`ngram` rebuilds; removals and kind changes stay blocked until `migrate` has emptied the tag.
+
+Affects [ONTOLOGY8](ontology-implementation-plan.md) and ONTOLOGY-DESIGN "Upgrade".
+
 ## Future work
 
 - `extensible` tags: whether other modules may add rules under a tag (SPECIFICATION-DESIGN§4.1).

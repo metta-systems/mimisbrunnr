@@ -124,6 +124,10 @@ pub enum OntologyError {
     #[error("rule from `{from}` derives a value of single-valued key `{key}`")]
     RuleDerivesSingleValue { from: String, key: String },
 
+    /// Only a tag no installed module declares can be adopted.
+    #[error("`{0}` is declared by an installed module, not an orphan")]
+    NotAnOrphan(String),
+
     /// A name used as a relation predicate names another kind of tag.
     #[error("`{0}` is not a relation predicate")]
     NotAPredicate(String),

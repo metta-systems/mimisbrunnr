@@ -197,7 +197,7 @@ fn seed_root_pointer(
     Ok(())
 }
 use mimisbrunnr_cache::BlockCache;
-use mimisbrunnr_ontology::{CompiledModule, InstallResult, OntologyModule, OntologyState};
+use mimisbrunnr_ontology::{CompiledModule, InstallResult, OntologyModule, OntologyState, ScrubPolicy};
 use mimisbrunnr_pool::{DiskConfigEntry, PlacementRuleSet, PoolConfig, PoolManager, PoolStatus};
 use mimisbrunnr_storage::{
     BlockDevice, BlockRef, BucketAllocTable, DiskAddressing, FileBlockDevice, FreespaceLru,
@@ -1154,11 +1154,38 @@ impl DiskEngine {
         self.change_ontology(durability, |engine| engine.upgrade_ontology_module(module))
     }
 
-    /// Remove an installed ontology module, its changed records journaled together with
-    /// `durability`, and withdraw what its rules alone derived. Returns how many tags it
-    /// dropped.
-    pub fn remove_ontology_module(&mut self, module_id: &str, durability: Durability) -> Result<usize, EngineError> {
-        self.change_ontology(durability, |engine| engine.remove_ontology_module(module_id))
+    /// Remove an installed ontology module under scrub policy `policy`: its changed records
+    /// journaled together, then one removal per object the dropped tags leave; what its
+    /// rules alone derived is withdrawn. Returns the dropped tags.
+    pub fn remove_ontology_module(
+        &mut self,
+        module_id: &str,
+        policy: ScrubPolicy,
+        durability: Durability,
+    ) -> Result<Vec<TagId>, EngineError> {
+        let (dropped, ops) = self.change_ontology(durability, |engine| engine.remove_ontology_module(module_id, policy))?;
+        self.journal_removals(&ops, durability)?;
+        Ok(dropped)
+    }
+
+    /// Remove every orphan tag from every object and the ontology, journaled as
+    /// [`Self::remove_ontology_module`] journals. Returns the dropped tags.
+    pub fn scrub_orphans(&mut self, durability: Durability) -> Result<Vec<TagId>, EngineError> {
+        let (dropped, ops) = self.change_ontology(durability, Engine::scrub_orphans)?;
+        self.journal_removals(&ops, durability)?;
+        Ok(dropped)
+    }
+
+    /// Adopt orphan `tag` into installed module `module_id`, the changed records journaled.
+    pub fn adopt_orphan(&mut self, tag: TagId, module_id: &str, durability: Durability) -> Result<(), EngineError> {
+        self.change_ontology(durability, |engine| Ok(engine.ontology.adopt(tag, &module_id.to_owned())?))
+    }
+
+    fn journal_removals(&mut self, ops: &[OpKind], durability: Durability) -> Result<(), EngineError> {
+        for op in ops {
+            self.append_wal(op, durability)?;
+        }
+        Ok(())
     }
 
     /// Apply `change` to the ontology and journal its records in one jset; on failure

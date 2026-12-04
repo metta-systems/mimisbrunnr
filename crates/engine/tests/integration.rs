@@ -768,7 +768,7 @@ fn a_module_removal_before_a_crash_replays_as_deletes() {
     let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
     let (car, _) = install_car_vehicle(&mut de.engine);
     de.checkpoint().unwrap();
-    de.engine.ontology.scrub(&"core".to_string()).unwrap();
+    de.engine.ontology.scrub(&"core".to_string(), mimisbrunnr_ontology::ScrubPolicy::RemoveUnique).unwrap();
     de.create_object(SYNC).unwrap(); // journals the pending deletes first
     drop(de);
 
@@ -796,7 +796,7 @@ fn removing_the_newest_tags_and_reopening_never_lowers_the_tag_counter() {
         .find(|id| id.as_str() != mimisbrunnr_ontology::LOCAL_MODULE_ID)
         .unwrap()
         .clone();
-    de.engine.ontology.scrub(&module_id).unwrap();
+    de.engine.ontology.scrub(&module_id, mimisbrunnr_ontology::ScrubPolicy::RemoveUnique).unwrap();
     de.checkpoint().unwrap();
     drop(de);
 
@@ -2795,7 +2795,7 @@ fn removing_a_module_withdraws_what_its_rules_derived_before_and_after_reopen() 
     de.install_ontology_module(parse(&listening(1)).unwrap(), SYNC).unwrap();
     let objects = tag_listeners(&mut de.engine);
     de.checkpoint().unwrap();
-    de.remove_ontology_module("listening", SYNC).unwrap();
+    de.remove_ontology_module("listening", mimisbrunnr_ontology::ScrubPolicy::Preserve, SYNC).unwrap();
     let expect = |engine: &Engine| {
         assert_eq!(listening_terms(engine, objects.both), (false, false, false));
         assert_eq!(listening_terms(engine, objects.flac_only), (false, false, false));
@@ -2935,6 +2935,56 @@ fn installing_a_constraint_reports_existing_violators_without_changing_them() {
     for oid in &violators {
         assert!(engine.terms.has(lossless, *oid), "reported, not changed");
     }
+}
+
+// ----------------------------------------------------------------------
+// Scrub policies (ONTOLOGY-DESIGN "Removal and scrub policies")
+// ----------------------------------------------------------------------
+
+const MIXING: &str = "[module]\nid = \"mixing\"\nversion = \"1.0.0\"\nname = \"Mixing\"\n\n[[tags]]\nname = \"shared\"\n\n[[tags]]\nname = \"only-mixing\"\n\n[[tags]]\nname = \"bpm\"\nkind = \"attribute\"\nvalue_type = \"int\"\n";
+const DECKS: &str = "[module]\nid = \"decks\"\nversion = \"1.0.0\"\nname = \"Decks\"\n\n[[tags]]\nname = \"mixing:shared\"\n";
+
+/// Remove `mixing` under `policy` from a pool where one object carries all three of its
+/// tags and `decks` shares one; returns, after a reopen replaying the removal, whether the
+/// ontology still has `shared`, `only-mixing` and `bpm`, and whether the object still carries
+/// each.
+fn after_removal(policy: mimisbrunnr_ontology::ScrubPolicy) -> ([bool; 3], [bool; 3]) {
+    let tmp = TempDir::new().unwrap();
+    let (cfg, cfg_path) = small_pool(&tmp);
+    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    de.install_ontology_module(parse(MIXING).unwrap(), SYNC).unwrap();
+    de.install_ontology_module(parse(DECKS).unwrap(), SYNC).unwrap();
+    let ids = ["mixing:shared", "only-mixing", "bpm"].map(|name| de.engine.resolve_tag_name(name).unwrap());
+    let oid = de.create_object(SYNC).unwrap();
+    de.add_tag(oid, ids[0], SYNC).unwrap();
+    de.add_tag(oid, ids[1], SYNC).unwrap();
+    de.set_attr(oid, ids[2], Value::Int(128), SYNC).unwrap();
+    de.checkpoint().unwrap();
+    de.remove_ontology_module("mixing", policy, SYNC).unwrap();
+    drop(de);
+    let de = DiskEngine::open(&cfg_path).unwrap();
+    let entry = de.engine.forward_index.entry_of(oid).unwrap_or_default();
+    let carries = [entry.tags.contains(&ids[0]), entry.tags.contains(&ids[1]), !entry.terms.is_empty()];
+    (ids.map(|tag| de.engine.ontology.tags.contains_key(&tag)), carries)
+}
+
+#[test]
+fn preserve_keeps_the_tags_as_orphans_on_their_objects_after_reopen() {
+    assert_eq!(after_removal(mimisbrunnr_ontology::ScrubPolicy::Preserve), ([true; 3], [true; 3]));
+}
+
+#[test]
+fn remove_unique_drops_the_tags_no_other_module_declares_from_objects_and_ontology_after_reopen() {
+    assert_eq!(
+        after_removal(mimisbrunnr_ontology::ScrubPolicy::RemoveUnique),
+        ([true, false, false], [true, false, false]),
+        "the tag `decks` also declares survives"
+    );
+}
+
+#[test]
+fn purge_drops_every_tag_the_module_declares_after_reopen() {
+    assert_eq!(after_removal(mimisbrunnr_ontology::ScrubPolicy::Purge), ([false; 3], [false; 3]));
 }
 
 // ----------------------------------------------------------------------

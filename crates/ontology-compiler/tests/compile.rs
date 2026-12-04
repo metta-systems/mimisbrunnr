@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use mimisbrunnr_ontology::{BlockedChange, CompiledModule, OntologyError, OntologyState, module_tag_uid};
+use mimisbrunnr_ontology::{BlockedChange, CompiledModule, OntologyError, OntologyState, ScrubPolicy, module_tag_uid};
 use mimisbrunnr_ontology_compiler::{compile, parse};
 use mimisbrunnr_storage::FileBlockDevice;
 use mimisbrunnr_types::{Collection, KeyOptions, TagSemantics};
@@ -290,7 +290,7 @@ fn a_core_module_cannot_be_removed() {
     let mut state = OntologyState::new();
     let core = "[module]\nid = \"systems.metta.core\"\nversion = \"1\"\nname = \"core\"\ncore = true\n\n[[tags]]\nname = \"audio\"\n";
     state.install_compiled(compile(core).unwrap(), "system").unwrap();
-    let err = state.scrub(&"systems.metta.core".to_owned()).unwrap_err();
+    let err = state.scrub(&"systems.metta.core".to_owned(), ScrubPolicy::Preserve).unwrap_err();
     assert!(matches!(err, OntologyError::CoreModule(id) if id == "systems.metta.core"));
     assert!(state.names.contains_key("audio"), "nothing was removed");
 }
@@ -426,10 +426,10 @@ fn dependencies_gate_install_upgrade_and_removal() {
     assert_eq!(state.installed_modules["systems.metta.core"].version, "1.4.0");
     state.install_compiled(compile(&core("1.9.1")).unwrap(), "system").unwrap();
 
-    let err = state.scrub(&"systems.metta.core".to_owned()).unwrap_err();
+    let err = state.scrub(&"systems.metta.core".to_owned(), ScrubPolicy::Preserve).unwrap_err();
     assert!(matches!(&err, OntologyError::RequiredBy { dependents, .. } if dependents == &["systems.metta.music".to_owned()]), "{err}");
-    state.scrub(&"systems.metta.music".to_owned()).unwrap();
-    state.scrub(&"systems.metta.core".to_owned()).unwrap();
+    state.scrub(&"systems.metta.music".to_owned(), ScrubPolicy::Preserve).unwrap();
+    state.scrub(&"systems.metta.core".to_owned(), ScrubPolicy::Preserve).unwrap();
     assert!(state.installed_modules.is_empty());
 }
 
