@@ -121,7 +121,8 @@ Logical types live in `mimisbrunnr-types`; each on-disk wire struct lives in the
 | Concept | Crate |
 |---|---|
 | IDs (`ObjectId`, `TagId`, `NodeId`, `DiskId`, `SubscriptionId`, `ModuleId`), `Assertion`, `Value`, `Query`, tag definitions and storage policy types, disk and tier types, watch event types, `HybridTimestamp`, `ContentPresence`, object state enums, value CBOR codec | types |
-| Block headers and kinds, `BtreeNodeHeader`, run and page-run headers, key formats, superblock, root list, `BlockRef`, `BlobRef`, `NodePtr`, bucket allocation, `LoadedNode`, `JournalPin` | storage |
+| Block headers and kinds, `BtreeNodeHeader`, run and page-run headers, key formats, superblock, root list, `BlockRef`, `BlobRef`, `NodePtr`, bucket allocation, `LoadedNode`, `JournalPin`, `BlockDevice` and the in-memory `MemoryDevice` | storage |
+| `BlockCache`: the bounded cache of 4 KiB device blocks, itself a `BlockDevice` | cache |
 | Journal set header, entry header and flags, ops | wal |
 | `ObjectRecord`, content locator, object table and `ObjectRoots`, content map and chunk entries, replica and backpointer types | meta |
 | Term dictionary, term table, postings, forward index, sequences, chunk index | index |

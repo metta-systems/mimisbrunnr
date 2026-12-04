@@ -25,6 +25,7 @@ mod error;
 mod file_device;
 mod freespace;
 mod journal_pin;
+mod memory_device;
 mod node_ptr;
 pub mod page_region;
 mod pod;
@@ -57,6 +58,7 @@ pub use {
     journal_pin::JournalPin,
     error::StorageError,
     file_device::FileBlockDevice,
+    memory_device::MemoryDevice,
     freespace::{
         FREESPACE_LRU_REGION_SIZE, FreespaceLru, FreespaceLruKey,
     },

@@ -2093,12 +2093,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "mimisbrunnr-cache"
+version = "0.1.0"
+dependencies = [
+ "mimisbrunnr-storage",
+]
+
+[[package]]
 name = "mimisbrunnr-engine"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
  "ciborium",
  "log",
+ "mimisbrunnr-cache",
  "mimisbrunnr-index",
  "mimisbrunnr-journal",
  "mimisbrunnr-meta",

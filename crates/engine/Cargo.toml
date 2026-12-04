@@ -13,6 +13,7 @@ std = []
 [dependencies]
 mimisbrunnr-types = { workspace = true }
 mimisbrunnr-storage = { workspace = true }
+mimisbrunnr-cache = { workspace = true }
 mimisbrunnr-journal = { workspace = true }
 mimisbrunnr-meta = { workspace = true }
 mimisbrunnr-transform = { workspace = true }

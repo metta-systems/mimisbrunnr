@@ -1,0 +1,9 @@
+[package]
+name = "mimisbrunnr-cache"
+description = "Bounded LRU cache of 4 KiB device blocks behind the BlockDevice interface"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mimisbrunnr-storage = { workspace = true }

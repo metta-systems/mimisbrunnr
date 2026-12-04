@@ -38,7 +38,7 @@ Independent of each other unless an order is given.
 
 ### 3. Live tree machinery
 
-1. [ENGINE14](engine-implementation-plan.md) — block cache and reads through nodes (after ENGINE-D4).
+1. [ENGINE14](engine-implementation-plan.md) — block cache and reads through nodes .
 2. [ENGINE13](engine-implementation-plan.md) — step-driven engine.
 
 ### 4. Copy-on-write allocation

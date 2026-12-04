@@ -2319,3 +2319,21 @@ fn rootpointer_survives_open_cycle() {
     // path went through the RootPointer slot.
     assert!(de2.engine.resolve_tag_name("color").is_some());
 }
+
+#[test]
+fn a_reopened_pool_reads_its_disk_through_the_bounded_block_cache() {
+    let tmp = TempDir::new().unwrap();
+    let (cfg, cfg_path) = small_pool(&tmp);
+    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let color = de.engine.register_tag("color");
+    let oid = de.create_object(SYNC).unwrap();
+    de.add_tag(oid, color, SYNC).unwrap();
+    de.checkpoint().unwrap();
+    drop(de);
+
+    let de = DiskEngine::open(&cfg_path).unwrap();
+    let stats = de.primary_device.stats();
+    assert!(stats.misses > 0, "the mount read the disk through the cache");
+    assert!(stats.resident_blocks <= de.primary_device.budget_blocks());
+    assert!(de.engine.query_full(&Query::HasTag(color)).unwrap().contains(&oid));
+}

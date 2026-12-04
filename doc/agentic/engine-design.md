@@ -283,7 +283,17 @@ lock in *shared* mode while building new runs. **Reads** see the in-memory state
 as of the last completed mutation and are never blocked on either lock domain. On a
 single-threaded embedder (the device) the locks are uncontended by construction.
 
-### 2.1 Inode identity for FUSE
+### 2.1 Block cache
+
+The `BTreeNodeCache` is two parts. The `LoadedNode`s — a node's header, run indexes and pending entries — belong to the trees that own them; a node pinned by the journal holds its pending entries itself and is never evicted. The clean blocks are a `BlockCache` in the crate `mimisbrunnr-cache`, with a `BlockDevice` interface and no knowledge of trees: it wraps a device, is itself a `BlockDevice`, and the engine is one of its clients; other Metta components that cache device blocks use the same crate.
+
+- **Unit.** A 4 KiB block, aligned on the device. A read is served block by block; a missed block is read from the device and inserted.
+- **Writes.** Write-through: the device is written first, then every cached block the write overlaps is updated in place. A block absent from the cache is not inserted by a write.
+- **Replacement.** LRU over blocks, bounded by a block budget the embedder sets. Inner nodes, run index blocks and the hot containers they lead to are re-read often and stay resident; a cold scan evicts only what it brought in after the hot set.
+- **Alternatives weighed.** The bcachefs node cache keeps whole nodes (256 KiB) as the unit, which wastes memory on a device when one container of a node is hot; the Linux page cache and folios are the same block-unit design inside a kernel; 2Q, ARC, CLOCK-Pro and S3-FIFO resist scans better than LRU at the cost of ghost lists or extra queues; LeanStore and Umbra swizzle pointers into variable-size pages, which needs pages owned by the cache and readers that cooperate with eviction, at odds with readers that borrow decoded containers. LRU is the baseline; a scan-resistant policy replaces it behind the same interface when measurements call for it.
+- **In memory.** A pool held only in memory runs over a `MemoryDevice` through the same cache and read path.
+
+### 2.2 Inode identity for FUSE
 
 The FUSE bridge (`TagVfs`) does **not** use object IDs as inodes — it allocates 64-bit inodes
 lazily as paths are traversed (a `BTreeMap<TagSet, u64>` and `BTreeMap<u64, TagVfsEntry>`). Inodes

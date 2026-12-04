@@ -196,6 +196,7 @@ fn seed_root_pointer(
     // until later phases populate them.
     Ok(())
 }
+use mimisbrunnr_cache::BlockCache;
 use mimisbrunnr_ontology::{CompiledModule, InstallResult, OntologyModule, OntologyState};
 use mimisbrunnr_pool::{DiskConfigEntry, PlacementRuleSet, PoolConfig, PoolManager, PoolStatus};
 use mimisbrunnr_storage::{
@@ -215,6 +216,16 @@ use crate::{
     engine::BlobWriteResult,
     wal_proj::{project_op, replay_wal_op},
 };
+
+/// The primary disk seen through the block cache.
+pub type PrimaryDevice = BlockCache<Arc<FileBlockDevice>>;
+
+/// Blocks the host's cache holds by default: 64 MiB.
+pub const HOST_CACHE_BLOCKS: usize = 16 * 1024;
+
+fn cached(device: Arc<FileBlockDevice>) -> Arc<PrimaryDevice> {
+    Arc::new(BlockCache::new(device, HOST_CACHE_BLOCKS))
+}
 
 /// Magic prefix for the index-zone CBOR blob; lets us tell a fresh
 /// (all-zero) zone from a corrupted payload.
@@ -242,7 +253,8 @@ pub struct DiskEngine {
     /// only the metadata round-trips through the pool.
     pub blobs: HashMap<u64, Vec<u8>>,
     pub pool: PoolManager,
-    pub primary_device: Arc<FileBlockDevice>,
+    /// The primary disk read through the block cache (ENGINE-DESIGN§2.1).
+    pub primary_device: Arc<PrimaryDevice>,
     pub superblock: Superblock,
     pub wal: Wal,
     pub config: PoolConfig,
@@ -286,13 +298,12 @@ impl DiskEngine {
             .primary()
             .ok_or(EngineError::Pool(mimisbrunnr_pool::PoolError::EmptyPool))?
             .id;
-        let primary_dev = pool
-            .runtime(primary_id)
-            .ok_or(EngineError::Pool(
-                mimisbrunnr_pool::PoolError::DiskNotFound(primary_id),
-            ))?
-            .device
-            .clone();
+        let primary_dev = cached(
+            pool.runtime(primary_id)
+                .ok_or(EngineError::Pool(mimisbrunnr_pool::PoolError::DiskNotFound(primary_id)))?
+                .device
+                .clone(),
+        );
 
         // 3. Read the superblock written by `PoolManager::create`.
         let mut superblock = Superblock::open(primary_dev.as_ref())?;
@@ -355,13 +366,12 @@ impl DiskEngine {
             .primary()
             .ok_or(EngineError::Pool(mimisbrunnr_pool::PoolError::EmptyPool))?
             .id;
-        let primary_dev = pool
-            .runtime(primary_id)
-            .ok_or(EngineError::Pool(
-                mimisbrunnr_pool::PoolError::DiskNotFound(primary_id),
-            ))?
-            .device
-            .clone();
+        let primary_dev = cached(
+            pool.runtime(primary_id)
+                .ok_or(EngineError::Pool(mimisbrunnr_pool::PoolError::DiskNotFound(primary_id)))?
+                .device
+                .clone(),
+        );
 
         let superblock = Superblock::open(primary_dev.as_ref())?;
         let wal = Wal::open(
@@ -449,8 +459,7 @@ impl DiskEngine {
             .ok_or(EngineError::Pool(
                 mimisbrunnr_pool::PoolError::DiskNotFound(primary_id),
             ))?;
-        let primary_dev: Arc<FileBlockDevice> =
-            Arc::new(FileBlockDevice::open_read_only(&primary_entry.path)?);
+        let primary_dev = cached(Arc::new(FileBlockDevice::open_read_only(&primary_entry.path)?));
 
         let superblock = Superblock::open(primary_dev.as_ref())?;
         let wal = Wal::open_read_only(
@@ -830,6 +839,8 @@ impl DiskEngine {
             return Err(EngineError::ReadOnly);
         }
         let id = self.pool.add_disk(entry)?;
+        // The pool wrote its state around the cache.
+        self.primary_device.clear();
         // Keep the in-engine `config` mirror in sync, then let the pool
         // manager persist its authoritative copy.
         self.config = self.pool.config().clone();
@@ -842,6 +853,8 @@ impl DiskEngine {
             return Err(EngineError::ReadOnly);
         }
         self.pool.remove_disk(id)?;
+        // The pool wrote its state around the cache.
+        self.primary_device.clear();
         self.config = self.pool.config().clone();
         self.pool.save_config(&self.config_path)?;
         Ok(())

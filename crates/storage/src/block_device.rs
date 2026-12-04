@@ -27,3 +27,26 @@ pub trait BlockDevice: Send + Sync {
         Ok(false)
     }
 }
+
+/// A shared device is the device.
+impl<D: BlockDevice + ?Sized> BlockDevice for std::sync::Arc<D> {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), StorageError> {
+        (**self).read_at(offset, buf)
+    }
+
+    fn write_at(&self, offset: u64, buf: &[u8]) -> Result<(), StorageError> {
+        (**self).write_at(offset, buf)
+    }
+
+    fn capacity(&self) -> u64 {
+        (**self).capacity()
+    }
+
+    fn sync(&self) -> Result<(), StorageError> {
+        (**self).sync()
+    }
+
+    fn write_through(&self, offset: u64, buf: &[u8]) -> Result<bool, StorageError> {
+        (**self).write_through(offset, buf)
+    }
+}
