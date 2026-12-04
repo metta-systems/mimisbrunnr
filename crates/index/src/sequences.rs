@@ -101,10 +101,15 @@ impl SequenceIndex {
     /// Members of `term_id` in order, with their orders.
     pub fn members(&mut self, term_id: u64) -> Vec<(u64, ObjectId)> {
         self.scans += 1;
+        self.sequence(term_id).collect()
+    }
+
+    /// Members of `term_id` in order, with their orders, for queries; the scan count
+    /// tracks the write path only.
+    pub fn sequence(&self, term_id: u64) -> impl Iterator<Item = (u64, ObjectId)> + '_ {
         self.keys
             .range((term_id, 0, 0)..=(term_id, u64::MAX, u64::MAX))
             .map(|(_, order, oid)| (*order, ObjectId::from_u64(*oid)))
-            .collect()
     }
 
     /// The order after the last member of `term_id`: its order plus 2²⁰.

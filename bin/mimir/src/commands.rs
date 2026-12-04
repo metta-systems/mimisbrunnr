@@ -243,7 +243,9 @@ pub fn run_query_sql<W: Write>(
         &engine.engine.ontology,
     );
     let records = |oid: mimisbrunnr::types::ObjectId| record_fields(&engine.engine, oid);
-    let sql_engine = SqlEngine::new(executor, &engine.engine.ontology).with_records(&records);
+    let sql_engine = SqlEngine::new(executor, &engine.engine.ontology)
+        .with_records(&records)
+        .with_sequences(&engine.engine.sequences);
     match sql_engine.execute(sql)? {
         SqlOutput::Rows(rows) => {
             for oid in &rows {

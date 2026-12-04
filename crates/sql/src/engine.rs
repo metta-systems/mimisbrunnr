@@ -1,6 +1,7 @@
 //! [`SqlEngine`] — user-facing driver tying parse → plan → execute → format.
 
 use log::trace;
+use mimisbrunnr_index::SequenceIndex;
 use mimisbrunnr_ontology::OntologyState;
 use mimisbrunnr_query::QueryExecutor;
 use mimisbrunnr_types::{CmpOp, ObjectId};
@@ -8,7 +9,7 @@ use mimisbrunnr_types::{CmpOp, ObjectId};
 use crate::{
     error::SqlError,
     parser::SqlParser,
-    planner::{Aggregate, FieldFilter, PlannedQuery, Projection, RecordField, SqlPlanner},
+    planner::{Aggregate, FieldFilter, PlannedQuery, Projection, RecordField, SequenceOrder, SqlPlanner},
 };
 
 /// Result of executing a SQL statement.
@@ -86,12 +87,40 @@ pub struct SqlEngine<'a> {
     pub ontology: &'a OntologyState,
     /// Record fields, for record-field columns and filters.
     records: Option<RecordReader<'a>>,
+    /// Collections' sequences, for `ORDER BY sequence(...)`.
+    sequences: Option<&'a SequenceIndex>,
 }
 
 impl<'a> SqlEngine<'a> {
     /// Convenience constructor.
     pub fn new(executor: QueryExecutor<'a>, ontology: &'a OntologyState) -> Self {
-        Self { executor, ontology, records: None }
+        Self { executor, ontology, records: None, sequences: None }
+    }
+
+    /// Order by collections through `sequences`.
+    pub fn with_sequences(mut self, sequences: &'a SequenceIndex) -> Self {
+        self.sequences = Some(sequences);
+        self
+    }
+
+    /// `ids` (ascending) with the collection's members first in sequence order — reversed
+    /// for `DESC` — and the rest after them in id order.
+    fn ordered(&self, ids: Vec<ObjectId>, order: &SequenceOrder) -> Result<Vec<ObjectId>, SqlError> {
+        let sequences = self.sequences.ok_or_else(|| SqlError::Unsupported("ORDER BY sequence(...) without the sequences".into()))?;
+        let term_id = match &order.value {
+            Some(value) => self.executor.terms.term_id_of(order.tag, value),
+            None => Some(u64::from(order.tag.raw())),
+        };
+        let result: std::collections::BTreeSet<ObjectId> = ids.iter().copied().collect();
+        let mut members: Vec<ObjectId> = term_id
+            .map(|term_id| sequences.sequence(term_id).map(|(_, oid)| oid).filter(|oid| result.contains(oid)).collect())
+            .unwrap_or_default();
+        if order.descending {
+            members.reverse();
+        }
+        let in_collection: std::collections::BTreeSet<ObjectId> = members.iter().copied().collect();
+        members.extend(ids.into_iter().filter(|oid| !in_collection.contains(oid)));
+        Ok(members)
     }
 
     /// Read record-field columns and filters through `records`.
@@ -145,8 +174,11 @@ impl<'a> SqlEngine<'a> {
                 Ok(SqlOutput::Count(card))
             }
             Aggregate::None => {
-                let page = self
-                    .filtered(planned)?
+                let mut ids = self.filtered(planned)?;
+                if let Some(order) = &planned.order {
+                    ids = self.ordered(ids, order)?;
+                }
+                let page = ids
                     .into_iter()
                     .skip(planned.offset.unwrap_or(0))
                     .take(planned.limit.unwrap_or(usize::MAX));
@@ -170,7 +202,7 @@ impl<'a> SqlEngine<'a> {
 
 #[cfg(test)]
 mod tests {
-    use mimisbrunnr_index::{ForwardIndex, TermIndex};
+    use mimisbrunnr_index::{ForwardIndex, SequenceIndex, TermIndex};
     use mimisbrunnr_ontology::{OntologyModule, OntologyState};
     use mimisbrunnr_query::QueryExecutor;
     use mimisbrunnr_types::{ObjectId, TagDefinition, TagId, TagSemantics, Value};
@@ -337,6 +369,75 @@ mod tests {
             Err(SqlError::Unsupported(_))
         ));
         assert!(matches!(f.engine().execute("SELECT id FROM objects"), Err(SqlError::Unsupported(_))), "no record reader");
+    }
+
+    const COLLECTIONS: &str = r#"
+[module]
+id = "collections"
+version = "1.0.0"
+name = "Collections"
+
+[[tags]]
+name = "playlist"
+kind = "attribute"
+value_type = "text"
+collection = "ordered"
+
+[[tags]]
+name = "queue"
+kind = "label"
+collection = "ordered"
+
+[[tags]]
+name = "song"
+kind = "label"
+"#;
+
+    fn locals_of(out: SqlOutput) -> Vec<u64> {
+        let SqlOutput::Rows(ids) = out else { panic!("expected Rows, got {out:?}") };
+        ids.iter().map(|o| o.local_seq()).collect()
+    }
+
+    #[test]
+    fn order_by_sequence_walks_a_collection_in_its_order() {
+        let mut ont = OntologyState::new();
+        ont.install(OntologyModule::from_toml(COLLECTIONS).unwrap()).unwrap();
+        let (playlist, queue, song) = (ont.names["playlist"], ont.names["queue"], ont.names["song"]);
+        let mut terms = TermIndex::new();
+        let mut sequences = SequenceIndex::new();
+        let workout = Value::Text("workout".into());
+        let term = terms.intern(playlist, &workout).unwrap();
+        for (order, local) in [(10, 3u64), (20, 1), (30, 4), (40, 2)] {
+            terms.add_posting(term, oid(local)).unwrap();
+            sequences.insert(term, order, oid(local));
+        }
+        for local in [1u64, 2, 5] {
+            terms.add_tag_member(song, oid(local));
+        }
+        for (order, local) in [(1, 5u64), (2, 2)] {
+            terms.add_tag_member(queue, oid(local));
+            sequences.insert(u64::from(queue.raw()), order, oid(local));
+        }
+        let forward = ForwardIndex::new();
+        let engine = SqlEngine::new(QueryExecutor::new(&terms, &forward, &ont), &ont).with_sequences(&sequences);
+        let run = |sql: &str| engine.execute(sql);
+
+        let playlist_order = "SELECT * FROM objects WHERE playlist = 'workout' ORDER BY sequence(playlist, 'workout')";
+        assert_eq!(locals_of(run(playlist_order).unwrap()), [3, 1, 4, 2]);
+        assert_eq!(locals_of(run(&format!("{playlist_order} DESC")).unwrap()), [2, 4, 1, 3]);
+        assert_eq!(locals_of(run(&format!("{playlist_order} LIMIT 2 OFFSET 1")).unwrap()), [1, 4]);
+        // Songs outside the queue follow its members in id order.
+        assert_eq!(locals_of(run("SELECT * FROM objects WHERE tag = 'song' ORDER BY sequence(queue)").unwrap()), [5, 2, 1]);
+
+        for refused in [
+            "SELECT * FROM objects ORDER BY sequence(song)",
+            "SELECT * FROM objects ORDER BY sequence(playlist)",
+            "SELECT * FROM objects ORDER BY sequence(queue, 'x')",
+            "SELECT * FROM objects ORDER BY sequence(queue), sequence(queue)",
+            "SELECT * FROM objects ORDER BY playlist",
+        ] {
+            assert!(matches!(run(refused), Err(SqlError::Unsupported(_))), "{refused}");
+        }
     }
 
     #[test]

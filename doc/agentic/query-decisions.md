@@ -12,12 +12,11 @@ The SQL dialect is user-visible surface. Proposed capabilities, each to be spell
 
 - relation traversal from a selected set (`JOIN RELATION 'derived-from' ON subject` was one proposal), forward and reverse;
 - transitive closure over predicates (`CLOSURE OF <start> OVER 'derived-from', 'links', 'bundles'`, or `WITH RECURSIVE` mapped onto closure);
-- collection membership in sequence order (`IN COLLECTION playlist = 'workout' ORDER BY POSITION`);
 - faceting (`SELECT tag, COUNT(*) FROM TAGS OF (<select>) ORDER BY 2 DESC LIMIT 20`);
 - a streaming subscription (`SUBSCRIBE TO <select> ON CHANGE content, created, deleted WITH DEBOUNCE 200ms`), which would register a subscription ([subscriptions-design.md](subscriptions-design.md));
 - `EXPLAIN` as SQL, alongside `--explain`.
 
-Keyword forms need a custom `sqlparser` dialect. Blocks [QUERY10](query-implementation-plan.md); shapes [QUERY5](query-implementation-plan.md).
+Keyword forms need a custom `sqlparser` dialect. Blocks [QUERY10](query-implementation-plan.md).
 
 ## QUERY-D3 — Projecting multi-valued attributes
 

@@ -104,6 +104,17 @@ pub struct PlannedQuery {
     pub projection: Projection,
     /// Record-field comparisons from the `WHERE` clause's top-level `AND`.
     pub field_filters: Vec<FieldFilter>,
+    /// `ORDER BY sequence(...)`: collection order.
+    pub order: Option<SequenceOrder>,
+}
+
+/// The collection whose sequence orders the result: the label `tag`, or the term
+/// `tag = value` of an ordered or ranked key.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SequenceOrder {
+    pub tag: TagId,
+    pub value: Option<Value>,
+    pub descending: bool,
 }
 
 /// Translates a SQL `SELECT` AST into a [`PlannedQuery`].
@@ -134,11 +145,7 @@ fn plan_query(
     if query.fetch.is_some() {
         return Err(SqlError::Unsupported("FETCH clause".into()));
     }
-    if query.order_by.is_some() {
-        return Err(SqlError::Unsupported(
-            "ORDER BY (TODO: requires OrderedCollection plumbing)".into(),
-        ));
-    }
+    let order = query.order_by.as_ref().map(|order_by| plan_order(order_by, ontology)).transpose()?;
 
     let select = match query.body.as_ref() {
         sp::SetExpr::Select(s) => s.as_ref(),
@@ -183,7 +190,57 @@ fn plan_query(
         aggregate,
         projection,
         field_filters,
+        order,
     })
+}
+
+/// `ORDER BY sequence(key, 'value')` or `sequence(label)`, ascending or descending
+/// (QUERY-DESIGN "Post-operations"). TODO(QUERY9): ordering by an attribute's values.
+fn plan_order(order_by: &sp::OrderBy, ontology: &OntologyState) -> Result<SequenceOrder, SqlError> {
+    let unsupported = |what: String| SqlError::Unsupported(format!("ORDER BY {what} (only one `sequence(...)` is supported)"));
+    let sp::OrderByKind::Expressions(exprs) = &order_by.kind else {
+        return Err(unsupported("ALL".into()));
+    };
+    let [order_expr] = exprs.as_slice() else {
+        return Err(unsupported(format!("{} expressions", exprs.len())));
+    };
+    let sp::Expr::Function(func) = &order_expr.expr else {
+        return Err(unsupported(order_expr.expr.to_string()));
+    };
+    if !func.name.to_string().eq_ignore_ascii_case("sequence") {
+        return Err(unsupported(func.name.to_string()));
+    }
+    let sp::FunctionArguments::List(arg_list) = &func.args else {
+        return Err(unsupported(func.to_string()));
+    };
+    let (name, value) = match arg_list.args.as_slice() {
+        [name] => (function_arg_name(name)?, None),
+        [name, value] => {
+            let sp::FunctionArg::Unnamed(sp::FunctionArgExpr::Expr(value)) = value else {
+                return Err(unsupported(func.to_string()));
+            };
+            (function_arg_name(name)?, Some(expr_to_value(value)?))
+        }
+        _ => return Err(unsupported(func.to_string())),
+    };
+    let tag = resolve_tag(&name, ontology)?;
+    let def = &ontology.tags[&tag];
+    let is_key = matches!(def.semantics, mimisbrunnr_types::TagSemantics::Attribute { .. });
+    if !def.collection.is_sequenced() || is_key != value.is_some() {
+        return Err(SqlError::Unsupported(format!(
+            "sequence({}) names no ordered or ranked collection",
+            arg_list.args.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
+        )));
+    }
+    Ok(SequenceOrder { tag, value, descending: order_expr.options.asc == Some(false) })
+}
+
+/// A function argument naming a tag: a bare identifier or a string.
+fn function_arg_name(arg: &sp::FunctionArg) -> Result<String, SqlError> {
+    match arg {
+        sp::FunctionArg::Unnamed(sp::FunctionArgExpr::Expr(expr)) => identifier_name(expr).or_else(|_| literal_text(expr)),
+        other => Err(SqlError::Unsupported(format!("function argument: {other}"))),
+    }
 }
 
 /// Every object: `Not(Or([]))` evaluates to the executor's universe (an empty `Or`

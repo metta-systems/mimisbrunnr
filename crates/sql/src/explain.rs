@@ -26,6 +26,11 @@ fn format_plan(sql: &str, planned: &PlannedQuery) -> String {
         projection_str(&planned.projection),
         aggregate_str(planned.aggregate)
     ));
+    if let Some(order) = &planned.order {
+        let value = order.value.as_ref().map(|value| format!(", {value:?}")).unwrap_or_default();
+        let direction = if order.descending { " DESC" } else { "" };
+        out.push_str(&format!("Order: sequence({}{value}){direction}\n", order.tag.raw()));
+    }
     for filter in &planned.field_filters {
         out.push_str(&format!("Filter: {} {:?} {}\n", filter.field.name(), filter.op, filter.value));
     }
