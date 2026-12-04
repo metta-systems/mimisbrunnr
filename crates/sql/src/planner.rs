@@ -977,7 +977,7 @@ mod tests {
     fn like_on_a_hierarchical_key_ending_in_the_separator_is_under() {
         let mut ont = OntologyState::new();
         let source = "[module]\nid = \"m\"\nversion = \"1\"\nname = \"m\"\n\n[[tags]]\nname = \"unix_path\"\nkind = \"attribute\"\nvalue_type = \"text\"\nhierarchy = \"/\"\n";
-        ont.install(mimisbrunnr_ontology::OntologyModule::from_toml(source).unwrap()).unwrap();
+        ont.install(mimisbrunnr_ontology_compiler::parse(source).unwrap()).unwrap();
         let key = ont.names["unix_path"];
         let p = plan("SELECT * FROM objects WHERE unix_path LIKE '/usr/lib/%'", &ont).unwrap();
         assert_eq!(p.query, Query::Under { key, path: Value::Text("/usr/lib".into()) });

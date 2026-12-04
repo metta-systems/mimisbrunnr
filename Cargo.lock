@@ -2069,6 +2069,7 @@ dependencies = [
  "env_logger",
  "log",
  "mimisbrunnr",
+ "mimisbrunnr-ontology-compiler",
  "tempfile",
 ]
 
@@ -2102,6 +2103,7 @@ dependencies = [
  "mimisbrunnr-journal",
  "mimisbrunnr-meta",
  "mimisbrunnr-ontology",
+ "mimisbrunnr-ontology-compiler",
  "mimisbrunnr-pool",
  "mimisbrunnr-query",
  "mimisbrunnr-storage",
@@ -2185,6 +2187,17 @@ dependencies = [
  "serde",
  "tempfile",
  "thiserror 2.0.18",
+]
+
+[[package]]
+name = "mimisbrunnr-ontology-compiler"
+version = "0.1.0"
+dependencies = [
+ "mimisbrunnr-ontology",
+ "mimisbrunnr-storage",
+ "mimisbrunnr-types",
+ "serde",
+ "tempfile",
  "toml",
 ]
 
@@ -2223,6 +2236,7 @@ dependencies = [
  "log",
  "mimisbrunnr-index",
  "mimisbrunnr-ontology",
+ "mimisbrunnr-ontology-compiler",
  "mimisbrunnr-query",
  "mimisbrunnr-types",
  "sqlparser",
@@ -2905,6 +2919,7 @@ dependencies = [
  "env_logger",
  "log",
  "mimisbrunnr",
+ "mimisbrunnr-ontology-compiler",
  "rand",
  "rand_distr",
  "serde",

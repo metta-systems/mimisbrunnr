@@ -413,7 +413,7 @@ kind = "label"
     #[test]
     fn order_by_sequence_walks_a_collection_in_its_order() {
         let mut ont = OntologyState::new();
-        ont.install(OntologyModule::from_toml(COLLECTIONS).unwrap()).unwrap();
+        ont.install(mimisbrunnr_ontology_compiler::parse(COLLECTIONS).unwrap()).unwrap();
         let (playlist, queue, song) = (ont.names["playlist"], ont.names["queue"], ont.names["song"]);
         let mut terms = TermIndex::new();
         let mut sequences = SequenceIndex::new();

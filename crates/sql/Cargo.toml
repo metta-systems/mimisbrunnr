@@ -13,3 +13,6 @@ mimisbrunnr-types = { workspace = true }
 log = { workspace = true }
 sqlparser = { workspace = true }
 thiserror = { workspace = true }
+
+[dev-dependencies]
+mimisbrunnr-ontology-compiler = { workspace = true }

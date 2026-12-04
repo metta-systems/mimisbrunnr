@@ -29,5 +29,6 @@ thiserror = { workspace = true }
 log = { workspace = true }
 
 [dev-dependencies]
+mimisbrunnr-ontology-compiler = { workspace = true }
 bytemuck = { workspace = true }
 tempfile = { workspace = true }

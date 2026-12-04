@@ -11,6 +11,7 @@ use mimisbrunnr_engine::{
 
 const SYNC: Durability = Durability::Sync;
 use mimisbrunnr_ontology::{OntologyModule, TagDefinition, TagSemantics};
+use mimisbrunnr_ontology_compiler::parse;
 use mimisbrunnr_pool::{DiskConfigEntry, PoolConfig};
 use mimisbrunnr_types::{
     Assertion, ChangeInterest, MediaType, ObjectId, Query, StorageTier, TagId, TagOrigin, Value,
@@ -1034,7 +1035,7 @@ hierarchy = "/"
 "#;
 
 fn install_collections(engine: &mut Engine) {
-    engine.install_ontology_module(OntologyModule::from_toml(COLLECTIONS).unwrap()).unwrap();
+    engine.install_ontology_module(parse(COLLECTIONS).unwrap()).unwrap();
 }
 
 #[test]
@@ -1042,7 +1043,7 @@ fn a_1000_member_playlist_keeps_its_order_through_inserts_a_renumber_and_reopen(
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
     let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
-    de.install_ontology_module(OntologyModule::from_toml(COLLECTIONS).unwrap(), SYNC).unwrap();
+    de.install_ontology_module(parse(COLLECTIONS).unwrap(), SYNC).unwrap();
     let playlist = de.engine.resolve_tag_name("playlist").unwrap();
     let workout = Value::Text("workout".into());
     let mut expected = Vec::new();
@@ -1110,7 +1111,7 @@ fn setting_a_single_valued_key_replaces_its_value_before_and_after_replay() {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
     let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
-    de.install_ontology_module(OntologyModule::from_toml(COLLECTIONS).unwrap(), SYNC).unwrap();
+    de.install_ontology_module(parse(COLLECTIONS).unwrap(), SYNC).unwrap();
     let build_state = de.engine.resolve_tag_name("build-state").unwrap();
     let (current, stale) = (Value::Text("current".into()), Value::Text("stale".into()));
     let oid = de.create_object(SYNC).unwrap();
@@ -1144,7 +1145,7 @@ fn a_hierarchical_key_installs_and_its_separator_round_trips_through_reopen() {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
     let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
-    de.install_ontology_module(OntologyModule::from_toml(COLLECTIONS).unwrap(), SYNC).unwrap();
+    de.install_ontology_module(parse(COLLECTIONS).unwrap(), SYNC).unwrap();
     de.checkpoint().unwrap();
     drop(de);
     let de = DiskEngine::open(&cfg_path).unwrap();
@@ -1159,7 +1160,7 @@ fn moving_one_object_from_a_b_to_c_b_changes_only_its_leaf_and_roll_ups_follow_t
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
     let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
-    de.install_ontology_module(OntologyModule::from_toml(COLLECTIONS).unwrap(), SYNC).unwrap();
+    de.install_ontology_module(parse(COLLECTIONS).unwrap(), SYNC).unwrap();
     let location = de.engine.resolve_tag_name("location").unwrap();
     let text = |path: &str| Value::Text(path.into());
     let (moved, stays) = (de.create_object(SYNC).unwrap(), de.create_object(SYNC).unwrap());
@@ -1214,7 +1215,7 @@ fn declaring_an_existing_key_single_reports_objects_holding_several_values_and_c
     let (cfg, cfg_path) = small_pool(&tmp);
     let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
     let multi = COLLECTIONS.replace("single = true\n", "");
-    de.install_ontology_module(OntologyModule::from_toml(&multi).unwrap(), SYNC).unwrap();
+    de.install_ontology_module(parse(&multi).unwrap(), SYNC).unwrap();
     let build_state = de.engine.resolve_tag_name("build-state").unwrap();
     let (both, one) = (de.create_object(SYNC).unwrap(), de.create_object(SYNC).unwrap());
     for value in ["current", "stale"] {
@@ -1223,13 +1224,13 @@ fn declaring_an_existing_key_single_reports_objects_holding_several_values_and_c
     de.set_attr(one, build_state, Value::Text("current".into()), SYNC).unwrap();
     let assertions = de.engine.assertions_of(both);
 
-    let err = de.upgrade_ontology_module(OntologyModule::from_toml(COLLECTIONS).unwrap(), SYNC).unwrap_err();
+    let err = de.upgrade_ontology_module(parse(COLLECTIONS).unwrap(), SYNC).unwrap_err();
     assert!(matches!(&err, EngineError::SeveralValues { key, objects } if *key == build_state && objects == &vec![both]));
     assert!(!de.engine.ontology.tags[&build_state].key_options.single, "the key stays multi-valued");
     assert_eq!(de.engine.assertions_of(both), assertions, "no value was dropped");
 
     de.remove_attr(both, build_state, &Value::Text("stale".into()), SYNC).unwrap();
-    de.upgrade_ontology_module(OntologyModule::from_toml(COLLECTIONS).unwrap(), SYNC).unwrap();
+    de.upgrade_ontology_module(parse(COLLECTIONS).unwrap(), SYNC).unwrap();
     drop(de);
     let de = DiskEngine::open(&cfg_path).unwrap();
     assert!(de.engine.ontology.tags[&build_state].key_options.single, "the upgrade is journaled");
@@ -1828,26 +1829,18 @@ fn forty_bytes_are_stored_inline_and_forty_one_move_out_of_the_record() {
     assert_eq!(de.read_blob(oid).unwrap().as_deref(), Some(&larger[..]));
 }
 
-const ENCRYPTING: &str = r#"
-[module]
-id = "secrets"
-version = "1.0.0"
-name = "Secrets"
-
-[[tags]]
-name = "secret"
-kind = "label"
-storage = { encryption = "xts" }
-"#;
-
-/// In memory only: a tag record cannot persist an encryption policy yet (TODO(ENCRYPTION6)),
-/// so the disk engine's write and tag paths are exercised end to end there.
+/// In memory only: a tag record cannot hold an encryption policy yet (TODO(ENCRYPTION6)), so
+/// the policy is set on the installed tag, and the disk engine's write and tag paths are
+/// exercised end to end there.
 #[test]
 fn an_encrypting_policy_keeps_content_out_of_the_record_and_moves_inline_content_out() {
     use mimisbrunnr_meta::ContentKind;
     let mut e = Engine::new(1);
-    e.install_ontology_module(OntologyModule::from_toml(ENCRYPTING).unwrap()).unwrap();
+    let secrets = "[module]\nid = \"secrets\"\nversion = \"1.0.0\"\nname = \"Secrets\"\n\n[[tags]]\nname = \"secret\"\n";
+    e.install_ontology_module(parse(secrets).unwrap()).unwrap();
     let secret = e.resolve_tag_name("secret").unwrap();
+    e.ontology.tags.get_mut(&secret).unwrap().storage =
+        Some(mimisbrunnr_types::StoragePolicy { encryption: Some(mimisbrunnr_types::EncryptionMode::Xts), ..Default::default() });
     let oid = e.create_object();
     let content = [0x30u8; 30];
     e.write_inline(oid, &content).unwrap();

@@ -98,31 +98,61 @@ pub enum CompressionRecord {
     Lz4,
 }
 
+/// How a record names a tag: by local `TagId` (a `u32`) in the ontology tree, by its
+/// `TagUid` (a [`Uid`]) in a compiled module (ONTOLOGY-DESIGN§1).
+pub trait TagRef: Copy + PartialEq + core::fmt::Debug {
+    fn write(&self, writer: &mut CborWriter);
+    fn read(reader: &mut CborReader<'_>) -> Result<Self, TypesError>;
+}
+
+impl TagRef for u32 {
+    fn write(&self, writer: &mut CborWriter) {
+        writer.uint(u64::from(*self));
+    }
+
+    fn read(reader: &mut CborReader<'_>) -> Result<Self, TypesError> {
+        u32::try_from(reader.uint()?).map_err(|_| TypesError::CborIntegerRange)
+    }
+}
+
+impl TagRef for Uid {
+    fn write(&self, writer: &mut CborWriter) {
+        writer.bytes(self);
+    }
+
+    fn read(reader: &mut CborReader<'_>) -> Result<Self, TypesError> {
+        read_uid(reader)
+    }
+}
+
 /// What a rule derives or constrains: `[0, tag] / [1, key, value]`.
 #[derive(Clone, Debug, PartialEq)]
-pub enum Target {
-    Tag(u32),
-    Value(u32, Value),
+pub enum Target<T = u32> {
+    Tag(T),
+    Value(T, Value),
 }
 
 /// A rule kind with its params.
 #[derive(Clone, Debug, PartialEq)]
-pub enum RuleParams {
-    Implies { from: u32, to: Target },
-    ValueImplies { key: u32, value: Value, to: Target },
-    Bucket { key: u32, out_key: u32, granularity: u64 },
-    Requires { tag: Target, needs: Target },
-    RelationTarget { predicate: u32, needs: Target },
+pub enum RuleParams<T = u32> {
+    Implies { from: T, to: Target<T> },
+    ValueImplies { key: T, value: Value, to: Target<T> },
+    Bucket { key: T, out_key: T, granularity: u64 },
+    Requires { tag: Target<T>, needs: Target<T> },
+    RelationTarget { predicate: T, needs: Target<T> },
 }
 
-/// `RuleRecord`.
+/// `RuleRecord`; with [`Uid`] tags, a compiled module's `CompiledRule`.
 #[derive(Clone, Debug, PartialEq)]
-pub struct RuleRecord {
-    pub params: RuleParams,
+pub struct RuleRecord<T = u32> {
+    pub params: RuleParams<T>,
     pub provenance: Vec<Uid>,
     /// 0 active, 1 installing, 2 removing.
     pub state: u64,
 }
+
+/// A rule of a compiled module, naming tags by uid.
+pub type CompiledRule = RuleRecord<Uid>;
 
 /// `ModuleRecord`.
 #[derive(Clone, Debug, PartialEq)]
@@ -247,16 +277,16 @@ impl StoragePolicyRecord {
     }
 }
 
-impl Target {
+impl<T: TagRef> Target<T> {
     fn encode(&self, writer: &mut CborWriter) -> Result<(), TypesError> {
         match self {
             Target::Tag(tag) => {
                 writer.variant(0, 1);
-                writer.uint(u64::from(*tag));
+                tag.write(writer);
             }
             Target::Value(key, value) => {
                 writer.variant(1, 2);
-                writer.uint(u64::from(*key));
+                key.write(writer);
                 value.encode(writer)?;
             }
         }
@@ -265,14 +295,14 @@ impl Target {
 
     fn decode(reader: &mut CborReader<'_>) -> Result<Self, TypesError> {
         match reader.variant()? {
-            (0, 1) => Ok(Target::Tag(read_tag_id(reader)?)),
-            (1, 2) => Ok(Target::Value(read_tag_id(reader)?, Value::decode(reader)?)),
+            (0, 1) => Ok(Target::Tag(T::read(reader)?)),
+            (1, 2) => Ok(Target::Value(T::read(reader)?, Value::decode(reader)?)),
             (index, _) => Err(TypesError::UnknownVariant { type_name: "Target", index }),
         }
     }
 }
 
-impl RuleRecord {
+impl<T: TagRef> RuleRecord<T> {
     pub fn encode(&self) -> Result<Vec<u8>, TypesError> {
         let mut writer = CborWriter::new();
         writer.record(ONTOLOGY_RECORD_VERSION, 4);
@@ -280,21 +310,21 @@ impl RuleRecord {
             RuleParams::Implies { from, to } => {
                 writer.uint(0);
                 writer.array(2);
-                writer.uint(u64::from(*from));
+                from.write(&mut writer);
                 to.encode(&mut writer)?;
             }
             RuleParams::ValueImplies { key, value, to } => {
                 writer.uint(1);
                 writer.array(3);
-                writer.uint(u64::from(*key));
+                key.write(&mut writer);
                 value.encode(&mut writer)?;
                 to.encode(&mut writer)?;
             }
             RuleParams::Bucket { key, out_key, granularity } => {
                 writer.uint(2);
                 writer.array(3);
-                writer.uint(u64::from(*key));
-                writer.uint(u64::from(*out_key));
+                key.write(&mut writer);
+                out_key.write(&mut writer);
                 writer.uint(*granularity);
             }
             RuleParams::Requires { tag, needs } => {
@@ -306,7 +336,7 @@ impl RuleRecord {
             RuleParams::RelationTarget { predicate, needs } => {
                 writer.uint(4);
                 writer.array(2);
-                writer.uint(u64::from(*predicate));
+                predicate.write(&mut writer);
                 needs.encode(&mut writer)?;
             }
         }
@@ -323,12 +353,12 @@ impl RuleRecord {
             Ok(match kind {
                 0 => {
                     expect_elements(reader, "Implies", 2)?;
-                    RuleParams::Implies { from: read_tag_id(reader)?, to: Target::decode(reader)? }
+                    RuleParams::Implies { from: T::read(reader)?, to: Target::decode(reader)? }
                 }
                 1 => {
                     expect_elements(reader, "ValueImplies", 3)?;
                     RuleParams::ValueImplies {
-                        key: read_tag_id(reader)?,
+                        key: T::read(reader)?,
                         value: Value::decode(reader)?,
                         to: Target::decode(reader)?,
                     }
@@ -336,8 +366,8 @@ impl RuleRecord {
                 2 => {
                     expect_elements(reader, "Bucket", 3)?;
                     RuleParams::Bucket {
-                        key: read_tag_id(reader)?,
-                        out_key: read_tag_id(reader)?,
+                        key: T::read(reader)?,
+                        out_key: T::read(reader)?,
                         granularity: reader.uint()?,
                     }
                 }
@@ -347,7 +377,7 @@ impl RuleRecord {
                 }
                 4 => {
                     expect_elements(reader, "RelationTarget", 2)?;
-                    RuleParams::RelationTarget { predicate: read_tag_id(reader)?, needs: Target::decode(reader)? }
+                    RuleParams::RelationTarget { predicate: T::read(reader)?, needs: Target::decode(reader)? }
                 }
                 index => return Err(TypesError::UnknownVariant { type_name: "RuleRecord kind", index }),
             })
@@ -434,10 +464,6 @@ fn expect_elements(reader: &mut CborReader<'_>, type_name: &'static str, expecte
     } else {
         Err(TypesError::WrongElementCount { type_name, expected, found })
     }
-}
-
-fn read_tag_id(reader: &mut CborReader<'_>) -> Result<u32, TypesError> {
-    u32::try_from(reader.uint()?).map_err(|_| TypesError::CborIntegerRange)
 }
 
 fn read_text(reader: &mut CborReader<'_>) -> Result<String, TypesError> {
@@ -581,7 +607,7 @@ mod tests {
             .encode()
             .unwrap();
         rule[2] = 0x05;
-        assert!(matches!(RuleRecord::decode(&rule), Err(TypesError::UnknownVariant { index: 5, .. })));
+        assert!(matches!(RuleRecord::<u32>::decode(&rule), Err(TypesError::UnknownVariant { index: 5, .. })));
     }
 
     #[test]

@@ -196,7 +196,7 @@ fn seed_root_pointer(
     // until later phases populate them.
     Ok(())
 }
-use mimisbrunnr_ontology::{InstallResult, OntologyModule, OntologyState};
+use mimisbrunnr_ontology::{CompiledModule, InstallResult, OntologyModule, OntologyState};
 use mimisbrunnr_pool::{DiskConfigEntry, PlacementRuleSet, PoolConfig, PoolManager, PoolStatus};
 use mimisbrunnr_storage::{
     BlockDevice, BlockRef, BucketAllocTable, DiskAddressing, FileBlockDevice, FreespaceLru,
@@ -1114,22 +1114,18 @@ impl DiskEngine {
         module: OntologyModule,
         durability: Durability,
     ) -> Result<InstallResult, EngineError> {
-        if self.read_only {
-            return Err(EngineError::ReadOnly);
-        }
-        // Earlier changes (ad-hoc tags) go first.
-        self.journal_ontology(durability)?;
-        let before = self.engine.ontology.clone();
-        let result = self
-            .engine
-            .install_ontology_module(module)
-            .and_then(|result| self.journal_ontology(durability).map(|()| result));
-        if result.is_err() {
-            self.engine.ontology = before;
-            self.engine.refresh_closures();
-            self.engine.subscriptions.refresh_ontology_links(&self.engine.ontology);
-        }
-        result
+        self.change_ontology(durability, |engine| engine.install_ontology_module(module))
+    }
+
+    /// Install a compiled module for `installer`, journaled as
+    /// [`Self::install_ontology_module`] journals it.
+    pub fn install_compiled_module(
+        &mut self,
+        compiled: CompiledModule,
+        installer: &str,
+        durability: Durability,
+    ) -> Result<InstallResult, EngineError> {
+        self.change_ontology(durability, |engine| engine.install_compiled_module(compiled, installer))
     }
 
     /// Upgrade an installed ontology module, its changed records journaled together with
@@ -1139,15 +1135,23 @@ impl DiskEngine {
         module: OntologyModule,
         durability: Durability,
     ) -> Result<InstallResult, EngineError> {
+        self.change_ontology(durability, |engine| engine.upgrade_ontology_module(module))
+    }
+
+    /// Apply `change` to the ontology and journal its records in one jset; on failure
+    /// restore the ontology as it was.
+    fn change_ontology(
+        &mut self,
+        durability: Durability,
+        change: impl FnOnce(&mut Engine) -> Result<InstallResult, EngineError>,
+    ) -> Result<InstallResult, EngineError> {
         if self.read_only {
             return Err(EngineError::ReadOnly);
         }
+        // Earlier changes (ad-hoc tags) go first.
         self.journal_ontology(durability)?;
         let before = self.engine.ontology.clone();
-        let result = self
-            .engine
-            .upgrade_ontology_module(module)
-            .and_then(|result| self.journal_ontology(durability).map(|()| result));
+        let result = change(&mut self.engine).and_then(|result| self.journal_ontology(durability).map(|()| result));
         if result.is_err() {
             self.engine.ontology = before;
             self.engine.refresh_closures();

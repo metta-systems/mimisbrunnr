@@ -10,7 +10,7 @@ use mimisbrunnr_index::{ChunkIndex, ForwardIndex, SequenceIndex, TermIndex};
 use mimisbrunnr_meta::{
     BackpointerTable, ExtentLocator, OBJECT_RECORD_SIZE, ObjectRecord, ObjectTable,
 };
-use mimisbrunnr_ontology::{ClosureTables, InstallResult, OntologyModule, OntologyState};
+use mimisbrunnr_ontology::{ClosureTables, CompiledModule, DEFAULT_INSTALLER, InstallResult, OntologyModule, OntologyState};
 use mimisbrunnr_query::QueryExecutor;
 use mimisbrunnr_storage::{BucketAllocTable, FreespaceLru, JournalPin};
 use mimisbrunnr_transform::{TransformPipeline, TransformResult};
@@ -731,12 +731,19 @@ impl Engine {
     // Ontology.
     // ----------------------------------------------------------------------
 
-    /// Install an [`OntologyModule`].
+    /// Compile an [`OntologyModule`] and install it for [`DEFAULT_INSTALLER`].
     pub fn install_ontology_module(
         &mut self,
         module: OntologyModule,
     ) -> Result<InstallResult, EngineError> {
-        let res = self.ontology.install(module)?;
+        self.install_compiled_module(module.compile()?, DEFAULT_INSTALLER)
+    }
+
+    /// Install a compiled module for `installer`. Another version of an installed module
+    /// is an upgrade, checked as [`Self::upgrade_ontology_module`] checks it.
+    pub fn install_compiled_module(&mut self, compiled: CompiledModule, installer: &str) -> Result<InstallResult, EngineError> {
+        self.check_keys_turning_single(&compiled)?;
+        let res = self.ontology.install_compiled(compiled, installer)?;
         // TODO(ONTOLOGY6): rebuild only when `rules_epoch` advances, and post
         // the derived terms of new rules for objects already tagged.
         self.refresh_closures();
@@ -748,14 +755,17 @@ impl Engine {
     /// most one value on every object; otherwise the upgrade fails naming the objects
     /// that hold several, and changes nothing.
     pub fn upgrade_ontology_module(&mut self, module: OntologyModule) -> Result<InstallResult, EngineError> {
-        for def in module.tags.iter().filter(|def| def.key_options.single) {
-            let Some(&key) = self.ontology.tags_by_uid.get(&mimisbrunnr_ontology::module_tag_uid(&module.id, &def.name))
-            else {
-                continue;
-            };
-            if self.ontology.tags[&key].key_options.single {
-                continue;
-            }
+        self.check_keys_turning_single(&module.compile()?)?;
+        let res = self.ontology.upgrade(module)?;
+        self.refresh_closures();
+        self.subscriptions.refresh_ontology_links(&self.ontology);
+        Ok(res)
+    }
+
+    /// Fails with [`EngineError::SeveralValues`] when an object holds several values of a
+    /// key `compiled` turns single-valued.
+    fn check_keys_turning_single(&self, compiled: &CompiledModule) -> Result<(), EngineError> {
+        for key in self.ontology.keys_turning_single(compiled) {
             // shortcut: reads every forward entry; a key's postings would bound it to the
             // key's holders (ONTOLOGY18 measures).
             let objects: Vec<ObjectId> = self
@@ -770,10 +780,7 @@ impl Engine {
                 return Err(EngineError::SeveralValues { key, objects });
             }
         }
-        let res = self.ontology.upgrade(module)?;
-        self.refresh_closures();
-        self.subscriptions.refresh_ontology_links(&self.ontology);
-        Ok(res)
+        Ok(())
     }
 
     /// Look up a tag by name.

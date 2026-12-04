@@ -407,7 +407,8 @@ kind = "label"
 name = "album"
 kind = "label"
 
-[[implications]]
+[[rules]]
+kind = "implies"
 from = "song"
 to = "album"
 "#;
@@ -415,15 +416,17 @@ to = "album"
     std::fs::write(&path, module_toml).unwrap();
 
     let install = capture(|w| {
-        commands::run_ontology_install(&mut engine, w, &path).unwrap();
+        commands::run_ontology_install(&mut engine, w, &path, "user").unwrap();
     });
     assert!(install.contains("test.music"), "{install}");
     assert!(install.contains("tags_registered=2"), "{install}");
+    let again = capture(|w| commands::run_ontology_install(&mut engine, w, &path, "music-app").unwrap());
+    assert!(again.contains("tags_registered=0 tags_skipped=2 implications_added=0"), "{again}");
 
     let listing = capture(|w| {
         commands::run_ontology_list(&mut engine, w).unwrap();
     });
-    assert!(listing.contains("test.music"), "{listing}");
+    assert!(listing.contains("test.music") && listing.contains("installers=user,music-app"), "{listing}");
 
     let remove = capture(|w| {
         commands::run_ontology_remove(&mut engine, w, "test.music").unwrap();
@@ -441,7 +444,7 @@ fn tagging_with_an_ambiguous_name_fails_and_a_qualified_name_works() {
             "[module]\nid = \"{module_id}\"\nversion = \"0.1.0\"\nname = \"x\"\n\n[[tags]]\nname = \"album\"\nkind = \"label\"\n"
         );
         std::fs::write(&path, source).unwrap();
-        capture(|w| commands::run_ontology_install(&mut engine, w, &path).unwrap());
+        capture(|w| commands::run_ontology_install(&mut engine, w, &path, "user").unwrap());
     }
     let oid = engine.create_object(mimisbrunnr::engine::Durability::Sync).unwrap();
     let oid_arg = format!("obj:{}", oid.local_seq());
@@ -488,13 +491,14 @@ kind = "label"
 name = "b"
 kind = "label"
 
-[[implications]]
+[[rules]]
+kind = "implies"
 from = "a"
 to = "b"
 "#;
     let path = f._tmp.path().join("x.toml");
     std::fs::write(&path, module_toml).unwrap();
-    commands::run_ontology_install(&mut engine, &mut Cursor::new(Vec::new()), &path).unwrap();
+    commands::run_ontology_install(&mut engine, &mut Cursor::new(Vec::new()), &path, "user").unwrap();
 
     let out = capture(|w| {
         commands::run_ontology_show(&mut engine, w, "a").unwrap();

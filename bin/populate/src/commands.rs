@@ -14,7 +14,7 @@ use rand::{
 
 use mimisbrunnr::{
     engine::{DiskEngine, Durability::Sync as SYNC, EngineError},
-    ontology::OntologyModule,
+    ontology::DEFAULT_INSTALLER,
     types::{ObjectId, TagId, Value},
 };
 
@@ -293,13 +293,15 @@ pub fn run(config: &Config) -> Result<RunReport, EngineError> {
     Ok(report)
 }
 
-/// Install an ontology module from a TOML file at `path` into `engine`.
-pub fn install_ontology(engine: &mut DiskEngine, path: &Path) -> Result<(), EngineError> {
+/// Install an ontology module from a TOML file at `path` into `engine`. Returns `false` when
+/// that version of the module was already installed.
+pub fn install_ontology(engine: &mut DiskEngine, path: &Path) -> Result<bool, EngineError> {
     let text = std::fs::read_to_string(path).map_err(EngineError::Io)?;
-    let module =
-        OntologyModule::from_toml(&text).map_err(mimisbrunnr::engine::EngineError::Ontology)?;
-    engine.install_ontology_module(module, SYNC)?;
-    Ok(())
+    let compiled = mimisbrunnr_ontology_compiler::compile(&text).map_err(EngineError::Ontology)?;
+    let installed = engine.engine.ontology.installed_modules.get(&compiled.module.id);
+    let fresh = installed.is_none_or(|record| record.version != compiled.module.module_version);
+    engine.install_compiled_module(compiled, DEFAULT_INSTALLER, SYNC)?;
+    Ok(fresh)
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────
@@ -521,7 +523,8 @@ kind = "label"
 name = "car"
 kind = "label"
 
-[[implications]]
+[[rules]]
+kind = "implies"
 from = "car"
 to = "vehicle"
 "#,

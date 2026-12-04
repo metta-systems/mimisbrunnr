@@ -6,6 +6,7 @@ members = [
     "crates/meta",
     "crates/index",
     "crates/ontology",
+    "crates/ontology-compiler",
     "crates/query",
     "crates/transform",
     "crates/watch",
@@ -34,6 +35,7 @@ mimisbrunnr-journal = { path = "crates/journal" }
 mimisbrunnr-meta = { path = "crates/meta" }
 mimisbrunnr-index = { path = "crates/index" }
 mimisbrunnr-ontology = { path = "crates/ontology" }
+mimisbrunnr-ontology-compiler = { path = "crates/ontology-compiler" }
 mimisbrunnr-query = { path = "crates/query" }
 mimisbrunnr-transform = { path = "crates/transform" }
 mimisbrunnr-watch = { path = "crates/watch" }

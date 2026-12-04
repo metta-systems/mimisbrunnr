@@ -68,26 +68,32 @@ name = "genre"
 kind = "attribute"
 value_type = "text"
 
-[[implications]]
+[[rules]]
+kind = "implies"
 from = "electronic"
 to = "media"
 
-[[implications]]
+[[rules]]
+kind = "implies"
 from = "ambient"
 to = "electronic"
 
-[[implications]]
+[[rules]]
+kind = "implies"
 from = "rock"
 to = "media"
 
-[[implications]]
+[[rules]]
+kind = "implies"
 from = "jazz"
 to = "media"
 
-[[implications]]
+[[rules]]
+kind = "implies"
 from = "audio"
 to = "media"
 
-[[implications]]
+[[rules]]
+kind = "implies"
 from = "video"
 to = "media"

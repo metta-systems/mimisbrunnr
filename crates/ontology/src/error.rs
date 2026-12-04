@@ -74,6 +74,18 @@ pub enum OntologyError {
     #[error("label `{0}` declares an attribute key option")]
     KeyOptionOnLabel(String),
 
+    /// A compiled module that does not decode or whose digest does not match.
+    #[error("compiled module: {0}")]
+    CompiledModule(&'static str),
+
+    /// A compiled module names a tag by a uid no installed tag has.
+    #[error("no installed tag has uid {0:02x?}")]
+    UnknownTagUid([u8; 16]),
+
+    /// A core module cannot be removed (ONTOLOGY-DESIGN "Modules").
+    #[error("module `{0}` is core and cannot be removed")]
+    CoreModule(ModuleId),
+
     /// N-grams are at most 14 bytes long.
     #[error("key `{0}` declares n-grams longer than 14 bytes")]
     NgramTooLong(String),
@@ -86,10 +98,6 @@ pub enum OntologyError {
     /// A rule's attribute value does not parse as its key's value type.
     #[error("`{value}` is not a value of key `{key}`'s type")]
     RuleValueType { key: String, value: String },
-
-    /// Mutual exclusion is a single-valued attribute key, not a relation.
-    #[error("`{from}` mutually-exclusive `{to}`: declare one single-valued attribute key instead")]
-    MutuallyExclusive { from: String, to: String },
 
     /// A tag in memory without a uid cannot be written.
     #[error("tag {0} has no uid")]

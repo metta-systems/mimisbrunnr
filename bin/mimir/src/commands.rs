@@ -13,7 +13,7 @@ use std::path::Path;
 
 use mimisbrunnr::{
     engine::{DiskEngine, Durability::Sync as SYNC, EngineError},
-    ontology::{OntologyError, OntologyModule},
+    ontology::OntologyError,
     query::{QueryParser, explain as explain_query, to_sexpr},
     sql::{Cell, RecordFields, SqlEngine, SqlError, SqlOutput, explain as explain_sql},
     types::{
@@ -417,10 +417,11 @@ pub fn run_ontology_list<W: Write>(
     for m in &modules {
         writeln!(
             out,
-            "id={} version={} name={:?} tags={} implications={}",
+            "id={} version={} name={:?} installers={} tags={} implications={}",
             m.id,
             m.version,
             m.name,
+            m.installers.join(","),
             m.installed_tags.len(),
             m.installed_implications.len()
         )?;
@@ -428,15 +429,17 @@ pub fn run_ontology_list<W: Write>(
     Ok(())
 }
 
-/// `mimir ontology install <module-toml-path>`
+/// `mimir ontology install <module-toml-path> [--installer NAME]`: compiles the source and
+/// installs it for `installer`.
 pub fn run_ontology_install<W: Write>(
     engine: &mut DiskEngine,
     out: &mut W,
     path: &Path,
+    installer: &str,
 ) -> CommandResult {
     let body = std::fs::read_to_string(path)?;
-    let module = OntologyModule::from_toml(&body)?;
-    let res = engine.install_ontology_module(module, SYNC)?;
+    let compiled = mimisbrunnr_ontology_compiler::compile(&body)?;
+    let res = engine.install_compiled_module(compiled, installer, SYNC)?;
     writeln!(
         out,
         "installed module={} name={:?} tags_registered={} tags_skipped={} implications_added={}",

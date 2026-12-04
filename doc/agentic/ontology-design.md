@@ -100,7 +100,7 @@ Consistency across a group — an album's tracks sharing one `artist` — is a q
 Module management is package management applied to schemas: one app needs some tags, keys and rules to exist, another needs some of the same plus its own, and removing an app cleans up what it brought without destroying what others share.
 
 - **Module identity.** A reverse-domain id (`systems.metta.music`) and a `module_uid` derived from it as for tags — the first 128 bits of `BLAKE3("mimir-module" ‖ module_id)`; a version; a name. The layering of core and application modules is SPECIFICATION-DESIGN§4.3.
-- **Compilation.** A module source file is compiled on the host into the ontology's record form (ONTOLOGY-DESIGN§1): tag, rule and constraint records with uids resolved, plus a module record carrying the compiled form's BLAKE3 digest. Installing a compiled module needs no source parser, so devices install modules prepared by the host.
+- **Compilation.** A module source file is compiled on the host into a `CompiledModule` (ONTOLOGY-DESIGN§1): tag, rule and constraint records with uids resolved, plus a module record carrying the compiled form's BLAKE3 digest. The source parser lives in a host-only crate (`mimisbrunnr-ontology-compiler`); installing a compiled module needs none of it, so devices install modules prepared by the host. A name in source resolves to a uid without the pool: a bare name to the module's own tag (or the tag its alias names), `module:name` to that module's tag.
 - **Module record.** `installers` (the applications that installed it; it stays while any remain), `core` (a core module cannot be removed) and `requires` (below).
 - **Dependencies.** A module lists the modules it depends on with a semver requirement each (`"systems.metta.core" = ">=1.0, <4.0"`, Cargo's range syntax). Install fails when a dependency is missing or its installed version is outside the requirement; an upgrade of a dependency to a version some installed module's requirement excludes fails likewise; removing a module that another installed module requires fails, so removal follows reverse-dependency order. Resolving the names a module uses (Install step 2) is not enough on its own: a dependency can keep a name while changing what it means.
 - **Sharing a tag.** A module uses another module's tag by its qualified name. To share it — keep it alive when the other module is removed — the module re-declares it under that qualified name; the declaration must match the tag's kind, value type, collection flavour, hierarchy separator and n-gram length, or install fails, and it adds the module to the tag's provenance. The tag keeps its uid, which depends only on the declaring module and name.
@@ -202,7 +202,7 @@ Ontology records are snapshot-aware, so the records changed between two of a nod
 
 ### CLI
 
-Commands: `mimir ontology list | install <file> | remove <module> | orphans | show <tag> | adopt <tag> --into <module>`. Further commands are [ONTOLOGY-D6](ontology-decisions.md).
+Commands: `mimir ontology list | install <file> [--installer NAME] | remove <module> | orphans | show <tag> | adopt <tag> --into <module>`. `install` records `NAME` among the module's installers, `user` by default. Further commands are [ONTOLOGY-D6](ontology-decisions.md).
 
 ### Rejected alternatives
 
@@ -423,7 +423,18 @@ Compression = [0] / [1, level: int] / [2]         // None / Zstd (level 1–22) 
 ModuleRecord = [version, uid: bytes(16), id: text, module_version: text, name: text,
                 installers: [text], core: bool, digest: bytes(32),
                 requires: [[module_id: text, version_req: text]]]
+
+CompiledModule = [version: uint, module: bytes, tags: [bytes], rules: [bytes]]   // version 1
+    // each bytes element holds one record's own encoding:
+    // module: its ModuleRecord, `installers` empty; `digest` is the BLAKE3 of this
+    //   CompiledModule encoded with the digest zeroed
+    // tags:   a TagRecord per tag the module declares or shares (`provenance` empty)
+    // rules:  a CompiledRule per rule and constraint: a RuleRecord whose TagId elements
+    //   (in params and Targets) are the tags' TagUids, bytes(16); `provenance` empty, `state` 0
 ```
+
+A **compiled module** is what a module source compiles to on the host and what a device
+installs: it names every tag by `TagUid`, which installing maps to that pool's `TagId`s.
 
 `TagId`s and rule ids inside records are local; a record's uids are what leaves the node.
 

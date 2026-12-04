@@ -125,7 +125,8 @@ Logical types live in `mimisbrunnr-types`; each on-disk wire struct lives in the
 | Journal set header, entry header and flags, ops | wal |
 | `ObjectRecord`, content locator, object table and `ObjectRoots`, content map and chunk entries, replica and backpointer types | meta |
 | Term dictionary, term table, postings, forward index, sequences, chunk index | index |
-| `OntologyState` (records, name and uid maps, closure tables), module records | ontology |
+| `OntologyState` (records, name and uid maps, closure tables), module records, `CompiledModule` and its install | ontology |
+| Module source syntax (TOML) and its compilation to a `CompiledModule`, host only | ontology-compiler |
 | `QueryExecutor`, `FacetedExplorer`, `QueryParser`, `ObjectView` and the per-object `matches` | query |
 | Hasher, compressor, encryptor, pipeline | transform |
 | `Engine`, `DiskEngine` | engine |

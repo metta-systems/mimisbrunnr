@@ -15,6 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 mimisbrunnr = { workspace = true }
+mimisbrunnr-ontology-compiler = { workspace = true }
 clap = { workspace = true }
 env_logger = { workspace = true }
 log = { workspace = true }

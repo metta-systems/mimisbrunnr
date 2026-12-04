@@ -16,22 +16,32 @@ name = "playlist"
 kind = "attribute"
 value_type = "text"
 collection = "ordered"
-element_constraint = "audio"
 
 [[tags]]
 name = "genre"
-kind = "label"
 collection = "grouping"
-extensible = true
 
-[[implications]]
-from = "rock"
+[[rules]]
+kind = "implies"
+from = "systems.metta.core:rock"
 to = "genre"
 
-[[implications]]
-from = "flac"
-to = "audio"
+[[rules]]
+kind = "implies"
+from = "systems.metta.core:flac"
+to = "systems.metta.core:audio"
 
 [[constraints]]
+kind = "requires"
+tag = "playlist"
+needs = "systems.metta.core:audio"
+
+[[constraints]]
+kind = "requires"
 tag = "bpm"
-requires = "audio"
+needs = "systems.metta.core:audio"
+
+[[tags]]
+name = "bpm"
+kind = "attribute"
+value_type = "int"

@@ -17,14 +17,15 @@ use mimisbrunnr_storage::{
 };
 use mimisbrunnr_types::{
     ChunkParams, Collection, CompressionAlgo, KeyOptions, ModuleId, StoragePolicy, TagDefinition,
-    TagId, TagRelation, TagSemantics, TagUid, ValueType,
+    TagId, TagRelation, TagSemantics, TagUid, Value, ValueType,
 };
 
 use crate::{
+    compiled::CompiledModule,
     error::{OntologyError, StorageAxis},
     implication_dag::ImplicationDag,
     materializer::Materializer,
-    module::{InstallResult, OntologyModule, RuleTarget},
+    module::{InstallResult, OntologyModule},
     records::{
         self, CompressionRecord, OntologyKey, RECORD_KIND_MODULE, RECORD_KIND_RULE, RECORD_KIND_TAG,
         RuleParams, RuleRecord, StoragePolicyRecord, TagRecord, Target, Uid,
@@ -55,9 +56,14 @@ pub struct ModuleRecord {
     pub id: ModuleId,
     pub version: String,
     pub name: String,
-    /// BLAKE3 of the module's TOML source form. TODO(ONTOLOGY14): the
-    /// compiled module's digest.
+    /// BLAKE3 of the compiled module (ONTOLOGY-DESIGN§1).
     pub digest: [u8; 32],
+    /// The applications that installed it; it stays while any remain.
+    pub installers: Vec<String>,
+    /// A core module cannot be removed.
+    pub core: bool,
+    /// `(module_id, version_req)` the module depends on.
+    pub requires: Vec<(String, String)>,
     /// Tags this module *registered* (not pre-existing, not shared with
     /// another module at the time of install).
     pub installed_tags: Vec<TagId>,
@@ -146,183 +152,150 @@ impl OntologyState {
         Self::default()
     }
 
-    /// Install a module. Performs SPECIFICATION-DESIGN§3.5's static invariant check before
-    /// committing — refuses install on conflict, leaving state untouched.
+    /// Compile `module` and install it for [`DEFAULT_INSTALLER`].
     pub fn install(&mut self, module: OntologyModule) -> Result<InstallResult, OntologyError> {
-        if self.installed_modules.contains_key(&module.id) || module.id == LOCAL_MODULE_ID {
-            return Err(OntologyError::ModuleAlreadyInstalled(module.id));
-        }
-
-        // Snapshot the current state so we can roll back on failure.
-        let backup = self.clone();
-
-        match self.install_inner(module) {
-            Ok(res) => Ok(res),
-            Err(e) => {
-                *self = backup;
-                Err(e)
-            }
-        }
+        self.install_compiled(module.compile()?, DEFAULT_INSTALLER)
     }
 
-    fn install_inner(&mut self, module: OntologyModule) -> Result<InstallResult, OntologyError> {
-        let module_id = module.id.clone();
-        let module_name = module.name.clone();
-        let module_version = module.version.clone();
+    /// Install a compiled module for `installer` (ONTOLOGY-DESIGN "Install"), all or
+    /// nothing: on any failure the ontology is left as it was. An installed module of the
+    /// same version gains the installer and nothing else; another version is an upgrade.
+    pub fn install_compiled(&mut self, compiled: CompiledModule, installer: &str) -> Result<InstallResult, OntologyError> {
+        let module_id = compiled.module.id.clone();
+        if module_id == LOCAL_MODULE_ID {
+            return Err(OntologyError::ModuleAlreadyInstalled(module_id));
+        }
+        if let Some(record) = self.installed_modules.get_mut(&module_id) {
+            if record.version != compiled.module.module_version {
+                return self.upgrade_compiled(compiled, installer);
+            }
+            if !record.installers.iter().any(|known| known == installer) {
+                record.installers.push(installer.to_owned());
+            }
+            return Ok(InstallResult {
+                tags_registered: 0,
+                tags_skipped: compiled.tags.len(),
+                implications_added: 0,
+                module_id,
+                module_name: compiled.module.name,
+            });
+        }
+        let backup = self.clone();
+        let result = self.install_records(&compiled, vec![installer.to_owned()]);
+        if result.is_err() {
+            *self = backup;
+        }
+        result
+    }
 
-        if let Some(def) = module
-            .tags
-            .iter()
-            .find(|def| def.semantics == TagSemantics::Label && def.key_options != KeyOptions::default())
-        {
+    /// Steps 1–5 of ONTOLOGY-DESIGN "Install" for a module not installed.
+    // TODO(ONTOLOGY20): check `requires`. TODO(ONTOLOGY6): post the derived terms of new
+    // rules. TODO(ONTOLOGY12): report objects violating new constraints.
+    fn install_records(&mut self, compiled: &CompiledModule, installers: Vec<String>) -> Result<InstallResult, OntologyError> {
+        let module = &compiled.module;
+        let module_id = module.id.clone();
+        let declared: Vec<TagDefinition> =
+            compiled.tags.iter().map(|record| tag_definition(TagId::new(0), record)).collect::<Result<_, _>>()?;
+        if let Some(def) = declared.iter().find(|def| def.semantics == TagSemantics::Label && def.key_options != KeyOptions::default()) {
             return Err(OntologyError::KeyOptionOnLabel(def.name.clone()));
         }
         // A gram is held whole in the dictionary's 14 exact bytes (INDEX-DESIGN§4.1).
-        if let Some(def) = module.tags.iter().find(|def| def.key_options.ngram > 14) {
+        if let Some(def) = declared.iter().find(|def| def.key_options.ngram > 14) {
             return Err(OntologyError::NgramTooLong(def.name.clone()));
         }
-        // TODO(ONTOLOGY14): the compiled module's digest.
-        let digest = *blake3::hash(module.to_toml()?.as_bytes()).as_bytes();
 
         let mut tags_registered = 0usize;
         let mut tags_skipped = 0usize;
-        let mut newly_registered_tags: Vec<TagId> = Vec::new();
-        let mut module_relations: Vec<(TagId, TagRelation, TagId)> = Vec::new();
+        let mut module_tags: Vec<TagId> = Vec::new();
 
-        // Step 1: register tags. A bare name is this module's own tag, found
-        // again by its uid on reinstall or upgrade; a qualified name
-        // re-declares another module's tag to share it.
-        for def in module.tags {
-            if let Some((owner, _)) = def.name.split_once(':')
-                && owner != module_id
-                && self.installed_modules.contains_key(owner)
-            {
-                let shared = self.resolve(&def.name)?;
-                if !same_kind(&self.tags[&shared], &def) {
-                    return Err(OntologyError::SharedTagMismatch(def.name));
+        // Step 1–2: register tags. A tag whose uid is this module's own is found again by
+        // its uid on reinstall or upgrade, or created; any other uid re-declares an
+        // installed tag to share it, and must match its declaration.
+        for (record, def) in compiled.tags.iter().zip(declared) {
+            let uid = TagUid(record.uid);
+            let own = uid == module_tag_uid(&module_id, &record.name);
+            let id = match self.tags_by_uid.get(&uid).copied() {
+                Some(existing) => {
+                    if !own && !same_kind(&self.tags[&existing], &def) {
+                        return Err(OntologyError::SharedTagMismatch(self.qualified_name(existing)));
+                    }
+                    tags_skipped += 1;
+                    existing
                 }
-                tags_skipped += 1;
-                newly_registered_tags.push(shared);
-                continue;
-            }
-            let uid = module_tag_uid(&module_id, &def.name);
-            if let Some(&existing) = self.tags_by_uid.get(&uid) {
-                tags_skipped += 1;
-                if !newly_registered_tags.contains(&existing) {
-                    newly_registered_tags.push(existing);
+                None if own => {
+                    let id = self.allocate_tag_id();
+                    self.dag.add_tag(id);
+                    self.uids.insert(id, uid);
+                    self.tags_by_uid.insert(uid, id);
+                    self.tags.insert(id, TagDefinition { id, ..def });
+                    tags_registered += 1;
+                    id
                 }
-                continue;
-            }
-            let id = self.allocate_tag_id();
-            let mut new_def = def;
-            new_def.id = id;
-            self.dag.add_tag(id);
-            self.uids.insert(id, uid);
-            self.tags_by_uid.insert(uid, id);
-            self.tags.insert(id, new_def);
-            tags_registered += 1;
-            newly_registered_tags.push(id);
-        }
-        // Provisional provenance so this module's names resolve qualified.
-        self.installed_modules.insert(module_id.clone(), ModuleRecord {
-            id: module_id.clone(),
-            version: module_version.clone(),
-            name: module_name.clone(),
-            digest,
-            installed_tags: newly_registered_tags.clone(),
-            installed_implications: Vec::new(),
-            installed_relations: Vec::new(),
-        });
-        self.rebuild_names();
-
-        // Step 1b: an alias is a name on its target's record; a tag this
-        // module declared under the alias name goes.
-        for (from_name, _, to_name) in module.relations.iter().filter(|(_, kind, _)| *kind == TagRelation::Alias) {
-            let to = self.resolve_in_module(&module_id, to_name)?;
-            let declared_uid = module_tag_uid(&module_id, from_name);
-            match self.tags_by_uid.get(&declared_uid).copied() {
-                Some(declared) if newly_registered_tags.contains(&declared) => {
-                    self.tags.remove(&declared);
-                    self.uids.remove(&declared);
-                    self.tags_by_uid.remove(&declared_uid);
-                    self.dag.remove_tag(declared);
-                    newly_registered_tags.retain(|tag| *tag != declared);
-                    tags_registered = tags_registered.saturating_sub(1);
-                }
-                Some(_) => return Err(OntologyError::DuplicateTagName(from_name.clone())),
-                None => {}
-            }
-            self.aliases.insert(from_name.clone(), to);
-        }
-        if let Some(record) = self.installed_modules.get_mut(&module_id) {
-            record.installed_tags = newly_registered_tags.clone();
-        }
-        self.rebuild_names();
-
-        // Step 2: add implications by name.
-        let mut implications_added = 0usize;
-        let mut module_implications: Vec<(TagId, TagId)> = Vec::new();
-        for (from_name, target) in module.implications {
-            let from = self.resolve_in_module(&module_id, &from_name)?;
-            let to_name = match target {
-                RuleTarget::Tag(name) => name,
-                RuleTarget::Value { key, value } => return Err(self.value_rule_error(&module_id, from_name, key, value)),
+                None => return Err(OntologyError::UnknownTagUid(record.uid)),
             };
-            let to = self.resolve_in_module(&module_id, &to_name)?;
-            self.dag.add_implication(from, to)?;
-            module_implications.push((from, to));
-            implications_added += 1;
-            // Also record on the TagDefinition for symmetry with SPECIFICATION-DESIGN§3.1.
-            if let Some(def) = self.tags.get_mut(&from)
-                && !def.implies.contains(&to)
-            {
-                def.implies.push(to);
+            for alias in &record.aliases {
+                self.aliases.insert(alias.clone(), id);
+            }
+            if !module_tags.contains(&id) {
+                module_tags.push(id);
             }
         }
 
-        // Step 3: add `Requires` relations. `ImpliedBy` would duplicate the
-        // dag edges built in phase 2 and is rejected. References must resolve
-        // to known tag names.
-        for (from_name, kind, to_name) in module.relations {
-            if kind == TagRelation::Alias {
-                continue;
+        // Step 3: rules and constraints, their tags mapped from uids.
+        let tag_of = |state: &Self, uid: &Uid| state.tags_by_uid.get(&TagUid(*uid)).copied().ok_or(OntologyError::UnknownTagUid(*uid));
+        let mut module_implications: Vec<(TagId, TagId)> = Vec::new();
+        let mut module_relations: Vec<(TagId, TagRelation, TagId)> = Vec::new();
+        for rule in &compiled.rules {
+            match &rule.params {
+                RuleParams::Implies { from, to: Target::Tag(to) } => {
+                    let (from, to) = (tag_of(self, from)?, tag_of(self, to)?);
+                    self.dag.add_implication(from, to)?;
+                    module_implications.push((from, to));
+                    // Also record on the TagDefinition for symmetry with SPECIFICATION-DESIGN§3.1.
+                    if let Some(def) = self.tags.get_mut(&from)
+                        && !def.implies.contains(&to)
+                    {
+                        def.implies.push(to);
+                    }
+                }
+                RuleParams::Implies { from, to: Target::Value(key, value) } => {
+                    let (from, key) = (tag_of(self, from)?, tag_of(self, key)?);
+                    return Err(self.value_rule_error(from, key, value));
+                }
+                RuleParams::Requires { tag: Target::Tag(tag), needs: Target::Tag(needs) } => {
+                    let edge = (tag_of(self, tag)?, TagRelation::Requires, tag_of(self, needs)?);
+                    if !self.relations.contains(&edge) {
+                        self.relations.push(edge);
+                    }
+                    module_relations.push(edge);
+                }
+                // TODO(ONTOLOGY6): ValueImplies and Bucket; TODO(ONTOLOGY12): Requires on
+                // attribute values; TODO(ONTOLOGY21): RelationTarget.
+                _ => return Err(OntologyError::Unsupported("rule kind or value target")),
             }
-            if matches!(kind, TagRelation::ImpliedBy) {
-                return Err(OntologyError::ModuleParse(
-                    "use [[implications]] instead of a relation of kind `implied-by`".into(),
-                ));
-            }
-            let from = self.resolve_in_module(&module_id, &from_name)?;
-            let to = self.resolve_in_module(&module_id, &to_name)?;
-            let edge = (from, kind, to);
-            if !self.relations.contains(&edge) {
-                self.relations.push(edge);
-            }
-            module_relations.push(edge);
         }
 
         // Step 4: static invariant — every storage axis must form a chain
         // among its declaring tags.
         self.check_axis_invariant()?;
 
-        let record = ModuleRecord {
+        // Step 5: the module's record; its tags and rules carry it in their provenance.
+        let implications_added = module_implications.len();
+        self.installed_modules.insert(module_id.clone(), ModuleRecord {
             id: module_id.clone(),
-            version: module_version,
-            name: module_name.clone(),
-            digest,
-            installed_tags: newly_registered_tags,
+            version: module.module_version.clone(),
+            name: module.name.clone(),
+            digest: module.digest,
+            installers,
+            core: module.core,
+            requires: module.requires.clone(),
+            installed_tags: module_tags,
             installed_implications: module_implications,
             installed_relations: module_relations,
-        };
-        self.installed_modules.insert(module_id.clone(), record);
+        });
+        self.rebuild_names();
 
-        Ok(InstallResult {
-            tags_registered,
-            tags_skipped,
-            implications_added,
-            module_id,
-            module_name,
-        })
+        Ok(InstallResult { tags_registered, tags_skipped, implications_added, module_id, module_name: module.name.clone() })
     }
 
     /// Upgrade a previously installed module to a new version (SPECIFICATION-DESIGN§4.5).
@@ -330,24 +303,34 @@ impl OntologyState {
     /// Removed tags / changed semantics require an explicit migration path
     /// not yet implemented; we error rather than silently destroy data.
     pub fn upgrade(&mut self, new: OntologyModule) -> Result<InstallResult, OntologyError> {
-        let prev = self
-            .installed_modules
-            .get(&new.id)
-            .ok_or_else(|| OntologyError::ModuleNotInstalled(new.id.clone()))?
-            .clone();
+        if !self.installed_modules.contains_key(&new.id) {
+            return Err(OntologyError::ModuleNotInstalled(new.id));
+        }
+        self.upgrade_compiled(new.compile()?, DEFAULT_INSTALLER)
+    }
 
-        // Build the set of names registered by the previous module.
-        let prev_names: BTreeSet<String> = prev
-            .installed_tags
+    /// The installed keys `compiled` declares single-valued that are not single yet.
+    pub fn keys_turning_single(&self, compiled: &CompiledModule) -> Vec<TagId> {
+        compiled
+            .tags
             .iter()
-            .filter_map(|id| self.tags.get(id).map(|d| d.name.clone()))
-            .collect();
-        let new_names: BTreeSet<String> = new.tags.iter().map(|t| t.name.clone()).collect();
+            .filter(|record| record.flags & TAG_FLAG_SINGLE != 0)
+            .filter_map(|record| self.tags_by_uid.get(&TagUid(record.uid)).copied())
+            .filter(|key| !self.tags[key].key_options.single)
+            .collect()
+    }
+
+    /// Upgrade an installed module to `compiled`, adding `installer` to its installers.
+    fn upgrade_compiled(&mut self, compiled: CompiledModule, installer: &str) -> Result<InstallResult, OntologyError> {
+        let module_id = compiled.module.id.clone();
+        let prev = self.installed_modules.get(&module_id).ok_or_else(|| OntologyError::ModuleNotInstalled(module_id.clone()))?.clone();
 
         // Refuse on tag removal (would orphan data with no migration path).
-        if let Some(name) = prev_names.difference(&new_names).next() {
+        let new_uids: BTreeSet<Uid> = compiled.tags.iter().map(|record| record.uid).collect();
+        if let Some(removed) = prev.installed_tags.iter().find(|tag| self.uids.get(tag).is_some_and(|uid| !new_uids.contains(&uid.0))) {
             return Err(OntologyError::ModuleParse(format!(
-                "upgrade would remove tag `{name}`; explicit migration required"
+                "upgrade would remove tag `{}`; explicit migration required",
+                self.qualified_name(*removed)
             )));
         }
 
@@ -356,28 +339,32 @@ impl OntologyState {
         // several values of a key turning single).
         // TODO(ONTOLOGY5): the uid diff with blocked-change reports.
         let mut single_changes = Vec::new();
-        for t in &new.tags {
-            if let Some(&existing_id) = self.tags_by_uid.get(&module_tag_uid(&new.id, &t.name)) {
+        for record in &compiled.tags {
+            if let Some(&existing_id) = self.tags_by_uid.get(&TagUid(record.uid)) {
+                let declared = tag_definition(existing_id, record)?;
                 let existing = &self.tags[&existing_id];
-                let options = KeyOptions { single: existing.key_options.single, ..t.key_options };
-                if existing.semantics != t.semantics || existing.collection != t.collection || existing.key_options != options {
+                let options = KeyOptions { single: existing.key_options.single, ..declared.key_options };
+                if existing.semantics != declared.semantics || existing.collection != declared.collection || existing.key_options != options {
                     return Err(OntologyError::ModuleParse(format!(
                         "upgrade would change semantics of tag `{}`",
-                        t.name
+                        record.name
                     )));
                 }
-                if existing.key_options.single != t.key_options.single {
-                    single_changes.push((existing_id, t.key_options.single));
+                if existing.key_options.single != declared.key_options.single {
+                    single_changes.push((existing_id, declared.key_options.single));
                 }
             }
         }
 
         // Backup, drop the old record, reinstall the additive parts.
         let backup = self.clone();
-        // Remove the record so install() doesn't trip the duplicate check.
-        let prev_record = self.installed_modules.remove(&new.id).unwrap();
+        let prev_record = self.installed_modules.remove(&module_id).expect("checked above");
+        let mut installers = prev_record.installers.clone();
+        if !installers.iter().any(|known| known == installer) {
+            installers.push(installer.to_owned());
+        }
 
-        match self.install_inner(new) {
+        match self.install_records(&compiled, installers) {
             Ok(mut res) => {
                 // Carry over previously installed_tags so scrub still
                 // covers them, plus any newly added.
@@ -423,6 +410,9 @@ impl OntologyState {
     /// module are kept. Implications added by this module are removed iff
     /// they aren't reproduced by another installed module's record.
     pub fn scrub(&mut self, module_id: &ModuleId) -> Result<usize, OntologyError> {
+        if self.installed_modules.get(module_id).is_some_and(|record| record.core) {
+            return Err(OntologyError::CoreModule(module_id.clone()));
+        }
         let record = self
             .installed_modules
             .remove(module_id)
@@ -497,26 +487,11 @@ impl OntologyState {
         }
     }
 
-    /// Resolution inside `module_id`'s declarations: its own tags and
-    /// aliases first, then [`Self::resolve`].
-    fn resolve_in_module(&self, module_id: &str, name: &str) -> Result<TagId, OntologyError> {
-        if let Some(&tag) = self.tags_by_uid.get(&module_tag_uid(module_id, name)) {
-            return Ok(tag);
-        }
-        if let Some(&tag) = self.names.get(&format!("{module_id}:{name}")) {
-            return Ok(tag);
-        }
-        self.resolve(name)
-    }
-
     /// Why a rule from `from` deriving `Attr(key, value)` cannot install: the key is
     /// single-valued, the value is not of its type, or such rules are not built yet.
-    fn value_rule_error(&self, module_id: &str, from: String, key: String, value: String) -> OntologyError {
-        let key_tag = match self.resolve_in_module(module_id, &key) {
-            Ok(tag) => tag,
-            Err(error) => return error,
-        };
-        let def = &self.tags[&key_tag];
+    fn value_rule_error(&self, from: TagId, key: TagId, value: &Value) -> OntologyError {
+        let (from, def) = (self.qualified_name(from), &self.tags[&key]);
+        let (key, value) = (self.qualified_name(key), value.as_text().unwrap_or_default().to_owned());
         if def.key_options.single {
             return OntologyError::RuleDerivesSingleValue { from, key };
         }
@@ -785,6 +760,9 @@ impl OntologyState {
                 version: String::new(),
                 name: LOCAL_MODULE_ID.to_owned(),
                 digest: [0; 32],
+                installers: Vec::new(),
+                core: false,
+                requires: Vec::new(),
                 installed_tags: Vec::new(),
                 installed_implications: Vec::new(),
                 installed_relations: Vec::new(),
@@ -933,34 +911,9 @@ impl OntologyState {
 
         for (id, def) in &self.tags {
             let uid = *self.uids.get(id).ok_or(OntologyError::MissingUid(*id))?;
-            let (kind, value_type) = match def.semantics {
-                TagSemantics::Label => (0, 0),
-                TagSemantics::Attribute { value_type } => (1, value_type_code(value_type)),
-            };
-            let record = TagRecord {
-                uid: uid.0,
-                name: def.name.clone(),
-                aliases: self
-                    .aliases
-                    .iter()
-                    .filter(|(_, target)| *target == id)
-                    .map(|(alias, _)| alias.clone())
-                    .collect(),
-                kind,
-                value_type,
-                collection: collection_code(def.collection),
-                hierarchy_sep: def.key_options.hierarchy_sep.map_or(0, u64::from),
-                ngram: u64::from(def.key_options.ngram),
-                storage: def.storage.as_ref().map(|policy| storage_record(&def.name, policy)).transpose()?,
-                provenance: modules
-                    .iter()
-                    .filter(|(module, _)| module.installed_tags.contains(id))
-                    .map(|(_, uid)| *uid)
-                    .collect(),
-                record_field: 0,
-                inverse: None,
-                flags: if def.key_options.single { TAG_FLAG_SINGLE } else { 0 },
-            };
+            let aliases = self.aliases.iter().filter(|(_, target)| *target == id).map(|(alias, _)| alias.clone()).collect();
+            let provenance = modules.iter().filter(|(module, _)| module.installed_tags.contains(id)).map(|(_, uid)| *uid).collect();
+            let record = tag_record(def, uid.0, aliases, provenance)?;
             records.insert(key(RECORD_KIND_TAG, u64::from(id.raw()), 0), record.encode());
         }
 
@@ -1004,10 +957,10 @@ impl OntologyState {
                 id: module.id.clone(),
                 module_version: module.version.clone(),
                 name: module.name.clone(),
-                installers: vec![module.id.clone()],
-                core: false,
+                installers: module.installers.clone(),
+                core: module.core,
                 digest: module.digest,
-                requires: Vec::new(),
+                requires: module.requires.clone(),
             };
             let high = u64::from_be_bytes(uid[..8].try_into().expect("8 bytes"));
             let low = u64::from_be_bytes(uid[8..].try_into().expect("8 bytes"));
@@ -1028,6 +981,9 @@ impl OntologyState {
                 version: record.module_version,
                 name: record.name,
                 digest: record.digest,
+                installers: record.installers,
+                core: record.core,
+                requires: record.requires,
                 installed_tags: Vec::new(),
                 installed_implications: Vec::new(),
                 installed_relations: Vec::new(),
@@ -1036,26 +992,7 @@ impl OntologyState {
         for (&(_, tag_id, _), bytes) in records.range((RECORD_KIND_TAG, 0, 0)..(RECORD_KIND_RULE, 0, 0)) {
             let record = TagRecord::decode(bytes)?;
             let id = TagId::new(u32::try_from(tag_id).map_err(|_| OntologyError::Unsupported("tag id above u32"))?);
-            let semantics = match record.kind {
-                0 => TagSemantics::Label,
-                1 => TagSemantics::Attribute { value_type: value_type_from_code(record.value_type)? },
-                _ => return Err(OntologyError::Unsupported("tag kind")),
-            };
-            let collection = collection_from_code(record.collection)?;
-            let key_options = KeyOptions {
-                hierarchy_sep: match record.hierarchy_sep {
-                    0 => None,
-                    code => Some(
-                        u32::try_from(code)
-                            .ok()
-                            .and_then(char::from_u32)
-                            .ok_or(OntologyError::Unsupported("hierarchy separator code point"))?,
-                    ),
-                },
-                ngram: u8::try_from(record.ngram).map_err(|_| OntologyError::Unsupported("n-gram length"))?,
-                single: record.flags & TAG_FLAG_SINGLE != 0,
-            };
-            let storage = record.storage.as_ref().map(storage_policy).transpose()?;
+            let definition = tag_definition(id, &record)?;
             for uid in &record.provenance {
                 let module_id = module_ids.get(uid).ok_or(OntologyError::UnknownModuleUid(*uid))?;
                 state.installed_modules.get_mut(module_id).expect("loaded above").installed_tags.push(id);
@@ -1066,15 +1003,7 @@ impl OntologyState {
             state.uids.insert(id, TagUid(record.uid));
             state.tags_by_uid.insert(TagUid(record.uid), id);
             state.dag.add_tag(id);
-            state.tags.insert(id, TagDefinition {
-                id,
-                name: record.name,
-                semantics,
-                collection,
-                key_options,
-                implies: Vec::new(),
-                storage,
-            });
+            state.tags.insert(id, definition);
         }
 
         for (&(_, rule_id, _), bytes) in records.range((RECORD_KIND_RULE, 0, 0)..(RECORD_KIND_MODULE, 0, 0)) {
@@ -1114,6 +1043,63 @@ impl OntologyState {
 
 /// `TagRecord.flags` bit 3 on an attribute key: single-valued.
 const TAG_FLAG_SINGLE: u64 = 1 << 3;
+
+/// Installer recorded when none is named (ONTOLOGY-DESIGN "CLI").
+pub const DEFAULT_INSTALLER: &str = "user";
+
+/// The record of tag `def` under `uid`, with its aliases and provenance.
+pub(crate) fn tag_record(def: &TagDefinition, uid: Uid, aliases: Vec<String>, provenance: Vec<Uid>) -> Result<TagRecord, OntologyError> {
+    let (kind, value_type) = match def.semantics {
+        TagSemantics::Label => (0, 0),
+        TagSemantics::Attribute { value_type } => (1, value_type_code(value_type)),
+    };
+    Ok(TagRecord {
+        uid,
+        name: def.name.clone(),
+        aliases,
+        kind,
+        value_type,
+        collection: collection_code(def.collection),
+        hierarchy_sep: def.key_options.hierarchy_sep.map_or(0, u64::from),
+        ngram: u64::from(def.key_options.ngram),
+        storage: def.storage.as_ref().map(|policy| storage_record(&def.name, policy)).transpose()?,
+        provenance,
+        record_field: 0,
+        inverse: None,
+        flags: if def.key_options.single { TAG_FLAG_SINGLE } else { 0 },
+    })
+}
+
+/// The definition a tag record holds, as tag `id`.
+pub(crate) fn tag_definition(id: TagId, record: &TagRecord) -> Result<TagDefinition, OntologyError> {
+    let semantics = match record.kind {
+        0 => TagSemantics::Label,
+        1 => TagSemantics::Attribute { value_type: value_type_from_code(record.value_type)? },
+        _ => return Err(OntologyError::Unsupported("tag kind")),
+    };
+    let key_options = KeyOptions {
+        hierarchy_sep: match record.hierarchy_sep {
+            0 => None,
+            code => Some(
+                u32::try_from(code)
+                    .ok()
+                    .and_then(char::from_u32)
+                    .ok_or(OntologyError::Unsupported("hierarchy separator code point"))?,
+            ),
+        },
+        ngram: u8::try_from(record.ngram).map_err(|_| OntologyError::Unsupported("n-gram length"))?,
+        single: record.flags & TAG_FLAG_SINGLE != 0,
+    };
+    Ok(TagDefinition {
+        id,
+        name: record.name.clone(),
+        semantics,
+        collection: collection_from_code(record.collection)?,
+        key_options,
+        implies: Vec::new(),
+        storage: record.storage.as_ref().map(storage_policy).transpose()?,
+    })
+}
 
 /// Whether a re-declaration matches a tag's kind, value type, collection
 /// flavour and key options ("Sharing a tag").
@@ -1358,15 +1344,21 @@ mod tests {
     }
 
     #[test]
-    fn install_duplicate_module_id_errors() {
+    fn a_second_installer_adds_itself_and_changes_nothing_else() {
+        let (_dir, dev) = fresh_device();
         let mut state = OntologyState::new();
-        state
-            .install(module("core", vec![label("a")], &[]))
-            .unwrap();
-        let err = state
-            .install(module("core", vec![label("b")], &[]))
-            .unwrap_err();
-        assert!(matches!(err, OntologyError::ModuleAlreadyInstalled(_)));
+        let compiled = module("core", vec![label("a")], &[("a", "a2")]).compile().unwrap_err();
+        assert!(matches!(compiled, OntologyError::UnknownTag(_)), "a bare name the module does not declare");
+        let compiled = module("core", vec![label("a"), label("b")], &[("a", "b")]).compile().unwrap();
+        state.install_compiled(compiled.clone(), "music-app").unwrap();
+        let before = (state.tags.clone(), state.dag.edges().collect::<Vec<_>>(), state.next_tag_id);
+        let result = state.install_compiled(compiled, "photo-app").unwrap();
+        assert_eq!((result.tags_registered, result.implications_added), (0, 0));
+        assert_eq!((state.tags.clone(), state.dag.edges().collect::<Vec<_>>(), state.next_tag_id), before);
+        assert_eq!(state.installed_modules["core"].installers, ["music-app", "photo-app"]);
+        state.flush_to_region(&dev, 0).unwrap();
+        let back = OntologyState::load_from_region(&dev, 0).unwrap();
+        assert_eq!(back.installed_modules["core"].installers, ["music-app", "photo-app"]);
     }
 
     #[test]
@@ -1708,153 +1700,26 @@ mod tests {
         ));
     }
 
-    const FLAVOURS_SOURCE: &str = r#"
-[module]
-id = "flavours"
-version = "1.0.0"
-name = "Flavours"
-
-[[tags]]
-name = "location"
-kind = "attribute"
-value_type = "text"
-hierarchy = "/"
-
-[[tags]]
-name = "title"
-kind = "attribute"
-value_type = "text"
-ngram = 3
-
-[[tags]]
-name = "build-state"
-kind = "attribute"
-value_type = "text"
-single = true
-
-[[tags]]
-name = "playlist"
-kind = "attribute"
-value_type = "text"
-collection = "ordered"
-
-[[tags]]
-name = "project"
-kind = "attribute"
-value_type = "text"
-collection = "grouping"
-
-[[tags]]
-name = "top-ten"
-kind = "label"
-collection = "ranked"
-"#;
-
     #[test]
-    fn key_flavours_and_options_round_trip_through_source_and_the_region() {
-        let module = OntologyModule::from_toml(FLAVOURS_SOURCE).unwrap();
-        assert_eq!(OntologyModule::from_toml(&module.to_toml().unwrap()).unwrap(), module);
-        let (_dir, dev) = fresh_device();
-        let mut state = OntologyState::new();
-        state.install(module).unwrap();
-        state.flush_to_region(&dev, 0).unwrap();
-        let back = OntologyState::load_from_region(&dev, 0).unwrap();
-        let tag = |name: &str| &back.tags[&back.names[name]];
-        assert_eq!(tag("location").key_options, KeyOptions { hierarchy_sep: Some('/'), ..KeyOptions::default() });
-        assert_eq!(tag("title").key_options.ngram, 3);
-        assert!(tag("build-state").key_options.single);
-        assert_eq!(tag("playlist").collection, Collection::Ordered);
-        assert_eq!(tag("project").collection, Collection::Grouping);
-        assert_eq!((tag("top-ten").semantics.clone(), tag("top-ten").collection), (TagSemantics::Label, Collection::Ranked));
-        for name in ["location", "title", "build-state", "playlist", "project", "top-ten"] {
-            assert_eq!(tag(name), &state.tags[&state.names[name]], "{name} round-trips whole");
-        }
-    }
-
-    #[test]
-    fn key_options_on_labels_mutual_exclusion_and_rules_deriving_single_values_fail() {
+    fn a_label_with_a_key_option_fails_install() {
         let mut state = OntologyState::new();
         let mut favourite = label("favourite");
         favourite.key_options.single = true;
         let err = state.install(module("labels", vec![favourite], &[])).unwrap_err();
         assert!(matches!(err, OntologyError::KeyOptionOnLabel(name) if name == "favourite"));
-        let long_grams = FLAVOURS_SOURCE.replace("ngram = 3", "ngram = 15");
-        let err = state.install(OntologyModule::from_toml(&long_grams).unwrap()).unwrap_err();
-        assert!(matches!(err, OntologyError::NgramTooLong(name) if name == "title"));
-
-        let mutex = "[module]\nid = \"m\"\nversion = \"1\"\nname = \"m\"\n\n[[relations]]\nfrom = \"active\"\nkind = \"mutually-exclusive\"\nto = \"discontinued\"\n";
-        assert!(matches!(OntologyModule::from_toml(mutex), Err(OntologyError::MutuallyExclusive { .. })));
-
-        let deriving = |key: &str, value: &str| {
-            let source = format!(
-                "{FLAVOURS_SOURCE}\n[[tags]]\nname = \"rebuilt\"\nkind = \"label\"\n\n[[implications]]\nfrom = \"rebuilt\"\nto = {{ key = \"{key}\", value = \"{value}\" }}\n"
-            );
-            OntologyState::new().install(OntologyModule::from_toml(&source).unwrap()).unwrap_err()
-        };
-        assert!(matches!(
-            deriving("build-state", "stale"),
-            OntologyError::RuleDerivesSingleValue { from, key } if from == "rebuilt" && key == "build-state"
-        ));
-        assert!(matches!(deriving("playlist", "workout"), OntologyError::Unsupported(_)), "TODO(ONTOLOGY6)");
         assert!(state.tags.is_empty() && state.installed_modules.is_empty());
     }
 
     #[test]
-    fn an_upgrade_may_turn_a_key_single_and_nothing_else_about_it() {
-        let mut state = OntologyState::new();
-        let multi = FLAVOURS_SOURCE.replace("single = true\n", "");
-        state.install(OntologyModule::from_toml(&multi).unwrap()).unwrap();
-        let build_state = state.names["build-state"];
-        assert!(!state.tags[&build_state].key_options.single);
-        state.upgrade(OntologyModule::from_toml(FLAVOURS_SOURCE).unwrap()).unwrap();
-        assert!(state.tags[&build_state].key_options.single);
-        let reflavoured = FLAVOURS_SOURCE.replace("collection = \"ordered\"", "collection = \"ranked\"");
-        assert!(state.upgrade(OntologyModule::from_toml(&reflavoured).unwrap()).is_err());
-        assert_eq!(state.tags[&state.names["playlist"]].collection, Collection::Ordered);
-    }
-
-    #[test]
-    fn an_element_constraint_installs_as_a_requires_rule() {
-        let source = r#"
-[module]
-id = "systems.metta.music"
-version = "1.0.0"
-name = "Music"
-
-[[tags]]
-name = "audio"
-kind = "label"
-
-[[tags]]
-name = "playlist"
-kind = "attribute"
-collection = "ordered"
-element_constraint = "audio"
-"#;
-        let (_dir, dev) = fresh_device();
-        let mut state = OntologyState::new();
-        state.install(OntologyModule::from_toml(source).unwrap()).unwrap();
-        state.flush_to_region(&dev, 0).unwrap();
-        let back = OntologyState::load_from_region(&dev, 0).unwrap();
-        let (playlist, audio) = (back.names["playlist"], back.names["audio"]);
-        assert_eq!(back.relations, vec![(playlist, TagRelation::Requires, audio)]);
-        assert_eq!(back.tags[&playlist].collection, Collection::Ordered);
-        assert_eq!(
-            back.installed_modules["systems.metta.music"].installed_relations,
-            vec![(playlist, TagRelation::Requires, audio)]
-        );
-    }
-
-    #[test]
-    fn an_encryption_policy_fails_to_persist() {
-        let (_dir, dev) = fresh_device();
+    fn an_encryption_policy_fails_to_compile() {
         let mut state = OntologyState::new();
         let policy = StoragePolicy {
             encryption: Some(mimisbrunnr_types::EncryptionMode::Xts),
             ..Default::default()
         };
-        state.install(module("x", vec![label_with_storage("secret", policy)], &[])).unwrap();
-        assert!(matches!(state.flush_to_region(&dev, 0), Err(OntologyError::EncryptionPolicy(_))));
+        // TODO(ENCRYPTION6): the encryption element of a tag's storage policy.
+        let err = state.install(module("x", vec![label_with_storage("secret", policy)], &[])).unwrap_err();
+        assert!(matches!(err, OntologyError::EncryptionPolicy(_)));
     }
 
     #[test]
@@ -2061,6 +1926,9 @@ element_constraint = "audio"
             version: "0.1.0".into(),
             name: "B".into(),
             digest: [0; 32],
+            installers: vec![DEFAULT_INSTALLER.into()],
+            core: false,
+            requires: vec![],
             installed_tags: vec![],
             installed_implications: vec![],
             installed_relations: vec![(a, TagRelation::Requires, b)],

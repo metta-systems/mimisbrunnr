@@ -129,8 +129,13 @@ struct QueryArgs {
 enum OntologyAction {
     /// List installed modules.
     List,
-    /// Install a module from `<file.toml>`.
-    Install { file: PathBuf },
+    /// Compile a module source `<file.toml>` and install it.
+    Install {
+        file: PathBuf,
+        /// The application installing it; the module stays while any installer remains.
+        #[arg(long, default_value = mimisbrunnr::ontology::DEFAULT_INSTALLER)]
+        installer: String,
+    },
     /// Remove an installed module by id.
     Remove { module_id: String },
     /// Show tags not registered by any installed module.
@@ -291,8 +296,8 @@ fn run<W: Write>(
                 commands::run_ontology_list(engine, out)?;
                 Ok(false)
             }
-            OntologyAction::Install { file } => {
-                commands::run_ontology_install(engine, out, &file)?;
+            OntologyAction::Install { file, installer } => {
+                commands::run_ontology_install(engine, out, &file, &installer)?;
                 Ok(true)
             }
             OntologyAction::Remove { module_id } => {

@@ -35,8 +35,7 @@ use {
 };
 
 use mimisbrunnr::{
-    engine::{DiskEngine, Durability::Sync as SYNC, EngineError},
-    ontology::OntologyError,
+    engine::{DiskEngine, Durability::Sync as SYNC},
     types::{ObjectId, TagId, Value},
 };
 
@@ -129,7 +128,7 @@ pub fn run_manifest(
     for module_path in &manifest.ontology {
         let resolved = manifest_directory.join(module_path);
         match install_ontology(&mut engine, &resolved) {
-            Ok(()) => {
+            Ok(true) => {
                 report.modules_installed += 1;
                 if !quiet {
                     println!("ontology {}", resolved.display());
@@ -137,9 +136,9 @@ pub fn run_manifest(
             }
             // The module is already in the pool (e.g. installed by
             // `mimir ontology install`): its tags are available, nothing to do.
-            Err(EngineError::Ontology(OntologyError::ModuleAlreadyInstalled(module_id))) => {
+            Ok(false) => {
                 if !quiet {
-                    println!("ontology {} (already installed as {module_id})", resolved.display());
+                    println!("ontology {} (already installed)", resolved.display());
                 }
             }
             Err(error) => return Err(format!("ontology {}: {error}", resolved.display())),
@@ -458,7 +457,8 @@ name = "year"
 kind = "attribute"
 value_type = "int"
 
-[[implications]]
+[[rules]]
+kind = "implies"
 from = "electronic"
 to = "media"
 "#;
