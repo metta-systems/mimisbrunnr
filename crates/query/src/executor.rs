@@ -149,6 +149,7 @@ impl<'a> QueryExecutor<'a> {
         Ok(match query {
             Query::HasTag(tag) => Plan::Postings(self.terms.tag_objects(*tag).into_iter().collect()),
             Query::HasAttr { key, op, value } => self.compile_attr(*key, *op, value)?,
+            Query::Under { key, path } => Plan::Postings(self.terms.under_postings(*key, path)),
             // The subjects with an edge to `target`: the relation term's postings.
             Query::Related { predicate, target } => Plan::Postings(
                 self.terms.relation_term_id(*predicate, *target).and_then(|term_id| self.terms.term_objects(term_id)).into_iter().collect(),

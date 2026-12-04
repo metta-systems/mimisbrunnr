@@ -545,6 +545,12 @@ fn plan_like(
     }
 
     let key = resolve_tag(column, ontology)?;
+    // `'/usr/lib/%'` on a hierarchical key: everything under `/usr/lib`.
+    if let (false, true, Some(separator)) = (has_lead, has_trail, ontology.tags.get(&key).and_then(|def| def.key_options.hierarchy_sep))
+        && let Some(path) = pattern[..pattern.len() - 1].strip_suffix(separator)
+    {
+        return Ok(Query::Under { key, path: Value::Text(path.to_string()) });
+    }
     let (op, needle) = match (has_lead, has_trail) {
         (false, true) => (CmpOp::Prefix, &pattern[..pattern.len() - 1]),
         (true, false) => (CmpOp::Contains, &pattern[1..]),
@@ -901,6 +907,18 @@ mod tests {
                 value: Value::Text("lock".into())
             }
         );
+    }
+
+    #[test]
+    fn like_on_a_hierarchical_key_ending_in_the_separator_is_under() {
+        let mut ont = OntologyState::new();
+        let source = "[module]\nid = \"m\"\nversion = \"1\"\nname = \"m\"\n\n[[tags]]\nname = \"unix_path\"\nkind = \"attribute\"\nvalue_type = \"text\"\nhierarchy = \"/\"\n";
+        ont.install(mimisbrunnr_ontology::OntologyModule::from_toml(source).unwrap()).unwrap();
+        let key = ont.names["unix_path"];
+        let p = plan("SELECT * FROM objects WHERE unix_path LIKE '/usr/lib/%'", &ont).unwrap();
+        assert_eq!(p.query, Query::Under { key, path: Value::Text("/usr/lib".into()) });
+        let p = plan("SELECT * FROM objects WHERE unix_path LIKE '/usr/li%'", &ont).unwrap();
+        assert_eq!(p.query, Query::HasAttr { key, op: CmpOp::Prefix, value: Value::Text("/usr/li".into()) });
     }
 
     #[test]

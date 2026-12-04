@@ -494,6 +494,18 @@ impl TermIndex {
         postings
     }
 
+    /// `Under(key, path)`: the postings holding every object whose `key` value is `path` or
+    /// lies below it, through the nearest roll-ups (INDEX-DESIGN§4.2 "Subtree query"); on a
+    /// key that is not hierarchical, those of `path` alone.
+    pub fn under_postings(&self, key: TagId, path: &Value) -> Vec<&RoaringTreemap> {
+        let Some(node) = self.term_id_of(key, path) else { return Vec::new() };
+        if self.hierarchies.contains_key(&key) {
+            self.subtree_postings(node)
+        } else {
+            self.term_objects(node).into_iter().collect()
+        }
+    }
+
     /// The roll-up terms whose postings an object holding `term_id` belongs to:
     /// those of the node and its ancestors (INDEX-DESIGN§2.4).
     pub fn rollups_covering(&self, term_id: u64) -> Vec<u64> {
@@ -1513,6 +1525,56 @@ mod tests {
         let lib = node(&index, "/usr/lib");
         assert_eq!(index.gram_candidates(KEY, "lib").unwrap().iter().collect::<Vec<_>>(), [lib, leaf]);
         assert!(index.gram_candidates(KEY, "r/l").unwrap().is_empty(), "no gram spans a separator");
+    }
+
+    #[test]
+    fn under_matches_a_full_scan_over_a_hundred_thousand_paths() {
+        let mut index = paths();
+        let mut values = Vec::new();
+        for top in 0..10 {
+            for middle in 0..100 {
+                for leaf in 0..100 {
+                    let path = format!("/d{top}/s{middle}/f{leaf}");
+                    set(&mut index, KEY, Value::Text(path.clone()), values.len() as u64);
+                    values.push(path);
+                }
+            }
+        }
+        for path in ["", "/d3", "/d3/s42", "/d3/s42/f7", "/d9/s99", "/nowhere"] {
+            let expected: RoaringTreemap = values
+                .iter()
+                .enumerate()
+                .filter(|(_, value)| *value == path || value.starts_with(&format!("{path}/")))
+                .map(|(local, _)| object(local as u64).to_u64())
+                .collect();
+            let postings = index.under_postings(KEY, &Value::Text(path.into()));
+            assert!(postings.len() as u64 <= 1 + ROLLUP_THRESHOLD, "`{path}` reads {} posting lists", postings.len());
+            assert_eq!(postings.into_iter().fold(RoaringTreemap::new(), |union, objects| union | objects), expected, "`{path}`");
+        }
+    }
+
+    #[test]
+    fn contains_across_separators_follows_the_split_rule() {
+        let mut index = paths();
+        let values = [
+            "/usr/lib/libc.so",     // `lib` then `libc…`
+            "/usr/xlib/libcrypto",  // a component ending in `lib`
+            "/lib/libc",            // at the top
+            "/usr/lib/x/libc",      // not adjacent
+            "/usr/libfoo/libc",     // `libfoo` does not end in `lib`
+            "/usr/lib/blibc",       // `blibc` does not start with `libc`
+            "/usr/lib/libc/deeper", // below a match
+        ];
+        for (local, value) in values.iter().enumerate() {
+            set(&mut index, KEY, Value::Text((*value).into()), local as u64);
+        }
+        let matched = |pattern: &str| -> Vec<u32> {
+            locals(index.contains_postings(KEY, pattern).into_iter().fold(RoaringTreemap::new(), |union, objects| union | objects))
+        };
+        assert_eq!(matched("lib/libc"), [0, 1, 2, 6]);
+        assert_eq!(matched("usr/lib/libc"), [0, 6], "an interior part is a whole component");
+        assert_eq!(matched("b/x/l"), [3]);
+        assert_eq!(matched("libc"), [0, 1, 2, 3, 4, 5, 6], "no separator: any component containing it");
     }
 
     fn paths() -> TermIndex {

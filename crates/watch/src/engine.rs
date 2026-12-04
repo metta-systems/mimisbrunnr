@@ -77,7 +77,7 @@ fn walk(query: &Query, out: &mut BTreeSet<TagId>) {
         Query::HasTag(t) | Query::IsA(t) => {
             out.insert(*t);
         }
-        Query::HasAttr { key, .. } => {
+        Query::HasAttr { key, .. } | Query::Under { key, .. } => {
             out.insert(*key);
         }
         Query::Related { predicate, .. } => {
@@ -660,7 +660,7 @@ fn walk_with_ontology(query: &Query, ontology: &OntologyState, out: &mut BTreeSe
                 }
             }
         }
-        Query::HasAttr { key, .. } => {
+        Query::HasAttr { key, .. } | Query::Under { key, .. } => {
             out.insert(*key);
         }
         Query::Related { predicate, .. } => {

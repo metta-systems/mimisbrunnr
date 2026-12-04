@@ -26,6 +26,7 @@ fn render(query: &Query, depth: usize, out: &mut String) {
                 value
             ));
         }
+        Query::Under { key, path } => out.push_str(&format!("Under(key={}, path={path})\n", key.raw())),
         Query::Related { predicate, target } => {
             out.push_str(&format!(
                 "Related(predicate={}, target={})\n",

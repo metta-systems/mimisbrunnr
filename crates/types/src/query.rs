@@ -37,6 +37,8 @@ pub enum Query {
     HasAttr { key: TagId, op: CmpOp, value: Value },
     /// Objects related to `target` via `predicate`.
     Related { predicate: TagId, target: ObjectId },
+    /// Hierarchical keys: objects whose `key` value is `path` or anything below it.
+    Under { key: TagId, path: Value },
     /// Intersection.
     And(Vec<Query>),
     /// Union.
@@ -64,8 +66,8 @@ impl CmpOp {
 impl Query {
     /// Write the stored form (QUERY-DESIGN§1.2), naming tags by the uid
     /// `uid_of` gives. `IsA` is written as `HasTag { direct: false }`, which
-    /// is also what `HasTag` means today. TODO(QUERY13): `HasTag { direct }`,
-    /// `HasKey` and `Under` in memory.
+    /// is also what `HasTag` means today. TODO(QUERY13): `HasTag { direct }`
+    /// and `HasKey` in memory.
     pub fn encode_stored(
         &self,
         writer: &mut CborWriter,
@@ -83,6 +85,11 @@ impl Query {
                 writer.bytes(&uid(*key)?.0);
                 writer.uint(CmpOp::ALL.iter().position(|candidate| candidate == op).expect("listed") as u64);
                 value.encode(writer)?;
+            }
+            Query::Under { key, path } => {
+                writer.variant(3, 2);
+                writer.bytes(&uid(*key)?.0);
+                path.encode(writer)?;
             }
             Query::Related { predicate, target } => {
                 writer.variant(4, 2);
@@ -121,9 +128,9 @@ impl Query {
         };
         let (index, fields) = reader.variant()?;
         let expected = match index {
-            0 | 4 => 2,
+            0 | 3 | 4 => 2,
             2 => 3,
-            1 | 3 => return Err(TypesError::QueryVariantUnsupported { index }),
+            1 => return Err(TypesError::QueryVariantUnsupported { index }),
             5..=7 => 1,
             _ => return Err(TypesError::UnknownVariant { type_name: "Query", index }),
         };
@@ -146,6 +153,7 @@ impl Query {
                     .ok_or(TypesError::UnknownVariant { type_name: "CmpOp", index: op_index })?;
                 Query::HasAttr { key, op, value: Value::decode(reader)? }
             }
+            3 => Query::Under { key: tag(reader)?, path: Value::decode(reader)? },
             4 => Query::Related { predicate: tag(reader)?, target: ObjectId::from_u64(reader.uint()?) },
             5 | 6 => {
                 let count = reader.array()?;
@@ -197,6 +205,11 @@ mod tests {
             (Query::HasTag(TagId::new(1)), has_tag.clone()),
             (Query::HasAttr { key: TagId::new(2), op: CmpOp::Gt, value: Value::Int(42) }, has_attr.clone()),
             (Query::Related { predicate: TagId::new(3), target: ObjectId::from_u64(7) }, related.clone()),
+            // Under: [3, key, path]; the path "/a" as the Value encoding [0, "/a"].
+            (
+                Query::Under { key: TagId::new(4), path: Value::Text("/a".into()) },
+                [vec![0x83, 0x03], uid_bytes(4), vec![0x82, 0x00, 0x62, b'/', b'a']].concat(),
+            ),
             (
                 Query::And(vec![Query::HasTag(TagId::new(1)), Query::HasAttr { key: TagId::new(2), op: CmpOp::Gt, value: Value::Int(42) }]),
                 [vec![0x82, 0x05, 0x82], has_tag.clone(), has_attr.clone()].concat(),

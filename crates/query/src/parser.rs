@@ -97,6 +97,13 @@ where
             push_value(value, out);
             out.push(')');
         }
+        Query::Under { key, path } => {
+            out.push_str("(under ");
+            out.push_str(&name_lookup(*key));
+            out.push(' ');
+            push_value(path, out);
+            out.push(')');
+        }
         Query::Related { predicate, target } => {
             out.push_str("(related ");
             out.push_str(&name_lookup(*predicate));
@@ -373,6 +380,10 @@ where
             };
             let value = parse_value(cursor)?;
             Query::HasAttr { key, op, value }
+        }
+        "under" => {
+            let key = parse_name_as_tag(cursor, resolver)?;
+            Query::Under { key, path: parse_value(cursor)? }
         }
         "related" => {
             let predicate = parse_name_as_tag(cursor, resolver)?;
