@@ -20,7 +20,7 @@ use clap::Parser;
 use eframe::egui;
 
 use mimisbrunnr::{
-    engine::{DiskEngine, OpKind, OpLogEntry},
+    engine::{DiskEngine, EngineError, OpKind, OpLogEntry},
     meta::ObjectRecord,
     ontology::TagSemantics,
     pool::{PoolConfig, PoolStatus},
@@ -214,14 +214,14 @@ pub struct OpLogEntryView {
 ///
 /// Reads the primary device's superblock + journal straight from disk (read
 /// path only) and walks the in-memory engine mirrors for the rest.
-pub fn build_snapshot(engine: &DiskEngine) -> Result<PoolSnapshot, mimisbrunnr::index::IndexError> {
+pub fn build_snapshot(engine: &DiskEngine) -> Result<PoolSnapshot, EngineError> {
     let pool_config = engine.config.clone();
     let pool_status = engine.pool.status();
     let node_id = engine.engine.node_id;
 
     let disks = collect_disks(engine, &pool_config);
     let tags = collect_tags(engine)?;
-    let objects = collect_objects(engine);
+    let objects = collect_objects(engine)?;
     let oplog = collect_oplog(&engine.engine.oplog);
     let wal_entries = collect_wal_entries(&engine.wal, engine.primary_device.as_ref());
     let wal_header = wal_header_view(&engine.wal);
@@ -346,7 +346,7 @@ fn root_pointer_view(rp: &RootPointer) -> RootPointerView {
     }
 }
 
-fn collect_tags(engine: &DiskEngine) -> Result<Vec<TagSnapshot>, mimisbrunnr::index::IndexError> {
+fn collect_tags(engine: &DiskEngine) -> Result<Vec<TagSnapshot>, EngineError> {
     let dag = &engine.engine.ontology.dag;
     let mut tags: Vec<TagSnapshot> = Vec::new();
     for tag in engine.engine.terms.tags() {
@@ -401,14 +401,14 @@ fn semantics_label(s: &TagSemantics) -> String {
     }
 }
 
-fn collect_objects(engine: &DiskEngine) -> Vec<ObjectSnapshot> {
+fn collect_objects(engine: &DiskEngine) -> Result<Vec<ObjectSnapshot>, EngineError> {
     let mut out = Vec::with_capacity(engine.engine.object_count());
     for (raw, rec) in engine.engine.object_table.iter() {
         let oid = ObjectId::from_u64(*raw);
         let mut direct_tags = Vec::new();
         let mut materialized_tags = Vec::new();
         let mut attrs = Vec::new();
-        for (assertion, origin) in &engine.engine.assertions_of(oid) {
+        for (assertion, origin) in &engine.engine.assertions_of(oid)? {
             match assertion {
                 Assertion::Tag(t) => match origin {
                     mimisbrunnr::types::TagOrigin::Direct => direct_tags.push(t.raw()),
@@ -443,7 +443,7 @@ fn collect_objects(engine: &DiskEngine) -> Vec<ObjectSnapshot> {
     }
     // Sort by node then local seq for stable presentation.
     out.sort_by_key(|o| (o.oid.node_id(), o.oid.local_seq()));
-    out
+    Ok(out)
 }
 
 fn format_value(v: &Value) -> String {

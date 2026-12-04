@@ -226,7 +226,7 @@ const DEFAULT_NEW_DISK_BYTES: u64 = 256 * 1024 * 1024;
 
 pub fn cmd_status(config_path: &Path) -> Result<(), BrunnrError> {
     let de = DiskEngine::open(config_path)?;
-    print_status(&de.status());
+    print_status(&de.status()?);
     Ok(())
 }
 
@@ -362,7 +362,7 @@ pub fn cmd_remove_disk(config_path: &Path, target: &str) -> Result<(), BrunnrErr
          (evacuation per SPECIFICATION-DESIGN§8.4 is not implemented yet).",
     );
     // Sanity-check the runtime state we just wrote.
-    let s = de.status();
+    let s = de.status()?;
     if let Some((_, state, _, _, _, _)) = s.pool.disks.iter().find(|(id, ..)| *id == disk_id)
         && *state == DiskState::Draining
     {
@@ -663,7 +663,7 @@ mod tests {
 
         // re-open succeeds and reports two disks.
         let de = DiskEngine::open(&cfg).unwrap();
-        let s = de.status();
+        let s = de.status().unwrap();
         assert_eq!(s.pool.node_id, 7);
         assert_eq!(s.pool.disk_count, 2);
     }
@@ -684,7 +684,7 @@ mod tests {
         cmd_create(&cfg, &specs, 1).unwrap();
 
         let de = DiskEngine::open(&cfg).unwrap();
-        let s = de.status();
+        let s = de.status().unwrap();
         assert_eq!(s.pool.disk_count, 2);
         assert_eq!(
             s.pool.by_tier.get(&StorageTier::Hot).unwrap().disk_count,
@@ -723,7 +723,7 @@ mod tests {
 
         // re-open sees both disks.
         let de = DiskEngine::open(&cfg).unwrap();
-        assert_eq!(de.status().pool.disk_count, 2);
+        assert_eq!(de.status().unwrap().pool.disk_count, 2);
     }
 
     #[test]
@@ -747,7 +747,7 @@ mod tests {
         cmd_remove_disk(&cfg, "1").unwrap();
 
         let de = DiskEngine::open(&cfg).unwrap();
-        let s = de.status();
+        let s = de.status().unwrap();
         let (_, state, _, _, _, _) = s.pool.disks.iter().find(|(id, ..)| *id == 1).unwrap();
         assert_eq!(*state, DiskState::Draining);
     }
@@ -773,7 +773,7 @@ mod tests {
         cmd_remove_disk(&cfg, p1.to_str().unwrap()).unwrap();
 
         let de = DiskEngine::open(&cfg).unwrap();
-        let s = de.status();
+        let s = de.status().unwrap();
         let (_, state, _, _, _, _) = s.pool.disks.iter().find(|(id, ..)| *id == 1).unwrap();
         assert_eq!(*state, DiskState::Draining);
     }

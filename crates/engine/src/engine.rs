@@ -202,18 +202,18 @@ impl Engine {
     // ----------------------------------------------------------------------
 
     /// The tags `oid` has: its direct tags and everything they imply.
-    fn tag_closure(&self, oid: ObjectId) -> std::collections::BTreeSet<TagId> {
-        self.closures.closure(self.forward_index.direct_tags(oid))
+    fn tag_closure(&self, oid: ObjectId) -> Result<std::collections::BTreeSet<TagId>, EngineError> {
+        Ok(self.closures.closure(self.forward_index.direct_tags(oid)?))
     }
 
     /// Add direct tag `tag` and post the tags it newly brings. Returns
     /// whether it was new.
     fn apply_add_tag(&mut self, oid: ObjectId, tag: TagId, modified_ns: i64) -> Result<bool, EngineError> {
-        let before = self.tag_closure(oid);
-        if !self.forward_index.add_tag(oid, tag, modified_ns) {
+        let before = self.tag_closure(oid)?;
+        if !self.forward_index.add_tag(oid, tag, modified_ns)? {
             return Ok(false);
         }
-        let gained: Vec<TagId> = self.tag_closure(oid).difference(&before).copied().collect();
+        let gained: Vec<TagId> = self.tag_closure(oid)?.difference(&before).copied().collect();
         for gained_tag in gained {
             self.terms.add_tag_member(gained_tag, oid)?;
         }
@@ -223,12 +223,12 @@ impl Engine {
     /// Remove direct tag `tag` and unpost the tags no remaining direct tag
     /// implies. Returns whether it was direct.
     fn apply_remove_tag(&mut self, oid: ObjectId, tag: TagId, modified_ns: i64) -> Result<bool, EngineError> {
-        let before = self.tag_closure(oid);
-        if !self.forward_index.remove_tag(oid, tag, modified_ns) {
+        let before = self.tag_closure(oid)?;
+        if !self.forward_index.remove_tag(oid, tag, modified_ns)? {
             return Ok(false);
         }
-        self.leave_collection(oid, u64::from(tag.raw()));
-        let lost: Vec<TagId> = before.difference(&self.tag_closure(oid)).copied().collect();
+        self.leave_collection(oid, u64::from(tag.raw()))?;
+        let lost: Vec<TagId> = before.difference(&self.tag_closure(oid)?).copied().collect();
         for lost_tag in lost {
             self.terms.remove_tag_member(lost_tag, oid)?;
         }
@@ -237,7 +237,7 @@ impl Engine {
 
     /// Add direct attribute or relation term `term_id` and its posting.
     fn apply_add_term(&mut self, oid: ObjectId, term_id: u64, modified_ns: i64) -> Result<bool, EngineError> {
-        if !self.forward_index.add_term(oid, term_id, modified_ns) {
+        if !self.forward_index.add_term(oid, term_id, modified_ns)? {
             return Ok(false);
         }
         self.terms.add_posting(term_id, oid)?;
@@ -250,14 +250,14 @@ impl Engine {
 
     /// Remove direct attribute or relation term `term_id` and its posting.
     fn apply_remove_term(&mut self, oid: ObjectId, term_id: u64, modified_ns: i64) -> Result<bool, EngineError> {
-        let removed = self.forward_index.remove_term(oid, term_id, modified_ns);
+        let removed = self.forward_index.remove_term(oid, term_id, modified_ns)?;
         if removed {
             self.terms.remove_posting(term_id, oid)?;
-            self.leave_collection(oid, term_id);
+            self.leave_collection(oid, term_id)?;
             // A roll-up stays while another of the object's terms lies under it.
             let kept: std::collections::BTreeSet<u64> = self
                 .forward_index
-                .entry(oid)
+                .entry(oid)?
                 .map(|entry| entry.terms.iter().flat_map(|term| self.terms.rollups_covering(*term)).collect())
                 .unwrap_or_default();
             for rollup in self.terms.rollups_covering(term_id) {
@@ -271,18 +271,19 @@ impl Engine {
 
     /// Drop `oid`'s place in collection `term_id`: its order slot names the
     /// one sequence key to remove.
-    fn leave_collection(&mut self, oid: ObjectId, term_id: u64) {
-        if let Some(order) = self.forward_index.remove_order_slot(oid, term_id) {
-            self.sequences.remove(term_id, order, oid);
+    fn leave_collection(&mut self, oid: ObjectId, term_id: u64) -> Result<(), EngineError> {
+        if let Some(order) = self.forward_index.remove_order_slot(oid, term_id)? {
+            self.sequences.remove(term_id, order, oid)?;
         }
+        Ok(())
     }
 
     /// Whether `oid` carries `term_id` directly, as a tag or another term.
-    fn carries_directly(&self, oid: ObjectId, term_id: u64) -> bool {
-        self.forward_index.entry(oid).is_some_and(|entry| match u32::try_from(term_id) {
+    fn carries_directly(&self, oid: ObjectId, term_id: u64) -> Result<bool, EngineError> {
+        Ok(self.forward_index.entry(oid)?.is_some_and(|entry| match u32::try_from(term_id) {
             Ok(tag) => entry.tags.contains(&TagId::new(tag)),
             Err(_) => entry.terms.contains(&term_id),
-        })
+        }))
     }
 
     /// Place `oid` at `order` in collection `term_id`, moving its one
@@ -291,11 +292,11 @@ impl Engine {
         if !self.is_sequenced(term_id) {
             return Err(EngineError::NotSequenced { term_id });
         }
-        if !self.carries_directly(oid, term_id) {
+        if !self.carries_directly(oid, term_id)? {
             return Err(EngineError::NotInCollection { oid, term_id });
         }
-        if let Some(previous) = self.forward_index.set_order_slot(oid, term_id, order) {
-            self.sequences.remove(term_id, previous, oid);
+        if let Some(previous) = self.forward_index.set_order_slot(oid, term_id, order)? {
+            self.sequences.remove(term_id, previous, oid)?;
         }
         self.sequences.insert(term_id, order, oid);
         Ok(())
@@ -320,7 +321,7 @@ impl Engine {
         if !self.ontology.tags.get(&key).is_some_and(|def| def.key_options.single) {
             return Ok(0);
         }
-        let others: Vec<u64> = self.forward_index.entry(oid).map_or_else(Vec::new, |entry| {
+        let others: Vec<u64> = self.forward_index.entry(oid)?.map_or_else(Vec::new, |entry| {
             entry
                 .terms
                 .iter()
@@ -336,10 +337,11 @@ impl Engine {
     }
 
     /// Respace `term_id` at 2²⁰ intervals and rewrite the order slots it moves.
-    pub(crate) fn apply_renumber(&mut self, term_id: u64) {
-        for (oid, order) in self.sequences.renumber(term_id) {
-            self.forward_index.set_order_slot(oid, term_id, order);
+    pub(crate) fn apply_renumber(&mut self, term_id: u64) -> Result<(), EngineError> {
+        for (oid, order) in self.sequences.renumber(term_id)? {
+            self.forward_index.set_order_slot(oid, term_id, order)?;
         }
+        Ok(())
     }
 
     /// Place `oid` at `order` in collection `term_id`: a position for an
@@ -355,38 +357,43 @@ impl Engine {
     }
 
     /// Respace collection `term_id`.
-    pub fn renumber_sequence(&mut self, term_id: u64) {
-        self.apply_renumber(term_id);
+    pub fn renumber_sequence(&mut self, term_id: u64) -> Result<(), EngineError> {
+        self.apply_renumber(term_id)?;
         let ts = self.clock.now();
         self.oplog.record(OpKind::RenumberSequence { term_id }, 0, ts);
+        Ok(())
     }
 
     /// The position after the last member of ordered collection `term_id`.
-    pub fn append_order(&mut self, term_id: u64) -> Option<u64> {
-        self.sequences.next_append_order(term_id)
+    pub fn append_order(&mut self, term_id: u64) -> Result<Option<u64>, EngineError> {
+        Ok(self.sequences.next_append_order(term_id)?)
     }
 
     /// The midpoint between `after` and `before` (either absent at an end)
     /// in ordered collection `term_id`, read from their order slots; `None`
     /// when they are adjacent and the collection needs renumbering first.
-    pub fn order_between(&self, term_id: u64, after: Option<ObjectId>, before: Option<ObjectId>) -> Option<u64> {
-        let low = after.map_or(Some(0), |oid| self.forward_index.order_slot(oid, term_id))?;
+    pub fn order_between(&self, term_id: u64, after: Option<ObjectId>, before: Option<ObjectId>) -> Result<Option<u64>, EngineError> {
+        let low = match after {
+            Some(oid) => self.forward_index.order_slot(oid, term_id)?,
+            None => Some(0),
+        };
+        let Some(low) = low else { return Ok(None) };
         let high = match before {
             Some(oid) => self.forward_index.order_slot(oid, term_id)?,
-            None => low.checked_add(2 * mimisbrunnr_index::SEQUENCE_SPACING)?,
+            None => low.checked_add(2 * mimisbrunnr_index::SEQUENCE_SPACING),
         };
-        (high > low + 1).then(|| low + (high - low) / 2)
+        Ok(high.and_then(|high| (high > low + 1).then(|| low + (high - low) / 2)))
     }
 
     /// Drop `oid` from the postings of every term of its closure.
     fn remove_postings(&mut self, oid: ObjectId) -> Result<(), EngineError> {
         let orders: Vec<(u64, u64)> =
-            self.forward_index.entry(oid).map(|entry| entry.orders.iter().map(|(term, order)| (*term, *order)).collect()).unwrap_or_default();
+            self.forward_index.entry(oid)?.map(|entry| entry.orders.iter().map(|(term, order)| (*term, *order)).collect()).unwrap_or_default();
         for (term_id, order) in orders {
-            self.sequences.remove(term_id, order, oid);
+            self.sequences.remove(term_id, order, oid)?;
         }
-        let tags = self.tag_closure(oid);
-        let terms: Vec<u64> = self.forward_index.entry(oid).map(|entry| entry.terms.iter().copied().collect()).unwrap_or_default();
+        let tags = self.tag_closure(oid)?;
+        let terms: Vec<u64> = self.forward_index.entry(oid)?.map(|entry| entry.terms.iter().copied().collect()).unwrap_or_default();
         for tag in tags {
             self.terms.remove_tag_member(tag, oid)?;
         }
@@ -420,12 +427,12 @@ impl Engine {
 
     /// Everything `oid` asserts, for display: direct tags, the tags they
     /// imply (`Materialized`), attributes and relations.
-    pub fn assertions_of(&self, oid: ObjectId) -> Vec<(Assertion, TagOrigin)> {
-        let Some(entry) = self.forward_index.entry(oid) else {
-            return Vec::new();
+    pub fn assertions_of(&self, oid: ObjectId) -> Result<Vec<(Assertion, TagOrigin)>, EngineError> {
+        let Some(entry) = self.forward_index.entry(oid)? else {
+            return Ok(Vec::new());
         };
         let mut assertions: Vec<(Assertion, TagOrigin)> = self
-            .tag_closure(oid)
+            .tag_closure(oid)?
             .into_iter()
             .map(|tag| {
                 let origin = if entry.tags.contains(&tag) { TagOrigin::Direct } else { TagOrigin::Materialized };
@@ -439,7 +446,7 @@ impl Engine {
                 assertions.push((Assertion::Relation { predicate, target }, TagOrigin::Direct));
             }
         }
-        assertions
+        Ok(assertions)
     }
 
     /// Add direct tag `tag`; the tags it implies are posted with it.
@@ -637,26 +644,26 @@ impl Engine {
 
     /// Whether `oid`'s resolved storage policy sets an encryption mode of its own
     /// (SPECIFICATION-DESIGN§3.5), which keeps its content out of the record.
-    pub fn policy_encrypts(&self, oid: ObjectId) -> bool {
-        let direct: Vec<TagId> = self.forward_index.direct_tags(oid).into_iter().collect();
+    pub fn policy_encrypts(&self, oid: ObjectId) -> Result<bool, EngineError> {
+        let direct = self.forward_index.direct_tags(oid)?;
         let policy = self.ontology.resolve_policy(&direct, &mimisbrunnr_types::StoragePolicy::default());
-        policy.encryption.is_some_and(|mode| mode != mimisbrunnr_types::EncryptionMode::None)
+        Ok(policy.encryption.is_some_and(|mode| mode != mimisbrunnr_types::EncryptionMode::None))
     }
 
     /// Take an `Inline` object's content out of its record once its policy encrypts it
     /// (METADATA-DESIGN§1.2), leaving it located elsewhere with the same length and hash;
     /// `None` when the content is not inline or the policy sets no encryption.
-    pub fn move_out_if_encrypted(&mut self, oid: ObjectId) -> Option<Vec<u8>> {
-        if !self.policy_encrypts(oid) {
-            return None;
+    pub fn move_out_if_encrypted(&mut self, oid: ObjectId) -> Result<Option<Vec<u8>>, EngineError> {
+        if !self.policy_encrypts(oid)? {
+            return Ok(None);
         }
-        let record = self.object_table.get(oid.to_u64())?;
-        let content = record.inline_content()?.to_vec();
+        let Some(record) = self.object_table.get(oid.to_u64()) else { return Ok(None) };
+        let Some(content) = record.inline_content().map(<[u8]>::to_vec) else { return Ok(None) };
         let (length, content_hash) = (record.length, record.content_hash);
-        let record = self.object_table.get_mut(oid.to_u64())?;
+        let Some(record) = self.object_table.get_mut(oid.to_u64()) else { return Ok(None) };
         // TODO(BLOB1): a real extent or packed slot, encrypted as the policy says (ENCRYPTION5).
         record.set_extent(&ExtentLocator::default(), 0, length, length, content_hash);
-        Some(content)
+        Ok(Some(content))
     }
 
     /// The index changes not yet flushed are journaled at or before `lsn`.
@@ -775,7 +782,8 @@ impl Engine {
             // key's holders (ONTOLOGY18 measures).
             let objects: Vec<ObjectId> = self
                 .forward_index
-                .iter()
+                .entries()?
+                .into_iter()
                 .filter(|(_, entry)| {
                     entry.terms.iter().filter(|&&term_id| self.terms.term(term_id).is_some_and(|(term_key, _)| term_key == key)).count() > 1
                 })
@@ -854,7 +862,7 @@ impl Engine {
             rec.set_state(ObjectState::Tombstoned);
         }
         self.remove_postings(oid)?;
-        self.forward_index.remove_object(oid);
+        self.forward_index.remove_object(oid)?;
         Ok(())
     }
 

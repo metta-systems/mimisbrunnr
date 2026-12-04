@@ -11,7 +11,10 @@
 //! an empty value; the INDEX-DESIGN§3.3 text gives the two flavours different
 //! key shapes in one tree (open as INDEX-D5).
 
-use std::collections::BTreeSet;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use {
     mimisbrunnr_storage::{
@@ -53,10 +56,13 @@ pub fn encode_score(score: f32) -> u64 {
     u64::from(if bits >> 31 == 0 { bits ^ (1 << 31) } else { !bits })
 }
 
-/// Every collection's members in order.
+/// Every collection's members in order: the tree on the device, read through it, and the
+/// keys added or removed since its last flush.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SequenceIndex {
-    keys: BTreeSet<(u64, u64, u64)>,
+    /// `(term_id, order, oid)` → whether the key is present, for the keys changed since
+    /// the last flush.
+    changed: BTreeMap<(u64, u64, u64), bool>,
     /// Range reads so far: what moving or removing one member must not do.
     scans: u64,
     tree: LiveTree<SequenceKey>,
@@ -73,14 +79,21 @@ impl SequenceIndex {
 
     /// Place `oid` at `order` in collection `term_id`.
     pub fn insert(&mut self, term_id: u64, order: u64, oid: ObjectId) {
-        self.keys.insert((term_id, order, oid.to_u64()));
+        self.changed.insert((term_id, order, oid.to_u64()), true);
         self.tree.touch(sequence_key(term_id, order, oid.to_u64()));
     }
 
-    /// Remove `oid`'s key at `order` in `term_id`, read from its order slot.
-    pub fn remove(&mut self, term_id: u64, order: u64, oid: ObjectId) -> bool {
+    /// Remove `oid`'s key at `order` in `term_id`, read from its order slot. Returns
+    /// whether it was there.
+    pub fn remove(&mut self, term_id: u64, order: u64, oid: ObjectId) -> Result<bool, IndexError> {
+        let key = (term_id, order, oid.to_u64());
+        let present = match self.changed.get(&key) {
+            Some(present) => *present,
+            None => self.tree.read(&sequence_key(term_id, order, oid.to_u64()))?.is_some(),
+        };
+        self.changed.insert(key, false);
         self.tree.touch(sequence_key(term_id, order, oid.to_u64()));
-        self.keys.remove(&(term_id, order, oid.to_u64()))
+        Ok(present)
     }
 
     /// The changes not yet flushed are journaled at or before `lsn`.
@@ -99,24 +112,33 @@ impl SequenceIndex {
     }
 
     /// Members of `term_id` in order, with their orders.
-    pub fn members(&mut self, term_id: u64) -> Vec<(u64, ObjectId)> {
+    pub fn members(&mut self, term_id: u64) -> Result<Vec<(u64, ObjectId)>, IndexError> {
         self.scans += 1;
-        self.sequence(term_id).collect()
+        self.sequence(term_id)
     }
 
     /// Members of `term_id` in order, with their orders, for queries; the scan count
     /// tracks the write path only.
-    pub fn sequence(&self, term_id: u64) -> impl Iterator<Item = (u64, ObjectId)> + '_ {
-        self.keys
-            .range((term_id, 0, 0)..=(term_id, u64::MAX, u64::MAX))
-            .map(|(_, order, oid)| (*order, ObjectId::from_u64(*oid)))
+    pub fn sequence(&self, term_id: u64) -> Result<Vec<(u64, ObjectId)>, IndexError> {
+        let (start, end) = (sequence_key(term_id, 0, 0), sequence_key(term_id, u64::MAX, u64::MAX));
+        let mut keys: BTreeSet<(u64, u64)> =
+            self.tree.read_range(&start, &SequenceKey { snapshot: u32::MAX, ..end })?.into_iter().map(|(key, _)| (key.order, key.oid)).collect();
+        for (&(_, order, oid), &present) in self.changed.range((term_id, 0, 0)..=(term_id, u64::MAX, u64::MAX)) {
+            if present {
+                keys.insert((order, oid));
+            } else {
+                keys.remove(&(order, oid));
+            }
+        }
+        Ok(keys.into_iter().map(|(order, oid)| (order, ObjectId::from_u64(oid))).collect())
     }
 
     /// The order after the last member of `term_id`: its order plus 2²⁰.
-    pub fn next_append_order(&mut self, term_id: u64) -> Option<u64> {
+    // shortcut: reads the whole collection; a backward scan from its end reads one block.
+    pub fn next_append_order(&mut self, term_id: u64) -> Result<Option<u64>, IndexError> {
         self.scans += 1;
-        let last = self.keys.range((term_id, 0, 0)..=(term_id, u64::MAX, u64::MAX)).next_back();
-        last.map_or(Some(SEQUENCE_SPACING), |(_, order, _)| order.checked_add(SEQUENCE_SPACING))
+        let last = self.sequence(term_id)?.last().map(|(order, _)| *order);
+        Ok(last.map_or(Some(SEQUENCE_SPACING), |order| order.checked_add(SEQUENCE_SPACING)))
     }
 
     /// Range reads so far.
@@ -126,48 +148,57 @@ impl SequenceIndex {
 
     /// Respace `term_id` at 2²⁰ intervals in its current order; returns each
     /// member's new order, so the caller rewrites the order slots.
-    pub fn renumber(&mut self, term_id: u64) -> Vec<(ObjectId, u64)> {
-        let members = self.members(term_id);
+    pub fn renumber(&mut self, term_id: u64) -> Result<Vec<(ObjectId, u64)>, IndexError> {
+        let members = self.members(term_id)?;
         let mut moved = Vec::with_capacity(members.len());
         for (index, (order, oid)) in members.into_iter().enumerate() {
             let new_order = (index as u64 + 1) * SEQUENCE_SPACING;
-            self.remove(term_id, order, oid);
+            self.remove(term_id, order, oid)?;
             self.insert(term_id, new_order, oid);
             moved.push((oid, new_order));
         }
-        moved
+        Ok(moved)
     }
 
     // ---------- Persistence ----------
 
     /// Append the keys changed since the last flush as one run to the region
     /// at `offset` (LiveTree). Returns the entries written.
-    pub fn flush_to_region<D: BlockDevice>(&mut self, device: &D, offset: u64) -> Result<usize, IndexError> {
+    pub fn flush_to_region(&mut self, device: &Arc<dyn BlockDevice>, offset: u64) -> Result<usize, IndexError> {
         let params = RegionParams { kind: BtreeKind::Sequences, level: 0, region_size_log2: 18, node_seq: 0, created_lsn: 0 };
-        let keys = &self.keys;
-        self.tree.flush(
+        let changed = &self.changed;
+        let written = self.tree.flush(
             device,
             offset,
             params,
-            |key| Ok(keys.contains(&(key.term_id, key.order, key.oid)).then(|| vec![0u8])),
-            || Ok(keys.iter().map(|(term_id, order, oid)| (sequence_key(*term_id, *order, *oid), vec![0u8])).collect::<Vec<_>>()),
-        )
+            |key| Ok(changed.get(&(key.term_id, key.order, key.oid)).is_some_and(|present| *present).then(|| vec![0u8])),
+            |tree| {
+                let mut keys: BTreeSet<SequenceKey> = tree.read_all()?.into_iter().map(|(key, _)| key).collect();
+                for (&(term_id, order, oid), &present) in changed {
+                    let key = sequence_key(term_id, order, oid);
+                    if present {
+                        keys.insert(key);
+                    } else {
+                        keys.remove(&key);
+                    }
+                }
+                Ok::<_, IndexError>(keys.into_iter().map(|key| (key, vec![0u8])).collect())
+            },
+        )?;
+        self.changed.clear();
+        Ok(written)
     }
 
-    /// Read what [`Self::flush_to_region`] wrote; a never-written region is empty.
-    pub fn load_from_region<D: BlockDevice>(device: &D, offset: u64) -> Result<Self, IndexError> {
+    /// Open the tree [`Self::flush_to_region`] wrote on `device`, through which its keys
+    /// are read; a never-written region is empty. No key is read.
+    pub fn load_from_region(device: &Arc<dyn BlockDevice>, offset: u64) -> Result<Self, IndexError> {
         let mut probe = [0u8; 8];
         device.read_at(offset, &mut probe)?;
         if probe.iter().all(|&byte| byte == 0) {
             return Ok(Self::default());
         }
         let region = Region::open(device, offset, BtreeKind::Sequences)?;
-        let keys = region
-            .entries::<D, SequenceKey>(device)?
-            .into_iter()
-            .map(|(key, _)| (key.term_id, key.order, key.oid))
-            .collect();
-        Ok(Self { keys, scans: 0, tree: LiveTree::opened(region) })
+        Ok(Self { changed: BTreeMap::new(), scans: 0, tree: LiveTree::opened(region, Arc::clone(device)) })
     }
 }
 
@@ -188,14 +219,14 @@ mod tests {
     #[test]
     fn each_flush_appends_one_run_and_a_full_region_is_rewritten_keeping_every_key() {
         let dir = TempDir::new().unwrap();
-        let device = FileBlockDevice::open(&dir.path().join("sequences.img"), 1 << 20).unwrap();
+        let device: Arc<dyn BlockDevice> = Arc::new(FileBlockDevice::open(&dir.path().join("sequences.img"), 1 << 20).unwrap());
         let mut index = SequenceIndex::new();
         let mut rewrites = 0;
         let mut previous_runs = 0;
         for local in 0..200u64 {
             index.insert(9, local << 20, ObjectId::from_parts(0, local));
             if local % 3 == 2 {
-                index.remove(9, (local / 2) << 20, ObjectId::from_parts(0, local / 2));
+                assert!(index.remove(9, (local / 2) << 20, ObjectId::from_parts(0, local / 2)).unwrap());
             }
             index.flush_to_region(&device, 0).unwrap();
             let runs = index.run_count().unwrap();
@@ -209,23 +240,28 @@ mod tests {
         }
         assert!(rewrites > 0, "200 flushes overflow a 256 KiB region");
         let mut back = SequenceIndex::load_from_region(&device, 0).unwrap();
-        assert_eq!(back.members(9), index.members(9));
+        assert_eq!(back.members(9).unwrap(), index.members(9).unwrap());
+        assert!(back.changed.is_empty(), "nothing read at load");
     }
 
     #[test]
     fn renumbering_respaces_in_order_and_survives_reopen() {
         let dir = TempDir::new().unwrap();
-        let device = FileBlockDevice::open(&dir.path().join("sequences.img"), 1 << 20).unwrap();
+        let device: Arc<dyn BlockDevice> = Arc::new(FileBlockDevice::open(&dir.path().join("sequences.img"), 1 << 20).unwrap());
         let mut index = SequenceIndex::new();
         for (order, local) in [(5u64, 1u64), (6, 2), (7, 3)] {
             index.insert(9, order, ObjectId::from_parts(0, local));
         }
         index.insert(10, 1, ObjectId::from_parts(1, 1 << 40));
-        let moved = index.renumber(9);
+        let moved = index.renumber(9).unwrap();
         assert_eq!(moved.iter().map(|(_, order)| *order).collect::<Vec<_>>(), [1 << 20, 2 << 20, 3 << 20]);
         index.flush_to_region(&device, 0).unwrap();
         let mut back = SequenceIndex::load_from_region(&device, 0).unwrap();
-        assert_eq!(back.members(9), index.members(9));
-        assert_eq!(back.members(10), [(1, ObjectId::from_parts(1, 1 << 40))]);
+        assert_eq!(back.members(9).unwrap(), index.members(9).unwrap());
+        assert_eq!(back.members(10).unwrap(), [(1, ObjectId::from_parts(1, 1 << 40))]);
+        // A change after reopen overlays the tree until the next flush.
+        assert!(back.remove(9, 2 << 20, ObjectId::from_parts(0, 2)).unwrap());
+        assert!(!back.remove(9, 2 << 20, ObjectId::from_parts(0, 2)).unwrap(), "already gone");
+        assert_eq!(back.members(9).unwrap().len(), 2);
     }
 }

@@ -33,6 +33,39 @@ trait Reads {
     fn members_of(&self, term_id: u64) -> Option<mimisbrunnr_index::RoaringTreemap>;
 }
 
+/// The forward index and engine reads these tests make, read without error.
+trait ForwardReads {
+    fn tags_of(&self, oid: ObjectId) -> Vec<TagId>;
+    fn entry_of(&self, oid: ObjectId) -> Option<mimisbrunnr_index::ForwardEntry>;
+    fn count(&self) -> usize;
+    fn slot(&self, oid: ObjectId, term_id: u64) -> Option<u64>;
+}
+
+impl ForwardReads for mimisbrunnr_index::ForwardIndex {
+    fn tags_of(&self, oid: ObjectId) -> Vec<TagId> {
+        self.direct_tags(oid).unwrap()
+    }
+    fn entry_of(&self, oid: ObjectId) -> Option<mimisbrunnr_index::ForwardEntry> {
+        self.entry(oid).unwrap().map(std::borrow::Cow::into_owned)
+    }
+    fn count(&self) -> usize {
+        self.object_count().unwrap()
+    }
+    fn slot(&self, oid: ObjectId, term_id: u64) -> Option<u64> {
+        self.order_slot(oid, term_id).unwrap()
+    }
+}
+
+trait EngineReads {
+    fn assertions(&self, oid: ObjectId) -> Vec<(Assertion, TagOrigin)>;
+}
+
+impl EngineReads for Engine {
+    fn assertions(&self, oid: ObjectId) -> Vec<(Assertion, TagOrigin)> {
+        self.assertions_of(oid).unwrap()
+    }
+}
+
 impl Reads for mimisbrunnr_index::TermIndex {
     fn has(&self, tag: TagId, oid: ObjectId) -> bool {
         self.tag_contains(tag, oid).unwrap()
@@ -131,7 +164,7 @@ fn add_tag_materialises_ontology_implications() {
     let (car, vehicle) = install_car_vehicle(&mut e);
     let oid = e.create_object();
     e.add_tag(oid, car).unwrap();
-    let asserts = e.assertions_of(oid).to_vec();
+    let asserts = e.assertions(oid).to_vec();
 
     // Both `car` (Direct) and `vehicle` (Materialized) appear.
     let direct: Vec<_> = asserts
@@ -165,7 +198,7 @@ fn remove_tag_reverses_materialisation_when_unique_source() {
     e.add_tag(oid, car).unwrap();
     assert!(e.terms.has(vehicle, oid));
     e.remove_tag(oid, car).unwrap();
-    let asserts = e.assertions_of(oid).to_vec();
+    let asserts = e.assertions(oid).to_vec();
     assert!(asserts.is_empty(), "expected empty assertions, got {asserts:?}");
     assert!(!e.terms.has(car, oid));
     assert!(!e.terms.has(vehicle, oid));
@@ -194,7 +227,7 @@ fn remove_tag_keeps_materialised_when_another_direct_implies_it() {
     assert!(e.terms.has(vehicle, oid));
     let mut direct = vec![car, truck];
     direct.sort();
-    assert_eq!(e.forward_index.direct_tags(oid), direct, "implied tags are not stored");
+    assert_eq!(e.forward_index.tags_of(oid), direct, "implied tags are not stored");
     e.remove_tag(oid, car).unwrap();
     // truck still implies vehicle.
     assert!(e.terms.has(vehicle, oid));
@@ -228,7 +261,7 @@ fn deleting_an_object_removes_it_from_exactly_the_postings_of_its_closure() {
     assert_eq!(e.terms.values_for(year, &Value::Int(2020)).iter().collect::<Vec<_>>(), [other.to_u64()]);
     assert!(e.terms.members_of(relation).unwrap().is_empty());
     assert!(e.terms.has(vehicle, other), "other objects keep their postings");
-    assert!(e.forward_index.entry(doomed).is_none());
+    assert!(e.forward_index.entry_of(doomed).is_none());
 }
 
 #[test]
@@ -250,10 +283,10 @@ fn implied_postings_and_direct_forward_entries_survive_reopen_and_replay() {
     let de = DiskEngine::open(&cfg_path).unwrap();
     for oid in [committed, journaled] {
         assert!(de.engine.terms.has(vehicle, oid), "{oid:?} implied by car");
-        assert_eq!(de.engine.forward_index.direct_tags(oid), [car]);
+        assert_eq!(de.engine.forward_index.tags_of(oid), [car]);
     }
     let relation = de.engine.terms.relation_term_id(made_by, maker).unwrap();
-    assert!(de.engine.forward_index.entry(committed).unwrap().terms.contains(&relation));
+    assert!(de.engine.forward_index.entry_of(committed).unwrap().terms.contains(&relation));
     assert_eq!(de.engine.query(&Query::Related { predicate: made_by, target: maker }).unwrap().len(), 1);
 }
 
@@ -281,7 +314,7 @@ fn remove_attr_by_term_scrubs_indices() {
     let term_id = e.terms.term_id_of(key, &v).unwrap();
     e.remove_attr(oid, term_id).unwrap();
     assert_eq!(e.terms.values_for(key, &v).len(), 0);
-    assert!(e.assertions_of(oid).is_empty());
+    assert!(e.assertions(oid).is_empty());
 }
 
 #[test]
@@ -379,7 +412,7 @@ fn add_relation_records_forward_assertion() {
     let src = e.create_object();
     let dst = e.create_object();
     e.add_relation(src, pred, dst).unwrap();
-    let asserts = e.assertions_of(src).to_vec();
+    let asserts = e.assertions(src).to_vec();
     assert!(asserts.iter().any(|(a, _)| matches!(
         a,
         Assertion::Relation { predicate: p, target: t } if *p == pred && *t == dst
@@ -394,7 +427,7 @@ fn remove_relation_drops_assertion() {
     let dst = e.create_object();
     e.add_relation(src, pred, dst).unwrap();
     e.remove_relation(src, pred, dst).unwrap();
-    let asserts = e.assertions_of(src).to_vec();
+    let asserts = e.assertions(src).to_vec();
     assert!(!asserts.iter().any(|(a, _)| matches!(a, Assertion::Relation { .. })));
 }
 
@@ -1009,9 +1042,9 @@ fn a_mutation_entering_the_stall_band_checkpoints_inline_without_a_driver() {
 
 /// Members of collection `term_id` in sequence order, each checked against its order slot.
 fn ordered_members(engine: &mut Engine, term_id: u64) -> Vec<ObjectId> {
-    let members = engine.sequences.members(term_id);
+    let members = engine.sequences.members(term_id).unwrap();
     for (order, oid) in &members {
-        assert_eq!(engine.forward_index.order_slot(*oid, term_id), Some(*order), "{oid:?}'s slot equals its key");
+        assert_eq!(engine.forward_index.slot(*oid, term_id), Some(*order), "{oid:?}'s slot equals its key");
     }
     members.into_iter().map(|(_, oid)| oid).collect()
 }
@@ -1125,7 +1158,7 @@ fn a_value_of_the_wrong_type_for_its_key_fails() {
     let oid = e.create_object();
     let err = e.set_attr(oid, year, Value::Text("2026".into())).unwrap_err();
     assert!(matches!(err, EngineError::ValueType { key, expected: mimisbrunnr_types::ValueType::Int } if key == year));
-    assert!(e.assertions_of(oid).is_empty(), "nothing was set");
+    assert!(e.assertions(oid).is_empty(), "nothing was set");
     e.set_attr(oid, year, Value::Int(2026)).unwrap();
 }
 
@@ -1143,7 +1176,7 @@ fn setting_a_single_valued_key_replaces_its_value_before_and_after_replay() {
     de.set_attr(oid, build_state, stale.clone(), SYNC).unwrap(); // journaled only
     let values = |engine: &Engine| -> Vec<Value> {
         engine
-            .assertions_of(oid)
+            .assertions(oid)
             .into_iter()
             .filter_map(|(assertion, _)| match assertion {
                 Assertion::Attr { key, value } if key == build_state => Some(value),
@@ -1195,7 +1228,7 @@ fn moving_one_object_from_a_b_to_c_b_changes_only_its_leaf_and_roll_ups_follow_t
     de.remove_attr(moved, location, &text("/a/b"), SYNC).unwrap();
     de.set_attr(moved, location, text("/c/b"), SYNC).unwrap();
     let c_b = de.engine.terms.term_id_of(location, &text("/c/b")).unwrap();
-    assert_eq!(de.engine.forward_index.entry(moved).unwrap().terms.iter().copied().collect::<Vec<_>>(), [c_b]);
+    assert_eq!(de.engine.forward_index.entry_of(moved).unwrap().terms.iter().copied().collect::<Vec<_>>(), [c_b]);
     assert_eq!(de.engine.terms.term_id_of(location, &text("/a/b")), Some(a_b), "the old nodes never change");
     assert_eq!(de.engine.terms.term_id_of(location, &text("/a")), Some(a));
     assert!(de.engine.terms.members_of(a_b).unwrap().contains(stays.to_u64()));
@@ -1223,7 +1256,7 @@ fn moving_one_object_from_a_b_to_c_b_changes_only_its_leaf_and_roll_ups_follow_t
 
     let mut de = DiskEngine::open(&cfg_path).unwrap();
     assert_eq!(de.engine.terms.members_of(rollup).as_ref(), Some(&members), "replay rebuilds the roll-up");
-    let values = |de: &DiskEngine, oid: ObjectId| -> Vec<(Assertion, TagOrigin)> { de.engine.assertions_of(oid) };
+    let values = |de: &DiskEngine, oid: ObjectId| -> Vec<(Assertion, TagOrigin)> { de.engine.assertions(oid) };
     assert_eq!(values(&de, moved), [(Assertion::Attr { key: location, value: text("/c/b") }, TagOrigin::Direct)]);
     de.checkpoint().unwrap();
     drop(de);
@@ -1245,12 +1278,12 @@ fn declaring_an_existing_key_single_reports_objects_holding_several_values_and_c
         de.set_attr(both, build_state, Value::Text(value.into()), SYNC).unwrap();
     }
     de.set_attr(one, build_state, Value::Text("current".into()), SYNC).unwrap();
-    let assertions = de.engine.assertions_of(both);
+    let assertions = de.engine.assertions(both);
 
     let err = de.upgrade_ontology_module(parse(COLLECTIONS).unwrap(), SYNC).unwrap_err();
     assert!(matches!(&err, EngineError::SeveralValues { key, objects } if *key == build_state && objects == &vec![both]));
     assert!(!de.engine.ontology.tags[&build_state].key_options.single, "the key stays multi-valued");
-    assert_eq!(de.engine.assertions_of(both), assertions, "no value was dropped");
+    assert_eq!(de.engine.assertions(both), assertions, "no value was dropped");
 
     de.remove_attr(both, build_state, &Value::Text("stale".into()), SYNC).unwrap();
     de.upgrade_ontology_module(parse(COLLECTIONS).unwrap(), SYNC).unwrap();
@@ -1341,7 +1374,7 @@ fn disk_engine_add_remove_disk_proxies_to_pool() {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
     let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
-    let initial = de.status().pool.disk_count;
+    let initial = de.status().unwrap().pool.disk_count;
 
     let new_disk = DiskConfigEntry {
         id: 1,
@@ -1351,11 +1384,11 @@ fn disk_engine_add_remove_disk_proxies_to_pool() {
         capacity_bytes: 16 * 1024 * 1024,
     };
     de.add_disk(new_disk).unwrap();
-    assert_eq!(de.status().pool.disk_count, initial + 1);
+    assert_eq!(de.status().unwrap().pool.disk_count, initial + 1);
 
     de.remove_disk(1).unwrap();
     // remove_disk only marks Draining; disk count stays.
-    assert_eq!(de.status().pool.disk_count, initial + 1);
+    assert_eq!(de.status().unwrap().pool.disk_count, initial + 1);
 }
 
 #[test]
@@ -1367,7 +1400,7 @@ fn disk_engine_status_carries_index_sizes() {
     let oid = de.create_object(SYNC).unwrap();
     de.add_tag(oid, tag, SYNC).unwrap();
 
-    let st = de.status();
+    let st = de.status().unwrap();
     assert_eq!(st.object_count, 1);
     assert!(st.tag_count >= 1);
     assert!(st.wal_next_lsn >= 2); // CreateObject + AddTag
@@ -1407,7 +1440,7 @@ fn disk_engine_persists_attr_through_round_trip() {
     let bm = de2.engine.terms.values_for(key2, &Value::Int(2024));
     assert_eq!(bm.len(), 1);
     // The forward entry reads its value back through the term table.
-    let asserts = de2.engine.assertions_of(oid);
+    let asserts = de2.engine.assertions(oid);
     assert_eq!(asserts[0].0, Assertion::Attr { key: key2, value: Value::Int(2024) });
 }
 
@@ -1576,7 +1609,7 @@ fn fresh_pool_open_before_first_commit_sees_empty_r1b2_indices() {
         // Drop without committing.
     }
     let de = DiskEngine::open(&cfg_path).unwrap();
-    assert_eq!(de.engine.forward_index.object_count(), 0);
+    assert_eq!(de.engine.forward_index.count(), 0);
     assert_eq!(de.engine.terms.tag_count(), 0);
     assert_eq!(de.engine.terms.term_count(), 0);
 }
@@ -1617,7 +1650,7 @@ fn recovery_after_10_000_journal_commits_across_buckets_reproduces_the_state() {
     let seen = de.engine.resolve_tag_name("seen").unwrap();
     for (&oid, &is_tagged) in objects.iter().zip(&tagged) {
         assert_eq!(de.engine.terms.has(seen, oid), is_tagged, "{oid:?}");
-        assert_eq!(de.engine.assertions_of(oid).len(), is_tagged as usize, "{oid:?}");
+        assert_eq!(de.engine.assertions(oid).len(), is_tagged as usize, "{oid:?}");
     }
 }
 
@@ -1639,7 +1672,7 @@ fn r1b2_forward_tag_range_persist_across_commit_drop_open() {
     de.set_attr(oid1, year, Value::Int(2024), SYNC).unwrap();
     de.set_attr(oid2, year, Value::Int(2025), SYNC).unwrap();
 
-    let pre_forward = de.engine.forward_index.object_count();
+    let pre_forward = de.engine.forward_index.count();
     let pre_tags = de.engine.terms.tag_count();
     let pre_terms = de.engine.terms.term_count();
     de.checkpoint().unwrap();
@@ -1647,9 +1680,9 @@ fn r1b2_forward_tag_range_persist_across_commit_drop_open() {
 
     let de2 = DiskEngine::open(&cfg_path).unwrap();
     // Forward index round-trip.
-    assert_eq!(de2.engine.forward_index.object_count(), pre_forward);
-    assert_eq!(de2.engine.assertions_of(oid1).len(), 2);
-    assert_eq!(de2.engine.assertions_of(oid2).len(), 2);
+    assert_eq!(de2.engine.forward_index.count(), pre_forward);
+    assert_eq!(de2.engine.assertions(oid1).len(), 2);
+    assert_eq!(de2.engine.assertions(oid2).len(), 2);
 
     // Tag index round-trip.
     assert_eq!(de2.engine.terms.tag_count(), pre_tags);
@@ -1692,7 +1725,7 @@ fn all_five_migrated_indices_round_trip_together() {
     // Chunk.
     assert_eq!(de2.engine.chunk_index.chunk_count(), 1);
     // Forward.
-    let asserts = de2.engine.assertions_of(oid);
+    let asserts = de2.engine.assertions(oid);
     assert!(asserts.iter().any(|(a, _)| matches!(a, Assertion::Tag(_))));
     assert!(
         asserts
@@ -1813,13 +1846,13 @@ fn tagging_leaves_the_record_untouched_while_the_forward_entry_times_the_change(
     }
     assert!(!de.engine.object_table.is_dirty(), "the record leaf is not dirtied by tagging");
     assert_eq!(de.engine.object_table.get(oid.to_u64()), Some(&record));
-    assert!(de.engine.forward_index.entry(oid).unwrap().modified_ns > record.modified_ns);
+    assert!(de.engine.forward_index.entry_of(oid).unwrap().modified_ns > record.modified_ns);
     de.checkpoint().unwrap();
     drop(de);
 
     let de = DiskEngine::open(&cfg_path).unwrap();
     assert_eq!(de.engine.object_table.get(oid.to_u64()), Some(&record));
-    assert_eq!(de.engine.assertions_of(oid).len(), 25);
+    assert_eq!(de.engine.assertions(oid).len(), 25);
 }
 
 #[test]
@@ -1867,15 +1900,15 @@ fn an_encrypting_policy_keeps_content_out_of_the_record_and_moves_inline_content
     let oid = e.create_object();
     let content = [0x30u8; 30];
     e.write_inline(oid, &content).unwrap();
-    assert!(!e.policy_encrypts(oid));
-    assert_eq!(e.move_out_if_encrypted(oid), None, "no policy, nothing moves");
+    assert!(!e.policy_encrypts(oid).unwrap());
+    assert_eq!(e.move_out_if_encrypted(oid).unwrap(), None, "no policy, nothing moves");
 
     e.add_tag(oid, secret).unwrap();
-    assert!(e.policy_encrypts(oid), "the tag's policy sets an encryption mode");
-    assert_eq!(e.move_out_if_encrypted(oid).as_deref(), Some(&content[..]));
+    assert!(e.policy_encrypts(oid).unwrap(), "the tag's policy sets an encryption mode");
+    assert_eq!(e.move_out_if_encrypted(oid).unwrap().as_deref(), Some(&content[..]));
     let record = e.object_table.get(oid.to_u64()).unwrap();
     assert_eq!((record.content_kind().unwrap(), record.length), (ContentKind::Extent, 30));
-    assert_eq!(e.move_out_if_encrypted(oid), None, "moved once");
+    assert_eq!(e.move_out_if_encrypted(oid).unwrap(), None, "moved once");
 }
 
 #[test]
@@ -1987,7 +2020,7 @@ fn all_ten_migrated_structures_round_trip_together() {
     // ObjectTable.
     assert!(de2.engine.object_table.get(oid.to_u64()).is_some());
     // ForwardIndex.
-    let asserts = de2.engine.assertions_of(oid);
+    let asserts = de2.engine.assertions(oid);
     assert!(asserts.iter().any(|(a, _)| matches!(a, Assertion::Tag(_))));
     assert!(
         asserts
@@ -2162,7 +2195,7 @@ fn all_twelve_migrated_structures_round_trip_together() {
     let de2 = DiskEngine::open(&cfg_path).unwrap();
     assert_eq!(de2.engine.chunk_index.chunk_count(), 1);
     assert!(de2.engine.object_table.get(oid.to_u64()).is_some());
-    let asserts = de2.engine.assertions_of(oid);
+    let asserts = de2.engine.assertions(oid);
     assert!(asserts.iter().any(|(a, _)| matches!(a, Assertion::Tag(_))));
     let red2 = de2.engine.resolve_tag_name("red").unwrap();
     assert!(de2.engine.terms.has(red2, oid));

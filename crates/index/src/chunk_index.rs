@@ -21,7 +21,7 @@
 //! byte fields covering the 32-byte hash (BTREE-DESIGN§1.6) — and each value
 //! is the 24-byte [`ChunkIndexValue`] byte image.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 use {
     bytemuck::{Pod, Zeroable},
@@ -294,14 +294,14 @@ impl ChunkIndex {
 
     /// Append the chunks changed since the last flush as one run to the
     /// 256 KiB region at byte `offset` (LiveTree). Returns the entries written.
-    pub fn flush_to_region<D: BlockDevice>(&mut self, device: &D, offset: u64) -> Result<usize, IndexError> {
+    pub fn flush_to_region(&mut self, device: &Arc<dyn BlockDevice>, offset: u64) -> Result<usize, IndexError> {
         let entries = &self.entries;
         self.tree.flush(
             device,
             offset,
             region_params(),
             |hash| Ok(entries.get(hash).map(|value| bytemuck::bytes_of(value).to_vec())),
-            || {
+            |_| {
                 let mut all: Vec<(ChunkHashKey, Vec<u8>)> =
                     entries.iter().map(|(hash, value)| (*hash, bytemuck::bytes_of(value).to_vec())).collect();
                 all.sort_by_key(|(hash, _)| *hash);
@@ -312,10 +312,7 @@ impl ChunkIndex {
 
     /// Read the in-memory state from the 256 KiB region at byte `offset` on
     /// `device`. A never-written (all-zero) region is an empty index.
-    pub fn load_from_region<D: BlockDevice>(
-        device: &D,
-        offset: u64,
-    ) -> Result<Self, IndexError> {
+    pub fn load_from_region(device: &Arc<dyn BlockDevice>, offset: u64) -> Result<Self, IndexError> {
         let mut probe = [0u8; 8];
         device.read_at(offset, &mut probe)?;
         if probe.iter().all(|&byte| byte == 0) {
@@ -323,10 +320,11 @@ impl ChunkIndex {
         }
         let region = Region::open(device, offset, BtreeKind::ChunkIndex)?;
         let mut entries: HashMap<ChunkHashKey, ChunkIndexValue> = HashMap::new();
-        for (hash, value) in region.entries::<D, ChunkHashKey>(device)? {
+        // TODO(BLOB3): read through the cache as the other trees are, once chunk writes land.
+        for (hash, value) in region.entries::<_, ChunkHashKey>(device)? {
             entries.insert(hash, ChunkIndexValue::from_bytes(&value)?);
         }
-        Ok(Self { entries, tree: LiveTree::opened(region) })
+        Ok(Self { entries, tree: LiveTree::opened(region, Arc::clone(device)) })
     }
 }
 
@@ -411,11 +409,11 @@ mod tests {
     use mimisbrunnr_storage::FileBlockDevice;
     use tempfile::TempDir;
 
-    fn fresh_device() -> (TempDir, FileBlockDevice) {
+    fn fresh_device() -> (TempDir, Arc<dyn BlockDevice>) {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("chunk_index.bin");
         // 1 MiB is plenty for one 256 KiB region.
-        let dev = FileBlockDevice::open(&path, 1 << 20).unwrap();
+        let dev: Arc<dyn BlockDevice> = Arc::new(FileBlockDevice::open(&path, 1 << 20).unwrap());
         (dir, dev)
     }
 
@@ -644,7 +642,7 @@ mod tests {
     fn two_regions_at_distinct_offsets_dont_interfere() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("two-regions.bin");
-        let dev = FileBlockDevice::open(&path, 1 << 20).unwrap();
+        let dev: Arc<dyn BlockDevice> = Arc::new(FileBlockDevice::open(&path, 1 << 20).unwrap());
 
         let mut idx_a = ChunkIndex::new();
         idx_a.insert_or_bump(h(1), b(11), TEST_LEN);

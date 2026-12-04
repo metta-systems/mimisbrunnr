@@ -168,7 +168,7 @@ pub fn replay_wal_op(
             engine.replay_write_blob(oid, p.content_hash, p.size, lsn)?;
         }
         WalOp::SetOrder(p) => engine.apply_set_order(ObjectId::from_u64(p.oid), p.term_id, p.order)?,
-        WalOp::RenumberSequence(p) => engine.apply_renumber(p.term_id),
+        WalOp::RenumberSequence(p) => engine.apply_renumber(p.term_id)?,
         WalOp::WriteInline(p) => engine.replay_write_inline(ObjectId::from_u64(p.oid), &p.data, p.content_hash)?,
         // Ops outside the engine's mutation surface — silently skipped during
         // replay. Each is owned by its own subsystem and recovered there.

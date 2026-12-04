@@ -76,7 +76,7 @@ impl FieldFilter {
 }
 
 /// Reads an object's record fields; `None` for an object with no record.
-pub type RecordReader<'a> = &'a dyn Fn(ObjectId) -> Option<RecordFields>;
+pub type RecordReader<'a> = &'a dyn Fn(ObjectId) -> Result<Option<RecordFields>, mimisbrunnr_index::IndexError>;
 
 /// Driver for parsing, planning and executing SQL against a borrowed
 /// [`QueryExecutor`].
@@ -112,9 +112,10 @@ impl<'a> SqlEngine<'a> {
             None => Some(u64::from(order.tag.raw())),
         };
         let result: std::collections::BTreeSet<ObjectId> = ids.iter().copied().collect();
-        let mut members: Vec<ObjectId> = term_id
-            .map(|term_id| sequences.sequence(term_id).map(|(_, oid)| oid).filter(|oid| result.contains(oid)).collect())
-            .unwrap_or_default();
+        let mut members: Vec<ObjectId> = match term_id {
+            Some(term_id) => sequences.sequence(term_id)?.into_iter().map(|(_, oid)| oid).filter(|oid| result.contains(oid)).collect(),
+            None => Vec::new(),
+        };
         if order.descending {
             members.reverse();
         }
@@ -140,21 +141,33 @@ impl<'a> SqlEngine<'a> {
         // TODO(QUERY16): filter through the per-object evaluator, `matches`.
         if !planned.field_filters.is_empty() {
             let records = self.records()?;
-            ids.retain(|oid| records(*oid).is_some_and(|fields| planned.field_filters.iter().all(|filter| filter.matches(*oid, &fields))));
+            let mut kept = Vec::with_capacity(ids.len());
+            for oid in ids {
+                if records(oid)?.is_some_and(|fields| planned.field_filters.iter().all(|filter| filter.matches(oid, &fields))) {
+                    kept.push(oid);
+                }
+            }
+            ids = kept;
         }
         // A `LIKE` filter holds when one of the object's text values of its key matches.
+        if planned.like_filters.is_empty() {
+            return Ok(ids);
+        }
         let terms = self.executor.terms;
         let forward_index = self.executor.forward_index;
-        ids.retain(|oid| {
-            planned.like_filters.iter().all(|like| {
-                forward_index.entry(*oid).is_some_and(|entry| {
-                    entry.terms.iter().any(|term_id| {
-                        matches!(terms.term(*term_id), Some((key, mimisbrunnr_types::Value::Text(text))) if key == like.key && like.matches(text))
-                    })
+        let mut kept = Vec::with_capacity(ids.len());
+        for oid in ids {
+            let Some(entry) = forward_index.entry(oid)? else { continue };
+            let holds = |like: &crate::planner::LikeFilter| {
+                entry.terms.iter().any(|term_id| {
+                    matches!(terms.term(*term_id), Some((key, mimisbrunnr_types::Value::Text(text))) if key == like.key && like.matches(text))
                 })
-            })
-        });
-        Ok(ids)
+            };
+            if planned.like_filters.iter().all(holds) {
+                kept.push(oid);
+            }
+        }
+        Ok(kept)
     }
 
     /// Parse, plan, and execute `sql`. Returns either a list of object IDs
@@ -197,12 +210,11 @@ impl<'a> SqlEngine<'a> {
                 match &planned.projection {
                     Projection::Fields(columns) => {
                         let records = self.records()?;
-                        let rows = page
-                            .map(|oid| {
-                                let fields = records(oid).unwrap_or_default();
-                                columns.iter().map(|column| fields.cell(*column, oid)).collect()
-                            })
-                            .collect();
+                        let mut rows = Vec::new();
+                        for oid in page {
+                            let fields = records(oid)?.unwrap_or_default();
+                            rows.push(columns.iter().map(|column| fields.cell(*column, oid)).collect());
+                        }
                         Ok(SqlOutput::Table { columns: columns.clone(), rows })
                     }
                     _ => Ok(SqlOutput::Rows(page.collect())),
@@ -363,11 +375,12 @@ mod tests {
         for local in 1..=5u64 {
             f.tag.add_member(video, oid(local));
         }
-        let records = |object: ObjectId| -> Option<RecordFields> {
+        let record = |object: ObjectId| -> Option<RecordFields> {
             let local = object.local_seq() as usize;
             let size = if local == 6 { 9 << 20 } else { *sizes.get(local.checked_sub(1)?)? };
             Some(RecordFields { size, created_ns: local as i64, modified_ns: 0, changed_ns: 0 })
         };
+        let records = |object: ObjectId| Ok(record(object));
         let engine = f.engine().with_records(&records);
         let out = engine.execute("SELECT id, size FROM objects WHERE tag = 'video' AND size > 1048576").unwrap();
         // Objects 2, 4 and 5 are videos larger than 1 MiB; 3 is exactly 1 MiB, 6 is no video.
@@ -459,7 +472,7 @@ kind = "label"
         for (local, value) in [(1, "middle"), (2, "mid-riddle"), (3, "middles"), (4, "amid idle"), (5, "muddle")] {
             f.set(name, Value::Text(value.into()), local);
             let term_id = f.tag.0.term_id_of(name, &Value::Text(value.into())).unwrap();
-            f.fwd.add_term(oid(local), term_id, 0);
+            f.fwd.add_term(oid(local), term_id, 0).unwrap();
         }
         for local in [1, 2, 3] {
             f.tag.add_member(song, oid(local));

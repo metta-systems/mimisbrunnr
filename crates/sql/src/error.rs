@@ -30,6 +30,10 @@ pub enum SqlError {
     /// Propagated from `mimisbrunnr_query::QueryExecutor`.
     #[error("query execution error: {0}")]
     Execute(#[from] QueryError),
+
+    /// Reading the index failed.
+    #[error("index: {0}")]
+    Index(#[from] mimisbrunnr_index::IndexError),
 }
 
 impl From<sqlparser::parser::ParserError> for SqlError {

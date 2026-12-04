@@ -174,7 +174,7 @@ impl<'a> QueryExecutor<'a> {
             CmpOp::Eq => Plan::Postings(self.terms.lookup_postings(key, value)?.into_iter().collect()),
             CmpOp::Ne => {
                 // TODO(QUERY3): a per-key index in place of the forward scan.
-                Plan::Owned(self.objects_with_attr_key(key) - self.terms.lookup(key, value)?)
+                Plan::Owned(self.objects_with_attr_key(key)? - self.terms.lookup(key, value)?)
             }
             CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge => {
                 if matches!(value, Value::Blob(_)) {
@@ -262,7 +262,7 @@ impl<'a> QueryExecutor<'a> {
             let oid = ObjectId::from_u64(raw);
             match direction {
                 Direction::Forward => {
-                    let Some(entry) = self.forward_index.entry(oid) else { continue };
+                    let Some(entry) = self.forward_index.entry(oid)? else { continue };
                     reached.extend(entry.terms.iter().filter_map(|term_id| match self.terms.relation(*term_id) {
                         Some((edge, target)) if edge == predicate => Some(target.to_u64()),
                         _ => None,
@@ -280,13 +280,9 @@ impl<'a> QueryExecutor<'a> {
         Ok(reached)
     }
 
-    /// Objects asserting any value of `key`, from forward entries.
-    fn objects_with_attr_key(&self, key: TagId) -> RoaringTreemap {
-        self.forward_index
-            .iter()
-            .filter(|(_, entry)| entry.terms.iter().any(|term_id| self.terms.term(*term_id).is_some_and(|(k, _)| k == key)))
-            .map(|(oid, _)| oid.to_u64())
-            .collect()
+    /// Objects asserting any value of `key`: the union of its values' postings.
+    fn objects_with_attr_key(&self, key: TagId) -> Result<RoaringTreemap, QueryError> {
+        Ok(self.terms.range(key, Bound::Unbounded, Bound::Unbounded)?)
     }
 }
 
@@ -352,12 +348,12 @@ mod tests {
         fn set(&mut self, key: TagId, value: Value, local: u64) {
             let term_id = self.tag.0.intern(key, &value).unwrap();
             self.tag.0.add_posting(term_id, oid(local)).unwrap();
-            self.fwd.add_term(oid(local), term_id, 0);
+            self.fwd.add_term(oid(local), term_id, 0).unwrap();
         }
         fn relate(&mut self, local: u64, predicate: TagId, target: ObjectId) {
             let term_id = self.tag.0.intern_relation(predicate, target);
             self.tag.0.add_posting(term_id, oid(local)).unwrap();
-            self.fwd.add_term(oid(local), term_id, 0);
+            self.fwd.add_term(oid(local), term_id, 0).unwrap();
         }
     }
 

@@ -177,7 +177,7 @@ pub fn run_info<W: Write>(
     )?;
 
     // Snapshot assertions for this oid.
-    let assertions = engine.engine.assertions_of(oid);
+    let assertions = engine.engine.assertions_of(oid)?;
     for (a, origin) in assertions {
         match a {
             Assertion::Tag(t) => {
@@ -276,15 +276,18 @@ pub fn run_query_sql<W: Write>(
 
 /// An object's record-field columns: `changed` is the latest of its payload, description
 /// (forward entry) and state change times (METADATA-DESIGN§1.1).
-pub fn record_fields(engine: &mimisbrunnr::engine::Engine, oid: mimisbrunnr::types::ObjectId) -> Option<RecordFields> {
-    let record = engine.object_table.get(oid.to_u64())?;
-    let described_ns = engine.forward_index.entry(oid).map_or(i64::MIN, |entry| entry.modified_ns);
-    Some(RecordFields {
+pub fn record_fields(
+    engine: &mimisbrunnr::engine::Engine,
+    oid: mimisbrunnr::types::ObjectId,
+) -> Result<Option<RecordFields>, mimisbrunnr::index::IndexError> {
+    let Some(record) = engine.object_table.get(oid.to_u64()) else { return Ok(None) };
+    let described_ns = engine.forward_index.entry(oid)?.map_or(i64::MIN, |entry| entry.modified_ns);
+    Ok(Some(RecordFields {
         size: record.length,
         created_ns: record.created_ns,
         modified_ns: record.modified_ns,
         changed_ns: record.modified_ns.max(described_ns).max(record.state_ns),
-    })
+    }))
 }
 
 /// `mimir sql` with no statement — interactive SQL REPL.

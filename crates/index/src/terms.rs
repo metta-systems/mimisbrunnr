@@ -1107,7 +1107,7 @@ impl TermIndex {
             dictionary_offset,
             region_params(BtreeKind::TermDictionary),
             |dict_key| dictionary.get(dict_key).map(|term_postings| dict_entry(dict_key, term_postings)).transpose(),
-            || dictionary.iter().map(|(dict_key, term_postings)| Ok((*dict_key, dict_entry(dict_key, term_postings)?))).collect(),
+            |_| dictionary.iter().map(|(dict_key, term_postings)| Ok((*dict_key, dict_entry(dict_key, term_postings)?))).collect(),
         )?;
 
         let record = |term_id: &u64| -> Result<Option<Vec<u8>>, IndexError> {
@@ -1122,7 +1122,7 @@ impl TermIndex {
             table_offset,
             region_params(BtreeKind::TermTable),
             record,
-            || {
+            |_| {
                 let mut term_ids: Vec<u64> = table.keys().chain(relations.keys()).copied().collect();
                 term_ids.sort_unstable();
                 term_ids.into_iter().filter_map(|term_id| record(&term_id).transpose().map(|bytes| Ok((term_id, bytes?)))).collect()
@@ -1201,8 +1201,8 @@ impl TermIndex {
             }
             index.dictionary.insert(dict_key, decode_dict_entry(&bytes)?);
         }
-        index.table_tree = LiveTree::opened(table);
-        index.dictionary_tree = LiveTree::opened(dictionary);
+        index.table_tree = LiveTree::opened(table, Arc::clone(device));
+        index.dictionary_tree = LiveTree::opened(dictionary, Arc::clone(device));
         Ok(index)
     }
 }

@@ -21,7 +21,10 @@
 //! TODO(SUBSCRIPTION1): membership in the `SubscriptionMembers` tree of
 //! posting containers, so per-sub cursor mutations don't rewrite it whole.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::{
+    collections::{BTreeSet, HashMap, VecDeque},
+    sync::Arc,
+};
 
 use mimisbrunnr_index::{LiveTree, RoaringTreemap};
 use mimisbrunnr_ontology::OntologyState;
@@ -469,14 +472,10 @@ impl SubscriptionEngine {
     /// the value the CBOR byte image of its [`PersistedSub`]. The region stays
     /// open across flushes; each appends one run of the records changed since
     /// the last, a removed subscription as a whiteout. Returns the entries written.
-    pub fn flush_to_region<D: BlockDevice>(
-        &mut self,
-        device: &D,
-        offset: u64,
-    ) -> Result<usize, WatchError> {
+    pub fn flush_to_region(&mut self, device: &Arc<dyn BlockDevice>, offset: u64) -> Result<usize, WatchError> {
         let subscriptions = &self.subscriptions;
         let current = |key: &SubscriptionsKey| subscriptions.get(&key.id).map(encode_record).transpose();
-        let all = || {
+        let all = |_: &LiveTree<SubscriptionsKey>| {
             let mut ids: Vec<SubscriptionId> = subscriptions.keys().copied().collect();
             ids.sort_unstable();
             ids.into_iter().map(|id| Ok((record_key(id), encode_record(&subscriptions[&id])?))).collect()
@@ -502,10 +501,9 @@ impl SubscriptionEngine {
     /// Read the in-memory state from the 256 KiB region at byte
     /// `offset` on `device`. An all-zero (never-written) region returns
     /// [`Self::default`].
-    pub fn load_from_region<D: BlockDevice>(
-        device: &D,
-        offset: u64,
-    ) -> Result<Self, WatchError> {
+    // TODO(SUBSCRIPTION1): subscription records are few and resident; membership
+    // containers are what reads through the cache.
+    pub fn load_from_region(device: &Arc<dyn BlockDevice>, offset: u64) -> Result<Self, WatchError> {
         let mut probe = [0u8; 8];
         device.read_at(offset, &mut probe)?;
         if probe.iter().all(|&b| b == 0) {
@@ -513,13 +511,13 @@ impl SubscriptionEngine {
         }
         let region = Region::open(device, offset, BtreeKind::Subscriptions)?;
         let mut records: Vec<PersistedSub> = Vec::new();
-        for (_key, record_bytes) in region.entries::<D, SubscriptionsKey>(device)? {
+        for (_key, record_bytes) in region.entries::<_, SubscriptionsKey>(device)? {
             let record: PersistedSub = ciborium::de::from_reader(record_bytes.as_bytes())
                 .map_err(|e| WatchError::CborDecode(e.to_string()))?;
             records.push(record);
         }
         let mut engine = Self::from_records(records)?;
-        engine.tree = LiveTree::opened(region);
+        engine.tree = LiveTree::opened(region, Arc::clone(device));
         Ok(engine)
     }
 
@@ -1123,10 +1121,10 @@ mod tests {
     use mimisbrunnr_storage::{FileBlockDevice, region::RunEntry};
     use tempfile::TempDir;
 
-    fn fresh_device() -> (TempDir, FileBlockDevice) {
+    fn fresh_device() -> (TempDir, Arc<dyn BlockDevice>) {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("subscriptions.bin");
-        let dev = FileBlockDevice::open(&path, 1 << 20).unwrap();
+        let dev: Arc<dyn BlockDevice> = Arc::new(FileBlockDevice::open(&path, 1 << 20).unwrap());
         (dir, dev)
     }
 

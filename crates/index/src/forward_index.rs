@@ -7,7 +7,11 @@
 //! never stored: they are the closure of the direct tags (INDEX-DESIGN§2.4).
 //! Every key carries `snapshot = 0` until SNAPSHOT2.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use {
     bytemuck::{Pod, Zeroable},
@@ -83,13 +87,34 @@ pub struct ForwardEntry {
     pub modified_ns: i64,
 }
 
-/// The forward index of every object with direct terms.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// The forward index of every object with direct terms: the directory tree on the device,
+/// read through it (ENGINE-DESIGN§2.1), and the entries changed since its last flush.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForwardIndex {
-    entries: BTreeMap<u64, ForwardEntry>,
+    /// The entries changed since the last flush, or read for a change; `None` for a
+    /// removed one.
+    changed: BTreeMap<u64, Option<ForwardEntry>>,
     tree: LiveTree<ForwardIndexKey>,
-    /// Byte offsets of each overflowing entry's chain regions, oldest first.
+    /// Byte offsets of each overflowing entry's chain regions, oldest first, for the
+    /// entries written or read since mount.
     chains: BTreeMap<u64, Vec<u64>>,
+    /// Whether `chains` holds every overflowing entry's chain: an overflow area slot is
+    /// handed out only then.
+    chains_complete: bool,
+    /// Where overflow chains are, for reading them.
+    addressing: Option<DiskAddressing>,
+}
+
+impl Default for ForwardIndex {
+    fn default() -> Self {
+        Self {
+            changed: BTreeMap::new(),
+            tree: LiveTree::default(),
+            chains: BTreeMap::new(),
+            chains_complete: true,
+            addressing: None,
+        }
+    }
 }
 
 fn forward_key(oid: u64) -> ForwardIndexKey {
@@ -99,6 +124,45 @@ fn forward_key(oid: u64) -> ForwardIndexKey {
 impl ForwardIndex {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Decode a stored directory value, reading its overflow chain if it has one; the chain's
+    /// regions come back with it.
+    fn decode_stored(&self, value: &[u8]) -> Result<(ForwardEntry, Option<Vec<u64>>), IndexError> {
+        if value.len() < FORWARD_HEAD_SIZE {
+            return Err(IndexError::BufferTooSmall { need: FORWARD_HEAD_SIZE, have: value.len() });
+        }
+        let head: ForwardHead = bytemuck::pod_read_unaligned(&value[..FORWARD_HEAD_SIZE]);
+        let body = &value[FORWARD_HEAD_SIZE..];
+        if head.flags & FORWARD_FLAG_OVERFLOW == 0 {
+            return Ok((decode_arrays(&head, body)?, None));
+        }
+        let addressing = self.addressing.ok_or(IndexError::NoDevice)?;
+        let device = self.tree.device().ok_or(IndexError::NoDevice)?;
+        let (arrays, chain) = read_overflow_chain(device, addressing, &NodePtr::decode(body, 1)?)?;
+        Ok((decode_arrays(&head, &arrays)?, Some(chain)))
+    }
+
+    /// `oid`'s entry as the tree holds it.
+    fn stored(&self, oid: u64) -> Result<Option<ForwardEntry>, IndexError> {
+        match self.tree.read(&forward_key(oid))? {
+            Some(value) => Ok(Some(self.decode_stored(&value)?.0)),
+            None => Ok(None),
+        }
+    }
+
+    /// `oid`'s entry held for a change, read from the tree when only it holds the entry;
+    /// `None` when `oid` has none.
+    fn held(&mut self, oid: u64) -> Result<Option<&mut ForwardEntry>, IndexError> {
+        if !self.changed.contains_key(&oid) {
+            match self.stored(oid)? {
+                Some(entry) => {
+                    self.changed.insert(oid, Some(entry));
+                }
+                None => return Ok(None),
+            }
+        }
+        Ok(self.changed.get_mut(&oid).and_then(Option::as_mut))
     }
 
     /// The changes not yet flushed are journaled at or before `lsn`.
@@ -116,100 +180,150 @@ impl ForwardIndex {
         self.tree.region().map(Region::run_count)
     }
 
-    /// `oid`'s entry, marked changed.
-    fn entry_mut(&mut self, oid: ObjectId) -> &mut ForwardEntry {
-        self.tree.touch(forward_key(oid.to_u64()));
-        self.entries.entry(oid.to_u64()).or_default()
+    /// `oid`'s entry, created when it has none, marked changed.
+    fn entry_mut(&mut self, oid: ObjectId) -> Result<&mut ForwardEntry, IndexError> {
+        let raw = oid.to_u64();
+        if self.held(raw)?.is_none() {
+            self.changed.insert(raw, Some(ForwardEntry::default()));
+        }
+        self.tree.touch(forward_key(raw));
+        Ok(self.changed.get_mut(&raw).and_then(Option::as_mut).expect("held or created above"))
     }
 
     /// `oid`'s entry if it has one, marked changed.
-    fn existing_mut(&mut self, oid: ObjectId) -> Option<&mut ForwardEntry> {
-        let entry = self.entries.get_mut(&oid.to_u64())?;
-        self.tree.touch(forward_key(oid.to_u64()));
-        Some(entry)
+    fn existing_mut(&mut self, oid: ObjectId) -> Result<Option<&mut ForwardEntry>, IndexError> {
+        let raw = oid.to_u64();
+        if self.held(raw)?.is_none() {
+            return Ok(None);
+        }
+        self.tree.touch(forward_key(raw));
+        Ok(self.changed.get_mut(&raw).and_then(Option::as_mut))
     }
 
     /// Objects with an entry.
-    pub fn object_count(&self) -> usize {
-        self.entries.len()
+    // shortcut: reads every directory entry; a count kept with the root would not.
+    pub fn object_count(&self) -> Result<usize, IndexError> {
+        let mut oids: BTreeSet<u64> = self.tree.read_all()?.into_iter().map(|(key, _)| key.oid).collect();
+        for (oid, entry) in &self.changed {
+            match entry {
+                Some(_) => oids.insert(*oid),
+                None => oids.remove(oid),
+            };
+        }
+        Ok(oids.len())
     }
 
-    /// `oid`'s direct terms.
-    pub fn entry(&self, oid: ObjectId) -> Option<&ForwardEntry> {
-        self.entries.get(&oid.to_u64())
+    /// `oid`'s direct terms: held, or read through the device.
+    pub fn entry(&self, oid: ObjectId) -> Result<Option<Cow<'_, ForwardEntry>>, IndexError> {
+        match self.changed.get(&oid.to_u64()) {
+            Some(entry) => Ok(entry.as_ref().map(Cow::Borrowed)),
+            None => Ok(self.stored(oid.to_u64())?.map(Cow::Owned)),
+        }
     }
 
-    /// Every object's entry, ascending by id.
-    pub fn iter(&self) -> impl Iterator<Item = (ObjectId, &ForwardEntry)> {
-        self.entries.iter().map(|(raw, entry)| (ObjectId::from_u64(*raw), entry))
+    /// Every object's entry, ascending by id: a scan of the whole directory.
+    pub fn entries(&self) -> Result<Vec<(ObjectId, ForwardEntry)>, IndexError> {
+        let mut entries: BTreeMap<u64, ForwardEntry> = BTreeMap::new();
+        for (key, value) in self.tree.read_all()? {
+            entries.insert(key.oid, self.decode_stored(&value)?.0);
+        }
+        for (oid, entry) in &self.changed {
+            match entry {
+                Some(entry) => entries.insert(*oid, entry.clone()),
+                None => entries.remove(oid),
+            };
+        }
+        Ok(entries.into_iter().map(|(raw, entry)| (ObjectId::from_u64(raw), entry)).collect())
     }
 
     /// `oid`'s direct tags, ascending.
-    pub fn direct_tags(&self, oid: ObjectId) -> Vec<TagId> {
-        self.entry(oid).map(|entry| entry.tags.iter().copied().collect()).unwrap_or_default()
+    pub fn direct_tags(&self, oid: ObjectId) -> Result<Vec<TagId>, IndexError> {
+        Ok(self.entry(oid)?.map(|entry| entry.tags.iter().copied().collect()).unwrap_or_default())
     }
 
     /// Add direct tag `tag`. Returns whether it was new.
-    pub fn add_tag(&mut self, oid: ObjectId, tag: TagId, modified_ns: i64) -> bool {
-        let entry = self.entry_mut(oid);
+    pub fn add_tag(&mut self, oid: ObjectId, tag: TagId, modified_ns: i64) -> Result<bool, IndexError> {
+        let entry = self.entry_mut(oid)?;
         let added = entry.tags.insert(tag);
         if added {
             entry.modified_ns = modified_ns;
         }
-        added
+        Ok(added)
     }
 
     /// Remove direct tag `tag`. Returns whether it was there.
-    pub fn remove_tag(&mut self, oid: ObjectId, tag: TagId, modified_ns: i64) -> bool {
-        self.existing_mut(oid).is_some_and(|entry| {
+    pub fn remove_tag(&mut self, oid: ObjectId, tag: TagId, modified_ns: i64) -> Result<bool, IndexError> {
+        Ok(self.existing_mut(oid)?.is_some_and(|entry| {
             let removed = entry.tags.remove(&tag);
             if removed {
                 entry.modified_ns = modified_ns;
             }
             removed
-        })
+        }))
     }
 
     /// Add direct attribute or relation term `term_id`. Returns whether it was new.
-    pub fn add_term(&mut self, oid: ObjectId, term_id: u64, modified_ns: i64) -> bool {
-        let entry = self.entry_mut(oid);
+    pub fn add_term(&mut self, oid: ObjectId, term_id: u64, modified_ns: i64) -> Result<bool, IndexError> {
+        let entry = self.entry_mut(oid)?;
         let added = entry.terms.insert(term_id);
         if added {
             entry.modified_ns = modified_ns;
         }
-        added
+        Ok(added)
     }
 
     /// Remove direct attribute or relation term `term_id`. Returns whether it was there.
-    pub fn remove_term(&mut self, oid: ObjectId, term_id: u64, modified_ns: i64) -> bool {
-        self.existing_mut(oid).is_some_and(|entry| {
+    pub fn remove_term(&mut self, oid: ObjectId, term_id: u64, modified_ns: i64) -> Result<bool, IndexError> {
+        Ok(self.existing_mut(oid)?.is_some_and(|entry| {
             let removed = entry.terms.remove(&term_id);
             if removed {
                 entry.modified_ns = modified_ns;
             }
             removed
-        })
+        }))
     }
 
     /// `oid`'s order slot for collection term `term_id`.
-    pub fn order_slot(&self, oid: ObjectId, term_id: u64) -> Option<u64> {
-        self.entry(oid).and_then(|entry| entry.orders.get(&term_id).copied())
+    pub fn order_slot(&self, oid: ObjectId, term_id: u64) -> Result<Option<u64>, IndexError> {
+        Ok(self.entry(oid)?.and_then(|entry| entry.orders.get(&term_id).copied()))
     }
 
     /// Set `oid`'s order slot for `term_id`, returning the previous one.
-    pub fn set_order_slot(&mut self, oid: ObjectId, term_id: u64, order: u64) -> Option<u64> {
-        self.entry_mut(oid).orders.insert(term_id, order)
+    pub fn set_order_slot(&mut self, oid: ObjectId, term_id: u64, order: u64) -> Result<Option<u64>, IndexError> {
+        Ok(self.entry_mut(oid)?.orders.insert(term_id, order))
     }
 
     /// Clear `oid`'s order slot for `term_id`, returning it.
-    pub fn remove_order_slot(&mut self, oid: ObjectId, term_id: u64) -> Option<u64> {
-        self.existing_mut(oid).and_then(|entry| entry.orders.remove(&term_id))
+    pub fn remove_order_slot(&mut self, oid: ObjectId, term_id: u64) -> Result<Option<u64>, IndexError> {
+        Ok(self.existing_mut(oid)?.and_then(|entry| entry.orders.remove(&term_id)))
     }
 
     /// Drop `oid`'s entry, returning it.
-    pub fn remove_object(&mut self, oid: ObjectId) -> Option<ForwardEntry> {
-        self.tree.touch(forward_key(oid.to_u64()));
-        self.entries.remove(&oid.to_u64())
+    pub fn remove_object(&mut self, oid: ObjectId) -> Result<Option<ForwardEntry>, IndexError> {
+        let raw = oid.to_u64();
+        let entry = match self.changed.remove(&raw) {
+            Some(entry) => entry,
+            None => self.stored(raw)?,
+        };
+        self.changed.insert(raw, None);
+        self.tree.touch(forward_key(raw));
+        Ok(entry)
+    }
+
+    /// Every overflowing entry's chain, read once from the whole directory, so overflow
+    /// slots are handed out knowing which are taken.
+    // TODO(ENGINE3): allocated regions need no scan.
+    fn complete_chains(&mut self) -> Result<(), IndexError> {
+        if self.chains_complete {
+            return Ok(());
+        }
+        for (key, value) in self.tree.read_all()? {
+            if let (_, Some(chain)) = self.decode_stored(&value)? {
+                self.chains.entry(key.oid).or_insert(chain);
+            }
+        }
+        self.chains_complete = true;
+        Ok(())
     }
 
     // ---------- Persistence ----------
@@ -220,27 +334,35 @@ impl ForwardIndex {
     /// `overflow_area_regions` from `overflow_area_offset` that no live chain
     /// holds (TODO(ENGINE3): allocated regions); its old chain's regions are
     /// free once the run is written. Returns the overflow regions written.
-    pub fn flush_to_region<D: BlockDevice>(
+    pub fn flush_to_region(
         &mut self,
-        device: &D,
+        device: &Arc<dyn BlockDevice>,
         addressing: DiskAddressing,
         dir_offset: u64,
         overflow_area_offset: u64,
         overflow_area_regions: usize,
     ) -> Result<usize, IndexError> {
         // A tree not read or written here rewrites every entry; otherwise only the changed ones.
-        let incremental = self.tree.region().is_some_and(|region| region.offset() == dir_offset);
-        let changed: Vec<u64> = if incremental {
-            self.tree.dirty().iter().map(|key| key.oid).collect()
+        let incremental = self.tree.region().is_some_and(|region| region.offset() == dir_offset)
+            && self.tree.device().is_some_and(|held| Arc::ptr_eq(held, device));
+        let writes: BTreeMap<u64, Option<ForwardEntry>> = if incremental {
+            std::mem::take(&mut self.changed)
         } else {
-            self.entries.keys().copied().collect()
+            let all = self.entries()?;
+            self.changed.clear();
+            self.chains.clear();
+            self.chains_complete = true;
+            all.into_iter().map(|(oid, entry)| (oid.to_u64(), Some(entry))).collect()
         };
+        if writes.values().flatten().any(|entry| encode_arrays(entry).is_ok_and(|(_, arrays)| arrays.len() > FORWARD_INLINE_MAX)) {
+            self.complete_chains()?;
+        }
         let mut used: BTreeSet<u64> = self.chains.values().flatten().copied().collect();
         let mut encoded: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
         let mut new_chains: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
         let mut regions_written = 0;
-        for oid in &changed {
-            let Some(entry) = self.entries.get(oid) else { continue };
+        for (oid, entry) in &writes {
+            let Some(entry) = entry else { continue };
             let (mut head, arrays) = encode_arrays(entry)?;
             let mut value = Vec::new();
             if arrays.len() > FORWARD_INLINE_MAX {
@@ -266,78 +388,51 @@ impl ForwardIndex {
             }
             encoded.insert(*oid, value);
         }
-        let (entries, chains) = (&self.entries, &self.chains);
+        self.addressing = Some(addressing);
+        // Removed entries are whiteouts; on a full rewrite the unchanged ones are copied as
+        // stored, their chains still the ones written.
         self.tree.flush(
             device,
             dir_offset,
             region_params(BtreeKind::Forward),
             |key| Ok::<_, IndexError>(encoded.get(&key.oid).cloned()),
-            || {
-                entries
-                    .iter()
-                    .map(|(oid, entry)| match encoded.get(oid) {
-                        Some(value) => Ok((forward_key(*oid), value.clone())),
-                        None => {
-                            // Unchanged: its chain, if any, is still the one written.
-                            let (mut head, arrays) = encode_arrays(entry)?;
-                            let mut value = Vec::new();
-                            match chains.get(oid) {
-                                Some(chain) => {
-                                    head.flags |= FORWARD_FLAG_OVERFLOW;
-                                    value.extend_from_slice(bytemuck::bytes_of(&head));
-                                    let newest = *chain.last().ok_or(IndexError::CorruptOverflowChain("empty chain"))?;
-                                    value.extend_from_slice(&chain_pointer(addressing, newest)?.to_bytes());
-                                }
-                                None => {
-                                    value.extend_from_slice(bytemuck::bytes_of(&head));
-                                    value.extend_from_slice(&arrays);
-                                }
-                            }
-                            Ok((forward_key(*oid), value))
-                        }
-                    })
-                    .collect()
+            |tree| {
+                let mut all: BTreeMap<u64, Vec<u8>> =
+                    tree.read_all()?.into_iter().map(|(key, value)| (key.oid, value.to_vec())).collect();
+                for (oid, entry) in &writes {
+                    match (entry, encoded.get(oid)) {
+                        (Some(_), Some(value)) => all.insert(*oid, value.clone()),
+                        _ => all.remove(oid),
+                    };
+                }
+                Ok(all.into_iter().map(|(oid, value)| (forward_key(oid), value)).collect())
             },
         )?;
-        for oid in changed {
-            match new_chains.remove(&oid) {
-                Some(chain) => self.chains.insert(oid, chain),
-                None => self.chains.remove(&oid),
+        for oid in writes.keys() {
+            match new_chains.remove(oid) {
+                Some(chain) => self.chains.insert(*oid, chain),
+                None => self.chains.remove(oid),
             };
         }
         Ok(regions_written)
     }
 
-    /// Read what [`Self::flush_to_region`] wrote; a never-written region is empty.
-    pub fn load_from_region<D: BlockDevice>(
-        device: &D,
-        addressing: DiskAddressing,
-        dir_offset: u64,
-    ) -> Result<Self, IndexError> {
+    /// Open the directory [`Self::flush_to_region`] wrote on `device`, through which its
+    /// entries are read; a never-written region is empty. No entry is read.
+    pub fn load_from_region(device: &Arc<dyn BlockDevice>, addressing: DiskAddressing, dir_offset: u64) -> Result<Self, IndexError> {
         let mut probe = [0u8; 8];
         device.read_at(dir_offset, &mut probe)?;
         if probe.iter().all(|&byte| byte == 0) {
             return Ok(Self::default());
         }
         let region = Region::open(device, dir_offset, BtreeKind::Forward)?;
-        let mut entries = BTreeMap::new();
-        let mut chains = BTreeMap::new();
-        for (key, value) in region.entries::<D, ForwardIndexKey>(device)? {
-            if value.len() < FORWARD_HEAD_SIZE {
-                return Err(IndexError::BufferTooSmall { need: FORWARD_HEAD_SIZE, have: value.len() });
-            }
-            let head: ForwardHead = bytemuck::pod_read_unaligned(&value[..FORWARD_HEAD_SIZE]);
-            let body = &value[FORWARD_HEAD_SIZE..];
-            let arrays = if head.flags & FORWARD_FLAG_OVERFLOW != 0 {
-                let (arrays, chain) = read_overflow_chain(device, addressing, &NodePtr::decode(body, 1)?)?;
-                chains.insert(key.oid, chain);
-                arrays
-            } else {
-                body.to_vec()
-            };
-            entries.insert(key.oid, decode_arrays(&head, &arrays)?);
-        }
-        Ok(Self { entries, tree: LiveTree::opened(region), chains })
+        Ok(Self {
+            changed: BTreeMap::new(),
+            tree: LiveTree::opened(region, Arc::clone(device)),
+            chains: BTreeMap::new(),
+            chains_complete: false,
+            addressing: Some(addressing),
+        })
     }
 }
 
@@ -570,15 +665,21 @@ mod tests {
         ObjectId::from_parts(0, local)
     }
 
-    fn device(dir: &TempDir) -> FileBlockDevice {
-        FileBlockDevice::open(&dir.path().join("forward.img"), 8 << 20).unwrap()
+    fn device(dir: &TempDir) -> Arc<dyn BlockDevice> {
+        Arc::new(FileBlockDevice::open(&dir.path().join("forward.img"), 8 << 20).unwrap())
     }
 
-    fn flush_and_load(index: &mut ForwardIndex) -> (usize, ForwardIndex) {
+    /// Flush `index`, then compare every entry it holds with those a fresh load reads back.
+    fn flush_and_load(index: &mut ForwardIndex) -> usize {
         let dir = TempDir::new().unwrap();
         let device = device(&dir);
+        let before = index.entries().unwrap();
         let regions = index.flush_to_region(&device, ADDRESSING, DIR_OFFSET, OVERFLOW_AREA, 4).unwrap();
-        (regions, ForwardIndex::load_from_region(&device, ADDRESSING, DIR_OFFSET).unwrap())
+        let back = ForwardIndex::load_from_region(&device, ADDRESSING, DIR_OFFSET).unwrap();
+        assert!(back.changed.is_empty(), "no entry read at load");
+        assert_eq!(back.entries().unwrap(), before);
+        assert_eq!(index.entries().unwrap(), before, "the flushed index reads the same through its tree");
+        regions
     }
 
     #[test]
@@ -615,20 +716,19 @@ mod tests {
     #[test]
     fn entries_round_trip_and_a_3000_term_object_goes_through_overflow() {
         let mut index = ForwardIndex::new();
-        index.add_tag(oid(1), TagId::new(3), 10);
-        index.add_term(oid(1), (1 << 32) + 9, 11);
-        index.add_tag(oid(2), TagId::new(u32::MAX), 12);
+        index.add_tag(oid(1), TagId::new(3), 10).unwrap();
+        index.add_term(oid(1), (1 << 32) + 9, 11).unwrap();
+        index.add_tag(oid(2), TagId::new(u32::MAX), 12).unwrap();
         for term in 0..3_000u64 {
-            index.add_term(oid(3), (1 << 32) + term * 1_000_003, 13);
+            index.add_term(oid(3), (1 << 32) + term * 1_000_003, 13).unwrap();
         }
         for tag in 0..100u32 {
-            index.add_tag(oid(3), TagId::new(tag * 40_000), 14);
+            index.add_tag(oid(3), TagId::new(tag * 40_000), 14).unwrap();
         }
-        index.set_order_slot(oid(1), 3, 1 << 20);
-        index.set_order_slot(oid(1), (1 << 32) + 9, 7);
-        let (regions, back) = flush_and_load(&mut index);
-        assert_eq!(regions, 1, "the 3 000-term object spills");
-        assert_eq!(back, index);
+        index.set_order_slot(oid(1), 3, 1 << 20).unwrap();
+        index.set_order_slot(oid(1), (1 << 32) + 9, 7).unwrap();
+        assert_eq!(flush_and_load(&mut index), 1, "the 3 000-term object spills");
+        assert_eq!(index.object_count().unwrap(), 3);
     }
 
     #[test]
@@ -637,24 +737,30 @@ mod tests {
         let device = device(&dir);
         let mut index = ForwardIndex::new();
         for term in 0..3_000u64 {
-            index.add_term(oid(1), (1 << 32) + term * 1_000_003, 1);
+            index.add_term(oid(1), (1 << 32) + term * 1_000_003, 1).unwrap();
         }
-        index.add_tag(oid(2), TagId::new(5), 1);
+        index.add_tag(oid(2), TagId::new(5), 1).unwrap();
         assert_eq!(index.flush_to_region(&device, ADDRESSING, DIR_OFFSET, OVERFLOW_AREA, 4).unwrap(), 1);
         // Only the small entry changes: no chain is written, and the big one still reads back.
-        index.add_tag(oid(2), TagId::new(6), 2);
+        index.add_tag(oid(2), TagId::new(6), 2).unwrap();
         assert_eq!(index.flush_to_region(&device, ADDRESSING, DIR_OFFSET, OVERFLOW_AREA, 4).unwrap(), 0);
         assert_eq!(index.run_count(), Some(2));
         let mut index = ForwardIndex::load_from_region(&device, ADDRESSING, DIR_OFFSET).unwrap();
-        assert_eq!(index.entry(oid(1)).unwrap().terms.len(), 3_000);
-        // Ten rewrites of a one-region chain in a four-region area.
+        assert_eq!(index.entry(oid(1)).unwrap().unwrap().terms.len(), 3_000);
+        // Ten rewrites of a one-region chain in a four-region area: the first finds the
+        // taken slots by one scan after mount.
         for round in 0..10u64 {
-            index.add_term(oid(1), (1 << 40) + round, 3);
+            index.add_term(oid(1), (1 << 40) + round, 3).unwrap();
             assert_eq!(index.flush_to_region(&device, ADDRESSING, DIR_OFFSET, OVERFLOW_AREA, 4).unwrap(), 1);
         }
         let back = ForwardIndex::load_from_region(&device, ADDRESSING, DIR_OFFSET).unwrap();
-        assert_eq!(back.entry(oid(1)), index.entry(oid(1)));
-        assert_eq!(back.entry(oid(2)).unwrap().tags.len(), 2);
+        assert_eq!(back.entry(oid(1)).unwrap(), index.entry(oid(1)).unwrap());
+        assert_eq!(back.entry(oid(2)).unwrap().unwrap().tags.len(), 2);
+        let mut removed = back;
+        assert!(removed.remove_object(oid(2)).unwrap().is_some());
+        removed.flush_to_region(&device, ADDRESSING, DIR_OFFSET, OVERFLOW_AREA, 4).unwrap();
+        let back = ForwardIndex::load_from_region(&device, ADDRESSING, DIR_OFFSET).unwrap();
+        assert_eq!((back.entry(oid(2)).unwrap(), back.object_count().unwrap()), (None, 1), "a removed entry stays removed");
     }
 
     #[test]
@@ -662,11 +768,9 @@ mod tests {
         let mut index = ForwardIndex::new();
         // 30 000 terms × 8 bytes = 240 000 bytes, beyond one region's 196 608.
         for term in 0..30_000u64 {
-            index.add_term(oid(1), (1 << 32) + term * (1 << 33), 1);
+            index.add_term(oid(1), (1 << 32) + term * (1 << 33), 1).unwrap();
         }
-        let (regions, back) = flush_and_load(&mut index);
-        assert_eq!(regions, 2);
-        assert_eq!(back, index);
+        assert_eq!(flush_and_load(&mut index), 2);
     }
 
     #[test]
@@ -686,10 +790,10 @@ mod tests {
     #[test]
     fn modified_ns_moves_only_on_a_change() {
         let mut index = ForwardIndex::new();
-        assert!(index.add_tag(oid(1), TagId::new(1), 10));
-        assert!(!index.add_tag(oid(1), TagId::new(1), 20));
-        assert_eq!(index.entry(oid(1)).unwrap().modified_ns, 10);
-        assert!(index.remove_tag(oid(1), TagId::new(1), 30));
-        assert_eq!(index.entry(oid(1)).unwrap().modified_ns, 30);
+        assert!(index.add_tag(oid(1), TagId::new(1), 10).unwrap());
+        assert!(!index.add_tag(oid(1), TagId::new(1), 20).unwrap());
+        assert_eq!(index.entry(oid(1)).unwrap().unwrap().modified_ns, 10);
+        assert!(index.remove_tag(oid(1), TagId::new(1), 30).unwrap());
+        assert_eq!(index.entry(oid(1)).unwrap().unwrap().modified_ns, 30);
     }
 }

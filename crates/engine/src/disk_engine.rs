@@ -554,14 +554,15 @@ impl DiskEngine {
         let active = *self.superblock.active_root_pointer();
         let addressing = primary_addressing(&self.superblock);
         let dev = self.primary_device.as_ref();
+        let shared: Arc<dyn BlockDevice> = Arc::clone(&self.primary_device) as _;
         self.engine
             .chunk_index
-            .flush_to_region(dev, block_ref_offset(active.chunk_index_root, addressing)?)
+            .flush_to_region(&shared, block_ref_offset(active.chunk_index_root, addressing)?)
             .map_err(EngineError::from)?;
         self.engine
             .terms
             .flush_to_regions(
-                &(Arc::clone(&self.primary_device) as Arc<dyn BlockDevice>),
+                &shared,
                 block_ref_offset(active.term_dictionary_root, addressing)?,
                 block_ref_offset(active.term_table_root, addressing)?,
                 postings_area(addressing, zone_offset, &active)?,
@@ -570,7 +571,7 @@ impl DiskEngine {
         self.engine
             .forward_index
             .flush_to_region(
-                dev,
+                &shared,
                 addressing,
                 block_ref_offset(active.forward_index_root, addressing)?,
                 zone_offset + FORWARD_OVERFLOW_AREA_OFFSET,
@@ -579,7 +580,7 @@ impl DiskEngine {
             .map_err(EngineError::from)?;
         self.engine
             .sequences
-            .flush_to_region(dev, block_ref_offset(active.sequences_root, addressing)?)
+            .flush_to_region(&shared, block_ref_offset(active.sequences_root, addressing)?)
             .map_err(EngineError::from)?;
         // Records change only with creation, content and state; tagging leaves them clean.
         if self.engine.object_table.is_dirty() {
@@ -594,7 +595,7 @@ impl DiskEngine {
             .map_err(EngineError::from)?;
         self.engine
             .subscriptions
-            .flush_to_region(dev, block_ref_offset(active.subscriptions_root, addressing)?)
+            .flush_to_region(&shared, block_ref_offset(active.subscriptions_root, addressing)?)
             .map_err(EngineError::from)?;
         self.engine
             .backpointer_table
@@ -744,7 +745,7 @@ impl DiskEngine {
             self.engine.note_journaled(lsn);
             self.wal.note_replayed(&entry);
             if let Ok(WalOp::AddTag(add)) = WalOp::decode(kind, &entry.payload) {
-                self.move_out_if_encrypted(ObjectId::from_u64(add.oid));
+                self.move_out_if_encrypted(ObjectId::from_u64(add.oid))?;
             }
         }
         self.engine.settle_ontology()?;
@@ -860,18 +861,18 @@ impl DiskEngine {
         Ok(())
     }
 
-    pub fn status(&self) -> EngineStatus {
-        EngineStatus {
+    pub fn status(&self) -> Result<EngineStatus, EngineError> {
+        Ok(EngineStatus {
             pool: self.pool.status(),
             object_count: self.engine.object_count(),
             tag_count: self.engine.terms.tag_count(),
             term_count: self.engine.terms.term_count(),
             chunk_count: self.engine.chunk_index.chunk_count(),
-            forward_objects: self.engine.forward_index.object_count(),
+            forward_objects: self.engine.forward_index.object_count()?,
             oplog_len: self.engine.oplog.len(),
             wal_next_lsn: self.wal.next_lsn(),
             last_checkpoint_lsn: self.wal.last_checkpoint_lsn(),
-        }
+        })
     }
 
     // -------------------------------------------------------------------
@@ -902,7 +903,7 @@ impl DiskEngine {
             return Err(EngineError::ReadOnly);
         }
         self.engine.add_tag(oid, tag)?;
-        self.move_out_if_encrypted(oid);
+        self.move_out_if_encrypted(oid)?;
         self.append_wal(&OpKind::AddTag { oid, tag }, durability)?;
         Ok(())
     }
@@ -998,18 +999,18 @@ impl DiskEngine {
         if self.read_only {
             return Err(EngineError::ReadOnly);
         }
-        self.engine.renumber_sequence(term_id);
+        self.engine.renumber_sequence(term_id)?;
         self.append_wal(&OpKind::RenumberSequence { term_id }, durability)?;
         Ok(())
     }
 
     /// Place `oid` after the last member of ordered collection `term_id`.
     pub fn append_to_collection(&mut self, oid: ObjectId, term_id: u64, durability: Durability) -> Result<(), EngineError> {
-        let order = match self.engine.append_order(term_id) {
+        let order = match self.engine.append_order(term_id)? {
             Some(order) => order,
             None => {
                 self.renumber_sequence(term_id, durability)?;
-                self.engine.append_order(term_id).ok_or(EngineError::NotImplemented("collection longer than 2⁴⁴ members"))?
+                self.engine.append_order(term_id)?.ok_or(EngineError::NotImplemented("collection longer than 2⁴⁴ members"))?
             }
         };
         self.set_order(oid, term_id, order, durability)
@@ -1025,12 +1026,12 @@ impl DiskEngine {
         before: Option<ObjectId>,
         durability: Durability,
     ) -> Result<(), EngineError> {
-        let order = match self.engine.order_between(term_id, after, before) {
+        let order = match self.engine.order_between(term_id, after, before)? {
             Some(order) => order,
             None => {
                 self.renumber_sequence(term_id, durability)?;
                 self.engine
-                    .order_between(term_id, after, before)
+                    .order_between(term_id, after, before)?
                     .ok_or(EngineError::NotInCollection { oid: after.or(before).unwrap_or(oid), term_id })?
             }
         };
@@ -1062,7 +1063,7 @@ impl DiskEngine {
         }
         // At most 40 bytes live in the record, unless the object's policy encrypts it
         // (METADATA-DESIGN§1.2 `Inline`).
-        if plaintext.len() <= mimisbrunnr_meta::LOCATOR_SIZE && !self.engine.policy_encrypts(oid) {
+        if plaintext.len() <= mimisbrunnr_meta::LOCATOR_SIZE && !self.engine.policy_encrypts(oid)? {
             let content_hash = self.engine.write_inline(oid, plaintext)?;
             self.blobs.remove(&oid.local_seq());
             self.append_wal(&OpKind::WriteInline { oid, content_hash, data: plaintext.to_vec() }, durability)?;
@@ -1099,10 +1100,11 @@ impl DiskEngine {
 
     /// An `Inline` object whose policy has come to encrypt it moves its content out of
     /// the record, in the same commit as the tag that brought the policy (METADATA-DESIGN§1.2).
-    fn move_out_if_encrypted(&mut self, oid: ObjectId) {
-        if let Some(content) = self.engine.move_out_if_encrypted(oid) {
+    fn move_out_if_encrypted(&mut self, oid: ObjectId) -> Result<(), EngineError> {
+        if let Some(content) = self.engine.move_out_if_encrypted(oid)? {
             self.blobs.insert(oid.local_seq(), content);
         }
+        Ok(())
     }
 
     /// Subscribe through the in-memory engine; no WAL entry. Subscriptions
@@ -1255,16 +1257,17 @@ fn load_all_regions(
 ) -> Result<(), EngineError> {
     let root = *root;
     let offset = |block_ref: BlockRef| block_ref_offset(block_ref, addressing);
+    let shared: Arc<dyn BlockDevice> = Arc::clone(device) as _;
     engine.chunk_index = if root.chunk_index_root.is_null() {
         ChunkIndex::default()
     } else {
-        ChunkIndex::load_from_region(device, offset(root.chunk_index_root)?)?
+        ChunkIndex::load_from_region(&shared, offset(root.chunk_index_root)?)?
     };
     engine.terms = if root.term_dictionary_root.is_null() || root.term_table_root.is_null() {
         TermIndex::default()
     } else {
         TermIndex::load_from_regions(
-            &(Arc::clone(device) as Arc<dyn BlockDevice>),
+            &shared,
             offset(root.term_dictionary_root)?,
             offset(root.term_table_root)?,
             postings_area(addressing, zone_offset, &root)?,
@@ -1274,12 +1277,12 @@ fn load_all_regions(
     engine.forward_index = if root.forward_index_root.is_null() {
         ForwardIndex::default()
     } else {
-        ForwardIndex::load_from_region(device, addressing, offset(root.forward_index_root)?)?
+        ForwardIndex::load_from_region(&shared, addressing, offset(root.forward_index_root)?)?
     };
     engine.sequences = if root.sequences_root.is_null() {
         SequenceIndex::default()
     } else {
-        SequenceIndex::load_from_region(device, offset(root.sequences_root)?)?
+        SequenceIndex::load_from_region(&shared, offset(root.sequences_root)?)?
     };
     engine.object_table = if root.object_table_root.is_null() {
         ObjectTable::default()
@@ -1295,7 +1298,7 @@ fn load_all_regions(
     engine.subscriptions = if root.subscriptions_root.is_null() {
         SubscriptionEngine::default()
     } else {
-        SubscriptionEngine::load_from_region(device, offset(root.subscriptions_root)?)?
+        SubscriptionEngine::load_from_region(&shared, offset(root.subscriptions_root)?)?
     };
     engine.backpointer_table = if root.backpointer_root.is_null() {
         BackpointerTable::default()
