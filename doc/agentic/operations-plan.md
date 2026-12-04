@@ -88,6 +88,6 @@ These touch disjoint code and can run whenever their prerequisites hold:
 - **Pool:** [POOL4](pool-implementation-plan.md); [POOL10](pool-implementation-plan.md) — disk health, after POOL1 and POOL8; [POOL11](pool-implementation-plan.md) — changing the metadata replica count, after RECONCILE-D1; then [POOL9](pool-implementation-plan.md) — presence rules, after CLUSTER11 (its `Evict` rule also after POOL-D3, METADATA-D7 and CLUSTER-D10).
 - **Access control:** [ACCESS1](access-implementation-plan.md) after ACCESS-D1 and QUERY14, then [ACCESS2](access-implementation-plan.md)–[ACCESS4](access-implementation-plan.md) as their decisions resolve; [ACCESS5](access-implementation-plan.md) after SUBSCRIPTION8.
 - **Unix and FUSE:** [UNIX2](unix-implementation-plan.md)–[UNIX5](unix-implementation-plan.md); [UNIX10](unix-implementation-plan.md) after BLOB1, UNIX-D4 and METADATA-D6.
-- **Tooling:** [TOOLING4](tooling-implementation-plan.md)–[TOOLING8](tooling-implementation-plan.md).
+- **Tooling:** [TOOLING4](tooling-implementation-plan.md)–[TOOLING7](tooling-implementation-plan.md).
 - **Specification:** [SPEC4](specification-implementation-plan.md)–[SPEC23](specification-implementation-plan.md) as their decisions resolve; SPEC21 (trim struct bodies) scope by scope as code lands.
 - **Blob:** [BLOB7](blob-implementation-plan.md).

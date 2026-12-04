@@ -27,6 +27,21 @@ pub enum BlobDistribution {
     None,
     /// Every object gets a blob of exactly the configured size.
     Fixed,
+    /// Sizes drawn from a normal distribution around the configured size, with a
+    /// standard deviation of a quarter of it, clamped at zero.
+    Gaussian,
+}
+
+/// The size of the next blob under `distribution` around `size`.
+fn blob_size<R: rand::Rng>(rng: &mut R, distribution: BlobDistribution, size: usize) -> usize {
+    match distribution {
+        BlobDistribution::None => 0,
+        BlobDistribution::Fixed => size,
+        BlobDistribution::Gaussian => {
+            let normal = rand_distr::Normal::new(size as f64, size as f64 / 4.0).expect("a finite, non-negative deviation");
+            rand_distr::Distribution::sample(&normal, rng).round().max(0.0) as usize
+        }
+    }
 }
 
 /// Type stored under an attribute key.
@@ -100,10 +115,7 @@ pub fn parse_blob_distribution(s: &str) -> Result<BlobDistribution, String> {
     match s {
         "none" => Ok(BlobDistribution::None),
         "fixed" => Ok(BlobDistribution::Fixed),
-        "gaussian" => Err(
-            "gaussian distribution requires `rand_distr` crate (TODO: not in workspace deps)"
-                .into(),
-        ),
+        "gaussian" => Ok(BlobDistribution::Gaussian),
         other => Err(format!("unknown blob distribution '{other}'")),
     }
 }
@@ -245,8 +257,9 @@ pub fn run(config: &Config) -> Result<RunReport, EngineError> {
         }
 
         // Blob.
-        if config.blob_distribution != BlobDistribution::None && config.blob_size > 0 {
-            let payload = gen_blob(&mut rng, config.blob_size);
+        let size = blob_size(&mut rng, config.blob_distribution, config.blob_size);
+        if size > 0 {
+            let payload = gen_blob(&mut rng, size);
             engine.write_blob(oid, &payload, SYNC)?;
             report.blob_bytes += payload.len() as u64;
         }
@@ -367,9 +380,23 @@ mod tests {
     }
 
     #[test]
-    fn blob_distribution_gaussian_rejected() {
-        let err = parse_blob_distribution("gaussian").unwrap_err();
-        assert!(err.contains("rand_distr") || err.contains("TODO"));
+    fn gaussian_blob_sizes_spread_around_the_size_and_repeat_with_the_seed() {
+        use rand::SeedableRng;
+        assert_eq!(parse_blob_distribution("gaussian").unwrap(), BlobDistribution::Gaussian);
+        let draw = |seed: u64| -> Vec<usize> {
+            let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+            (0..10_000).map(|_| blob_size(&mut rng, BlobDistribution::Gaussian, 4096)).collect()
+        };
+        let sizes = draw(7);
+        assert_eq!(sizes, draw(7), "a seed reproduces the sizes");
+        let mean = sizes.iter().sum::<usize>() as f64 / sizes.len() as f64;
+        let deviation = (sizes.iter().map(|size| (*size as f64 - mean).powi(2)).sum::<f64>() / sizes.len() as f64).sqrt();
+        assert!((mean - 4096.0).abs() < 50.0, "mean {mean}");
+        assert!((deviation - 1024.0).abs() < 50.0, "deviation {deviation}");
+        assert!(sizes.iter().collect::<std::collections::BTreeSet<_>>().len() > 1000, "sizes vary");
+        let mut rng = rand::rngs::StdRng::seed_from_u64(1);
+        assert_eq!(blob_size(&mut rng, BlobDistribution::Fixed, 4096), 4096);
+        assert_eq!(blob_size(&mut rng, BlobDistribution::None, 4096), 0);
     }
 
     // ── parse_attr_pool ────────────────────────────────────────────────

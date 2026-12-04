@@ -56,6 +56,7 @@ fuser = { version = "0.17" }
 log = "0.4"
 petgraph = "0.6"
 rand = "0.10"
+rand_distr = "0.6"
 roaring = "0.11"
 serde = { version = "1", features = ["derive"] }
 smallvec = "1"

@@ -56,7 +56,8 @@ struct Cli {
     #[arg(long, default_value_t = 0)]
     blob_size: usize,
 
-    /// Blob size distribution: `none`, `fixed`, or `gaussian` (TODO).
+    /// Blob size distribution: `none`, `fixed`, or `gaussian` (around `--blob-size`,
+    /// standard deviation a quarter of it).
     #[arg(long, default_value = "none")]
     blob_distribution: String,
 

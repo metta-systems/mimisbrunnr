@@ -15,4 +15,3 @@ Design: [tooling-design.md](tooling-design.md) · Decisions: [tooling-decisions.
 
 - [ ] **TOOLING6 — Implementation health metrics in `analyze`.** Pool Overview shows: percentage of `RootPointer` slots populated, live tree depth per index, WAL fill and journal pin pressure, dirty-node LSN lag, blob live bytes versus allocated, bucket fragmentation, reconcile queue depth by `WorkKind`, subscription drain backlog, snapshot depth and count, encryption coverage. Each metric lands with the scope that makes it meaningful.
 - [ ] **TOOLING7 — Non-primary disk superblock view in `analyze`.** Needs a public superblock reader for secondary disks.
-- [ ] **TOOLING8 — Gaussian blob sizes in `populate`.** Prerequisite: TOOLING-D1.
