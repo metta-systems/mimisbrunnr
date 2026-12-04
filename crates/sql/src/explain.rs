@@ -23,9 +23,12 @@ fn format_plan(sql: &str, planned: &PlannedQuery) -> String {
     out.push('\n');
     out.push_str(&format!(
         "Projection: {}\nAggregate: {}\n",
-        projection_str(planned.projection),
+        projection_str(&planned.projection),
         aggregate_str(planned.aggregate)
     ));
+    for filter in &planned.field_filters {
+        out.push_str(&format!("Filter: {} {:?} {}\n", filter.field.name(), filter.op, filter.value));
+    }
     if let Some(l) = planned.limit {
         out.push_str(&format!("Limit: {l}\n"));
     }
@@ -42,10 +45,11 @@ fn format_plan(sql: &str, planned: &PlannedQuery) -> String {
     out
 }
 
-fn projection_str(p: Projection) -> &'static str {
+fn projection_str(p: &Projection) -> String {
     match p {
-        Projection::Star => "*",
-        Projection::Count => "COUNT(*)",
+        Projection::Star => "*".into(),
+        Projection::Count => "COUNT(*)".into(),
+        Projection::Fields(fields) => fields.iter().map(|field| field.name()).collect::<Vec<_>>().join(", "),
     }
 }
 

@@ -45,8 +45,8 @@ mod explain;
 mod parser;
 mod planner;
 
-pub use engine::{SqlEngine, SqlOutput};
+pub use engine::{Cell, RecordFields, RecordReader, SqlEngine, SqlOutput};
 pub use error::SqlError;
 pub use explain::explain;
 pub use parser::SqlParser;
-pub use planner::{Aggregate, PlannedQuery, Projection, SqlPlanner};
+pub use planner::{Aggregate, FieldFilter, PlannedQuery, Projection, RecordField, SqlPlanner};

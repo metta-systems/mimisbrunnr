@@ -15,7 +15,7 @@ use mimisbrunnr::{
     engine::{DiskEngine, Durability::Sync as SYNC, EngineError},
     ontology::{OntologyError, OntologyModule},
     query::{QueryParser, explain as explain_query, to_sexpr},
-    sql::{SqlEngine, SqlError, SqlOutput, explain as explain_sql},
+    sql::{Cell, RecordFields, SqlEngine, SqlError, SqlOutput, explain as explain_sql},
     types::{
         Assertion, ChangeInterest, ObjectId, Query, TagId, TagSemantics,
     },
@@ -242,7 +242,8 @@ pub fn run_query_sql<W: Write>(
         &engine.engine.forward_index,
         &engine.engine.ontology,
     );
-    let sql_engine = SqlEngine::new(executor, &engine.engine.ontology);
+    let records = |oid: mimisbrunnr::types::ObjectId| record_fields(&engine.engine, oid);
+    let sql_engine = SqlEngine::new(executor, &engine.engine.ontology).with_records(&records);
     match sql_engine.execute(sql)? {
         SqlOutput::Rows(rows) => {
             for oid in &rows {
@@ -251,8 +252,37 @@ pub fn run_query_sql<W: Write>(
             writeln!(out, "({} row{})", rows.len(), if rows.len() == 1 { "" } else { "s" })?;
         }
         SqlOutput::Count(c) => writeln!(out, "count={c}")?,
+        SqlOutput::Table { columns, rows } => {
+            let header: Vec<&str> = columns.iter().map(|column| column.name()).collect();
+            writeln!(out, "{}", header.join("\t"))?;
+            for row in &rows {
+                let cells: Vec<String> = row
+                    .iter()
+                    .map(|cell| match cell {
+                        Cell::Id(oid) => oid.to_string(),
+                        Cell::Size(size) => size.to_string(),
+                        Cell::Timestamp(ns) => ns.to_string(),
+                    })
+                    .collect();
+                writeln!(out, "{}", cells.join("\t"))?;
+            }
+            writeln!(out, "({} row{})", rows.len(), if rows.len() == 1 { "" } else { "s" })?;
+        }
     }
     Ok(())
+}
+
+/// An object's record-field columns: `changed` is the latest of its payload, description
+/// (forward entry) and state change times (METADATA-DESIGN§1.1).
+pub fn record_fields(engine: &mimisbrunnr::engine::Engine, oid: mimisbrunnr::types::ObjectId) -> Option<RecordFields> {
+    let record = engine.object_table.get(oid.to_u64())?;
+    let described_ns = engine.forward_index.entry(oid).map_or(i64::MIN, |entry| entry.modified_ns);
+    Some(RecordFields {
+        size: record.length,
+        created_ns: record.created_ns,
+        modified_ns: record.modified_ns,
+        changed_ns: record.modified_ns.max(described_ns).max(record.state_ns),
+    })
 }
 
 /// `mimir sql` with no statement — interactive SQL REPL.

@@ -270,6 +270,28 @@ fn query_sql_returns_same_set_as_sexpr() {
 }
 
 #[test]
+fn query_sql_reads_record_field_columns_from_the_object_table() {
+    let f = Fixture::new();
+    let mut engine = f.open();
+    let mut oids = Vec::new();
+    for size in [100usize, 2 << 20] {
+        let oid = create_one(&mut engine);
+        let oid_arg = format!("obj:{}", oid.local_seq());
+        commands::run_tag(&mut engine, &mut Cursor::new(Vec::new()), &oid_arg, &["video".into()]).unwrap();
+        engine.write_blob(oid, &vec![7u8; size], mimisbrunnr::engine::Durability::Sync).unwrap();
+        oids.push(oid);
+    }
+    let out = capture(|w| {
+        commands::run_query_sql(&mut engine, w, "SELECT id, size FROM objects WHERE tag = 'video' AND size > 1048576", false)
+            .unwrap();
+    });
+    assert!(out.starts_with("id\tsize\n"), "{out}");
+    assert!(out.contains(&format!("{}\t{}", oids[1], 2 << 20)), "{out}");
+    assert!(!out.contains(&oids[0].to_string()), "{out}");
+    assert!(out.contains("(1 row)"), "{out}");
+}
+
+#[test]
 fn sql_repl_runs_multiline_statements_and_survives_errors() {
     let f = Fixture::new();
     let mut engine = f.open();

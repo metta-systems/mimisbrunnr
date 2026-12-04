@@ -3,12 +3,12 @@
 use log::trace;
 use mimisbrunnr_ontology::OntologyState;
 use mimisbrunnr_query::QueryExecutor;
-use mimisbrunnr_types::ObjectId;
+use mimisbrunnr_types::{CmpOp, ObjectId};
 
 use crate::{
     error::SqlError,
     parser::SqlParser,
-    planner::{Aggregate, PlannedQuery, Projection, SqlPlanner},
+    planner::{Aggregate, FieldFilter, PlannedQuery, Projection, RecordField, SqlPlanner},
 };
 
 /// Result of executing a SQL statement.
@@ -18,7 +18,64 @@ pub enum SqlOutput {
     Rows(Vec<ObjectId>),
     /// `SELECT COUNT(*)` — bitmap cardinality.
     Count(u64),
+    /// `SELECT id, size, …` — one row of cells per matching object.
+    Table { columns: Vec<RecordField>, rows: Vec<Vec<Cell>> },
 }
+
+/// One record-field cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cell {
+    Id(ObjectId),
+    /// Plaintext length in bytes.
+    Size(u64),
+    /// Nanoseconds since the Unix epoch.
+    Timestamp(i64),
+}
+
+/// What the SQL layer reads of an object's record (QUERY-DESIGN "Surface").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RecordFields {
+    pub size: u64,
+    pub created_ns: i64,
+    pub modified_ns: i64,
+    /// The latest of the payload, description and state change times.
+    pub changed_ns: i64,
+}
+
+impl RecordFields {
+    fn cell(&self, field: RecordField, oid: ObjectId) -> Cell {
+        match field {
+            RecordField::Id => Cell::Id(oid),
+            RecordField::Size => Cell::Size(self.size),
+            RecordField::Created => Cell::Timestamp(self.created_ns),
+            RecordField::Modified => Cell::Timestamp(self.modified_ns),
+            RecordField::Changed => Cell::Timestamp(self.changed_ns),
+        }
+    }
+}
+
+impl FieldFilter {
+    fn matches(&self, oid: ObjectId, fields: &RecordFields) -> bool {
+        let actual = match fields.cell(self.field, oid) {
+            Cell::Id(oid) => i128::from(oid.to_u64()),
+            Cell::Size(size) => i128::from(size),
+            Cell::Timestamp(ns) => i128::from(ns),
+        };
+        let expected = i128::from(self.value);
+        match self.op {
+            CmpOp::Eq => actual == expected,
+            CmpOp::Ne => actual != expected,
+            CmpOp::Lt => actual < expected,
+            CmpOp::Le => actual <= expected,
+            CmpOp::Gt => actual > expected,
+            CmpOp::Ge => actual >= expected,
+            _ => false,
+        }
+    }
+}
+
+/// Reads an object's record fields; `None` for an object with no record.
+pub type RecordReader<'a> = &'a dyn Fn(ObjectId) -> Option<RecordFields>;
 
 /// Driver for parsing, planning and executing SQL against a borrowed
 /// [`QueryExecutor`].
@@ -27,12 +84,36 @@ pub struct SqlEngine<'a> {
     pub executor: QueryExecutor<'a>,
     /// Ontology used for tag-name resolution at plan time.
     pub ontology: &'a OntologyState,
+    /// Record fields, for record-field columns and filters.
+    records: Option<RecordReader<'a>>,
 }
 
 impl<'a> SqlEngine<'a> {
     /// Convenience constructor.
     pub fn new(executor: QueryExecutor<'a>, ontology: &'a OntologyState) -> Self {
-        Self { executor, ontology }
+        Self { executor, ontology, records: None }
+    }
+
+    /// Read record-field columns and filters through `records`.
+    pub fn with_records(mut self, records: RecordReader<'a>) -> Self {
+        self.records = Some(records);
+        self
+    }
+
+    fn records(&self) -> Result<RecordReader<'a>, SqlError> {
+        self.records.ok_or_else(|| SqlError::Unsupported("record-field columns without the object table".into()))
+    }
+
+    /// The query's result, in id order, through its record-field filters.
+    fn filtered(&self, planned: &PlannedQuery) -> Result<Vec<ObjectId>, SqlError> {
+        let mut ids = self.executor.evaluate_full(&planned.query)?;
+        ids.sort();
+        // TODO(QUERY16): filter through the per-object evaluator, `matches`.
+        if !planned.field_filters.is_empty() {
+            let records = self.records()?;
+            ids.retain(|oid| records(*oid).is_some_and(|fields| planned.field_filters.iter().all(|filter| filter.matches(*oid, &fields))));
+        }
+        Ok(ids)
     }
 
     /// Parse, plan, and execute `sql`. Returns either a list of object IDs
@@ -50,42 +131,38 @@ impl<'a> SqlEngine<'a> {
     pub fn run(&self, planned: &PlannedQuery) -> Result<SqlOutput, SqlError> {
         match planned.aggregate {
             Aggregate::Count => {
-                let bitmap = self.executor.evaluate(&planned.query)?;
+                let total = if planned.field_filters.is_empty() {
+                    self.executor.evaluate(&planned.query)?.len()
+                } else {
+                    self.filtered(planned)?.len() as u64
+                };
                 // LIMIT/OFFSET on a COUNT(*) is unusual but we honour it: it
                 // simulates "count of the first N rows after skipping M". This
                 // mirrors what most SQL engines do.
-                let card = match (planned.offset, planned.limit) {
-                    (None, None) => bitmap.len(),
-                    (offset, limit) => {
-                        let total = bitmap.len();
-                        let off = offset.unwrap_or(0) as u64;
-                        let after_offset = total.saturating_sub(off);
-                        match limit {
-                            Some(l) => after_offset.min(l as u64),
-                            None => after_offset,
-                        }
-                    }
-                };
+                let after_offset = total.saturating_sub(planned.offset.unwrap_or(0) as u64);
+                let card = planned.limit.map_or(after_offset, |limit| after_offset.min(limit as u64));
                 debug_assert_eq!(planned.projection, Projection::Count);
                 Ok(SqlOutput::Count(card))
             }
             Aggregate::None => {
-                debug_assert_eq!(planned.projection, Projection::Star);
-                let mut ids = self.executor.evaluate_full(&planned.query)?;
-                ids.sort();
-                let mut iter = ids.into_iter();
-                if let Some(off) = planned.offset {
-                    for _ in 0..off {
-                        if iter.next().is_none() {
-                            break;
-                        }
+                let page = self
+                    .filtered(planned)?
+                    .into_iter()
+                    .skip(planned.offset.unwrap_or(0))
+                    .take(planned.limit.unwrap_or(usize::MAX));
+                match &planned.projection {
+                    Projection::Fields(columns) => {
+                        let records = self.records()?;
+                        let rows = page
+                            .map(|oid| {
+                                let fields = records(oid).unwrap_or_default();
+                                columns.iter().map(|column| fields.cell(*column, oid)).collect()
+                            })
+                            .collect();
+                        Ok(SqlOutput::Table { columns: columns.clone(), rows })
                     }
+                    _ => Ok(SqlOutput::Rows(page.collect())),
                 }
-                let collected: Vec<ObjectId> = match planned.limit {
-                    Some(l) => iter.take(l).collect(),
-                    None => iter.collect(),
-                };
-                Ok(SqlOutput::Rows(collected))
             }
         }
     }
@@ -232,6 +309,34 @@ mod tests {
         };
         let locals: Vec<u64> = ids.iter().map(|o| o.local_seq()).collect();
         assert_eq!(locals, vec![2, 3]);
+    }
+
+    #[test]
+    fn record_field_columns_and_filters_match_a_hand_computed_result() {
+        let mut f = Fixture::new(&["video"]);
+        let video = f.ont.names["video"];
+        let sizes = [10u64, 2 << 20, 1 << 20, 5 << 20, 3 << 20];
+        for local in 1..=5u64 {
+            f.tag.add_member(video, oid(local));
+        }
+        let records = |object: ObjectId| -> Option<RecordFields> {
+            let local = object.local_seq() as usize;
+            let size = if local == 6 { 9 << 20 } else { *sizes.get(local.checked_sub(1)?)? };
+            Some(RecordFields { size, created_ns: local as i64, modified_ns: 0, changed_ns: 0 })
+        };
+        let engine = f.engine().with_records(&records);
+        let out = engine.execute("SELECT id, size FROM objects WHERE tag = 'video' AND size > 1048576").unwrap();
+        // Objects 2, 4 and 5 are videos larger than 1 MiB; 3 is exactly 1 MiB, 6 is no video.
+        let expected = [2u64, 4, 5].map(|local| vec![Cell::Id(oid(local)), Cell::Size(sizes[local as usize - 1])]);
+        assert_eq!(out, SqlOutput::Table { columns: vec![RecordField::Id, RecordField::Size], rows: expected.into() });
+        assert!(engine.execute("SELECT id FROM objects WHERE tag = 'video'").is_ok());
+        let count = engine.execute("SELECT COUNT(*) FROM objects WHERE size >= 3145728 AND created < 5").unwrap();
+        assert_eq!(count, SqlOutput::Count(1), "object 4: 5 and 6 were created too late");
+        assert!(matches!(
+            engine.execute("SELECT * FROM objects WHERE tag = 'video' OR size > 1"),
+            Err(SqlError::Unsupported(_))
+        ));
+        assert!(matches!(f.engine().execute("SELECT id FROM objects"), Err(SqlError::Unsupported(_))), "no record reader");
     }
 
     #[test]

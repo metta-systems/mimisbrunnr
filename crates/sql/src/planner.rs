@@ -38,12 +38,54 @@ pub enum Aggregate {
 }
 
 /// Projection directive extracted from the `SELECT` list.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Projection {
     /// `SELECT *` — emit every matching object.
     Star,
     /// `SELECT COUNT(*)` — emit a single count scalar.
     Count,
+    /// `SELECT id, size, …` — record-field columns.
+    Fields(Vec<RecordField>),
+}
+
+/// A record-field column (QUERY-DESIGN "Surface"): read from the object record, never
+/// interned as a term.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordField {
+    Id,
+    Size,
+    Created,
+    Modified,
+    Changed,
+}
+
+impl RecordField {
+    /// The column `name` names, ignoring case.
+    pub fn named(name: &str) -> Option<Self> {
+        [Self::Id, Self::Size, Self::Created, Self::Modified, Self::Changed]
+            .into_iter()
+            .find(|field| field.name().eq_ignore_ascii_case(name))
+    }
+
+    /// The column's name.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Id => "id",
+            Self::Size => "size",
+            Self::Created => "created",
+            Self::Modified => "modified",
+            Self::Changed => "changed",
+        }
+    }
+}
+
+/// A comparison of a record field with an integer (timestamps in ns), applied to the
+/// pushed-down query's result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FieldFilter {
+    pub field: RecordField,
+    pub op: CmpOp,
+    pub value: i64,
 }
 
 /// A successful plan — the bitmap-algebra tree plus the post-execution
@@ -60,6 +102,8 @@ pub struct PlannedQuery {
     pub aggregate: Aggregate,
     /// Projection directive (from the projection list).
     pub projection: Projection,
+    /// Record-field comparisons from the `WHERE` clause's top-level `AND`.
+    pub field_filters: Vec<FieldFilter>,
 }
 
 /// Translates a SQL `SELECT` AST into a [`PlannedQuery`].
@@ -125,15 +169,9 @@ fn plan_query(
     validate_from(&select.from)?;
 
     let (projection, aggregate) = plan_projection(&select.projection)?;
-    let where_query = match &select.selection {
-        Some(expr) => plan_expr(expr, ontology)?,
-        None => {
-            // No WHERE → match the universe. We pick a tautology shape: an
-            // empty `Or` would match nothing; instead we use `Not(Or([]))` so
-            // the executor's `universe()` is returned. (Empty OR returns an
-            // empty bitmap; Not against universe inverts it.)
-            Query::Not(Box::new(Query::Or(Vec::new())))
-        }
+    let (where_query, field_filters) = match &select.selection {
+        Some(expr) => plan_where(expr, ontology)?,
+        None => (universe(), Vec::new()),
     };
 
     let (limit, offset) = plan_limit_offset(&query.limit_clause)?;
@@ -144,7 +182,69 @@ fn plan_query(
         offset,
         aggregate,
         projection,
+        field_filters,
     })
+}
+
+/// Every object: `Not(Or([]))` evaluates to the executor's universe (an empty `Or`
+/// matches nothing).
+fn universe() -> Query {
+    Query::Not(Box::new(Query::Or(Vec::new())))
+}
+
+/// The pushed-down query of a `WHERE` clause and the record-field comparisons among its
+/// top-level `AND` conjuncts, which filter that query's result.
+fn plan_where(expr: &sp::Expr, ontology: &OntologyState) -> Result<(Query, Vec<FieldFilter>), SqlError> {
+    let mut conjuncts = Vec::new();
+    collect_conjuncts(expr, &mut conjuncts);
+    let mut queries = Vec::new();
+    let mut filters = Vec::new();
+    for conjunct in conjuncts {
+        match field_filter(conjunct)? {
+            Some(filter) => filters.push(filter),
+            None => flatten_and(plan_expr(conjunct, ontology)?, &mut queries),
+        }
+    }
+    let query = match queries.len() {
+        0 => universe(),
+        1 => queries.remove(0),
+        _ => Query::And(queries),
+    };
+    Ok((query, filters))
+}
+
+fn collect_conjuncts<'expr>(expr: &'expr sp::Expr, out: &mut Vec<&'expr sp::Expr>) {
+    match expr {
+        sp::Expr::BinaryOp { left, op: sp::BinaryOperator::And, right } => {
+            collect_conjuncts(left, out);
+            collect_conjuncts(right, out);
+        }
+        sp::Expr::Nested(inner) => collect_conjuncts(inner, out),
+        other => out.push(other),
+    }
+}
+
+/// `field <op> integer` when `expr` compares a record field.
+fn field_filter(expr: &sp::Expr) -> Result<Option<FieldFilter>, SqlError> {
+    let sp::Expr::BinaryOp { left, op, right } = expr else {
+        return Ok(None);
+    };
+    let Some(field) = identifier_name(left).ok().and_then(|name| RecordField::named(&name)) else {
+        return Ok(None);
+    };
+    let op = match op {
+        sp::BinaryOperator::Eq => CmpOp::Eq,
+        sp::BinaryOperator::NotEq => CmpOp::Ne,
+        sp::BinaryOperator::Lt => CmpOp::Lt,
+        sp::BinaryOperator::LtEq => CmpOp::Le,
+        sp::BinaryOperator::Gt => CmpOp::Gt,
+        sp::BinaryOperator::GtEq => CmpOp::Ge,
+        other => return Err(SqlError::Unsupported(format!("operator `{other}` on record field `{}`", field.name()))),
+    };
+    match expr_to_value(right)? {
+        Value::Int(value) => Ok(Some(FieldFilter { field, op, value })),
+        other => Err(SqlError::Unsupported(format!("record field `{}` compared with {other:?}", field.name()))),
+    }
 }
 
 fn validate_from(from: &[sp::TableWithJoins]) -> Result<(), SqlError> {
@@ -181,9 +281,19 @@ fn validate_from(from: &[sp::TableWithJoins]) -> Result<(), SqlError> {
 fn plan_projection(
     items: &[sp::SelectItem],
 ) -> Result<(Projection, Aggregate), SqlError> {
+    let fields: Option<Vec<RecordField>> = items
+        .iter()
+        .map(|item| match item {
+            sp::SelectItem::UnnamedExpr(expr) => identifier_name(expr).ok().and_then(|name| RecordField::named(&name)),
+            _ => None,
+        })
+        .collect();
+    if let Some(fields) = fields {
+        return Ok((Projection::Fields(fields), Aggregate::None));
+    }
     if items.len() != 1 {
         return Err(SqlError::Unsupported(
-            "multi-column projections (only `*` and `COUNT(*)` supported)".into(),
+            "projections other than `*`, `COUNT(*)` and record-field columns (TODO(QUERY7): attribute columns)".into(),
         ));
     }
     match &items[0] {
@@ -319,6 +429,11 @@ fn plan_binary_op(
         | sp::BinaryOperator::Gt
         | sp::BinaryOperator::GtEq => {
             let column = identifier_name(left)?;
+            if RecordField::named(&column).is_some() {
+                return Err(SqlError::Unsupported(format!(
+                    "record field `{column}` outside the WHERE clause's top-level AND"
+                )));
+            }
             // Special-case `tag = 'X'` to a tag-membership query rather than
             // an attribute equality.
             if column.eq_ignore_ascii_case("tag") {
