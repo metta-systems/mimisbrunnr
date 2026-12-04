@@ -152,7 +152,7 @@ impl<'a> QueryExecutor<'a> {
             Query::HasAttr { key, op, value } => self.compile_attr(*key, *op, value)?,
             Query::Under { key, path } => Plan::Postings(self.terms.under_postings(*key, path)?),
             // The subjects with an edge to `target`: the relation term's postings.
-            Query::Related { predicate, target } => Plan::Postings(match self.terms.relation_term_id(*predicate, *target) {
+            Query::Related { predicate, target } => Plan::Postings(match self.terms.relation_term_id(*predicate, *target)? {
                 Some(term_id) => self.terms.term_objects(term_id)?.into_iter().collect(),
                 None => Vec::new(),
             }),
@@ -161,7 +161,7 @@ impl<'a> QueryExecutor<'a> {
             Query::Not(inner) => Plan::Not { universe: Box::new(self.universe()?), inner: Box::new(self.compile(inner)?) },
             Query::IsA(tag) => {
                 let mut postings = Vec::new();
-                for store_tag in self.terms.tags().filter(|store_tag| self.ontology.materialise(&[*store_tag]).contains(tag)) {
+                for store_tag in self.terms.tags()?.into_iter().filter(|store_tag| self.ontology.materialise(&[*store_tag]).contains(tag)) {
                     postings.extend(self.terms.tag_objects(store_tag)?);
                 }
                 Plan::Postings(postings)
@@ -202,7 +202,7 @@ impl<'a> QueryExecutor<'a> {
     /// Every tag term's postings.
     fn universe(&self) -> Result<Plan<'a>, QueryError> {
         let mut postings = Vec::new();
-        for tag in self.terms.tags() {
+        for tag in self.terms.tags()? {
             postings.extend(self.terms.tag_objects(tag)?);
         }
         Ok(Plan::Postings(postings))
@@ -263,13 +263,16 @@ impl<'a> QueryExecutor<'a> {
             match direction {
                 Direction::Forward => {
                     let Some(entry) = self.forward_index.entry(oid)? else { continue };
-                    reached.extend(entry.terms.iter().filter_map(|term_id| match self.terms.relation(*term_id) {
-                        Some((edge, target)) if edge == predicate => Some(target.to_u64()),
-                        _ => None,
-                    }));
+                    for term_id in &entry.terms {
+                        if let Some((edge, target)) = self.terms.relation(*term_id)?
+                            && edge == predicate
+                        {
+                            reached.insert(target.to_u64());
+                        }
+                    }
                 }
                 Direction::Reverse => {
-                    if let Some(term_id) = self.terms.relation_term_id(predicate, oid)
+                    if let Some(term_id) = self.terms.relation_term_id(predicate, oid)?
                         && let Some(subjects) = self.terms.term_objects(term_id)?
                     {
                         reached |= subjects.as_ref();
@@ -351,7 +354,7 @@ mod tests {
             self.fwd.add_term(oid(local), term_id, 0).unwrap();
         }
         fn relate(&mut self, local: u64, predicate: TagId, target: ObjectId) {
-            let term_id = self.tag.0.intern_relation(predicate, target);
+            let term_id = self.tag.0.intern_relation(predicate, target).unwrap();
             self.tag.0.add_posting(term_id, oid(local)).unwrap();
             self.fwd.add_term(oid(local), term_id, 0).unwrap();
         }
@@ -575,7 +578,7 @@ mod tests {
         f.relate(2, pred, oid(901)); // different target
         f.relate(3, t(8), target); // different predicate
         // An edge known only to the postings: no forward entry is read.
-        let term_id = f.tag.0.intern_relation(pred, target);
+        let term_id = f.tag.0.intern_relation(pred, target).unwrap();
         f.tag.0.add_posting(term_id, oid(4)).unwrap();
         let q = Query::Related { predicate: pred, target };
         assert_eq!(bm_to_vec(&f.exec().evaluate(&q).unwrap()), vec![1, 4]);

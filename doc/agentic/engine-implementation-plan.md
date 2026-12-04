@@ -4,7 +4,6 @@ Design: [engine-design.md](engine-design.md) · Decisions: [engine-decisions.md]
 
 ## Live trees
 
-- [ ] **ENGINE14 — Block cache and reads through nodes.** The `BTreeNodeCache` of ENGINE-DESIGN§2: loaded nodes plus an LRU of 4 KiB blocks, journal-pinned nodes never evicted; the term dictionary, term table, postings, sequences and forward index are read through it and their in-memory mirrors go, the query executor, faceting, FUSE, watch and SQL reading through it; the device-less `Engine` runs over an in-memory `BlockDevice` (ENGINE-DESIGN§2.1). Acceptance: after mount, resident memory does not grow with the number of postings until they are read; a query over a pool larger than the cache bound returns the same result as with an unbounded cache.
 - [ ] **ENGINE2 — Compaction hook in commit.** After appending, a tree that meets `should_compact` is compacted into a fresh region and the root slot (or parent inner node) is updated. Prerequisites: [BTREE7](btree-implementation-plan.md), ENGINE3.
 
 ## Copy-on-write commit

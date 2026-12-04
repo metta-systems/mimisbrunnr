@@ -34,7 +34,7 @@ impl FacetedExplorer {
     /// ascending tag id (deterministic order for stable rendering).
     pub fn facets_for(terms: &TermIndex, selection: &RoaringTreemap) -> Result<Vec<FacetCount>, IndexError> {
         let mut out = Vec::new();
-        for tag in terms.tags() {
+        for tag in terms.tags()? {
             let count = terms.tag_objects(tag)?.map_or(0, |objects| selection.intersection_len(&objects));
             if count != 0 {
                 out.push(FacetCount { tag, count });

@@ -31,6 +31,12 @@ trait Reads {
     fn values_for(&self, key: TagId, value: &Value) -> mimisbrunnr_index::RoaringTreemap;
     fn within(&self, key: TagId, lower: Bound<&Value>, upper: Bound<&Value>) -> mimisbrunnr_index::RoaringTreemap;
     fn members_of(&self, term_id: u64) -> Option<mimisbrunnr_index::RoaringTreemap>;
+    fn id_of(&self, key: TagId, value: &Value) -> Option<u64>;
+    fn relation_id(&self, predicate: TagId, target: ObjectId) -> Option<u64>;
+    fn rollup(&self, node: u64) -> Option<mimisbrunnr_index::Rollup>;
+    fn rollup_members(&self, rollup: mimisbrunnr_index::Rollup) -> Option<mimisbrunnr_index::RoaringTreemap>;
+    fn terms_total(&self) -> usize;
+    fn tags_total(&self) -> usize;
 }
 
 /// The forward index and engine reads these tests make, read without error.
@@ -78,6 +84,24 @@ impl Reads for mimisbrunnr_index::TermIndex {
     }
     fn members_of(&self, term_id: u64) -> Option<mimisbrunnr_index::RoaringTreemap> {
         self.term_objects(term_id).unwrap().map(std::borrow::Cow::into_owned)
+    }
+    fn id_of(&self, key: TagId, value: &Value) -> Option<u64> {
+        self.term_id_of(key, value).unwrap()
+    }
+    fn relation_id(&self, predicate: TagId, target: ObjectId) -> Option<u64> {
+        self.relation_term_id(predicate, target).unwrap()
+    }
+    fn rollup(&self, node: u64) -> Option<mimisbrunnr_index::Rollup> {
+        self.rollup_of(node).unwrap()
+    }
+    fn rollup_members(&self, rollup: mimisbrunnr_index::Rollup) -> Option<mimisbrunnr_index::RoaringTreemap> {
+        self.rollup_objects(&rollup).unwrap().map(std::borrow::Cow::into_owned)
+    }
+    fn terms_total(&self) -> usize {
+        self.term_count().unwrap()
+    }
+    fn tags_total(&self) -> usize {
+        self.tag_count().unwrap()
     }
 }
 
@@ -252,7 +276,7 @@ fn deleting_an_object_removes_it_from_exactly_the_postings_of_its_closure() {
     e.add_relation(doomed, made_by, maker).unwrap();
     e.add_tag(other, vehicle).unwrap();
     e.set_attr(other, year, Value::Int(2020)).unwrap();
-    let relation = e.terms.relation_term_id(made_by, maker).unwrap();
+    let relation = e.terms.relation_id(made_by, maker).unwrap();
     assert!(e.terms.members_of(relation).unwrap().contains(doomed.to_u64()));
 
     e.delete_object(doomed).unwrap();
@@ -285,7 +309,7 @@ fn implied_postings_and_direct_forward_entries_survive_reopen_and_replay() {
         assert!(de.engine.terms.has(vehicle, oid), "{oid:?} implied by car");
         assert_eq!(de.engine.forward_index.tags_of(oid), [car]);
     }
-    let relation = de.engine.terms.relation_term_id(made_by, maker).unwrap();
+    let relation = de.engine.terms.relation_id(made_by, maker).unwrap();
     assert!(de.engine.forward_index.entry_of(committed).unwrap().terms.contains(&relation));
     assert_eq!(de.engine.query(&Query::Related { predicate: made_by, target: maker }).unwrap().len(), 1);
 }
@@ -311,7 +335,7 @@ fn remove_attr_by_term_scrubs_indices() {
     let key = e.register_tag("name");
     let v = Value::Text("Aphex".into());
     e.set_attr(oid, key, v.clone()).unwrap();
-    let term_id = e.terms.term_id_of(key, &v).unwrap();
+    let term_id = e.terms.id_of(key, &v).unwrap();
     e.remove_attr(oid, term_id).unwrap();
     assert_eq!(e.terms.values_for(key, &v).len(), 0);
     assert!(e.assertions(oid).is_empty());
@@ -1106,11 +1130,11 @@ fn a_1000_member_playlist_keeps_its_order_through_inserts_a_renumber_and_reopen(
     for _ in 0..1_000 {
         let oid = de.create_object(BUFFERED).unwrap();
         de.set_attr(oid, playlist, workout.clone(), BUFFERED).unwrap();
-        let term = de.engine.terms.term_id_of(playlist, &workout).unwrap();
+        let term = de.engine.terms.id_of(playlist, &workout).unwrap();
         de.append_to_collection(oid, term, BUFFERED).unwrap();
         expected.push(oid);
     }
-    let term = de.engine.terms.term_id_of(playlist, &workout).unwrap();
+    let term = de.engine.terms.id_of(playlist, &workout).unwrap();
     // Insert repeatedly just after member 10 until the gap closes and forces a renumber.
     for _ in 0..25 {
         let oid = de.create_object(BUFFERED).unwrap();
@@ -1143,7 +1167,7 @@ fn set_order_is_refused_outside_ordered_and_ranked_collections() {
     assert!(matches!(e.set_order(oid, term, 1), Err(EngineError::NotSequenced { term_id }) if term_id == term));
     let year = e.resolve_tag_name("year").unwrap();
     e.set_attr(oid, year, Value::Int(2026)).unwrap();
-    let year_term = e.terms.term_id_of(year, &Value::Int(2026)).unwrap();
+    let year_term = e.terms.id_of(year, &Value::Int(2026)).unwrap();
     assert!(matches!(e.set_order(oid, year_term, 1), Err(EngineError::NotSequenced { .. })));
     let queue = e.resolve_tag_name("queue").unwrap();
     e.add_tag(oid, queue).unwrap();
@@ -1223,14 +1247,14 @@ fn moving_one_object_from_a_b_to_c_b_changes_only_its_leaf_and_roll_ups_follow_t
     for oid in [moved, stays] {
         de.set_attr(oid, location, text("/a/b"), SYNC).unwrap();
     }
-    let a_b = de.engine.terms.term_id_of(location, &text("/a/b")).unwrap();
-    let a = de.engine.terms.term_id_of(location, &text("/a")).unwrap();
+    let a_b = de.engine.terms.id_of(location, &text("/a/b")).unwrap();
+    let a = de.engine.terms.id_of(location, &text("/a")).unwrap();
     de.remove_attr(moved, location, &text("/a/b"), SYNC).unwrap();
     de.set_attr(moved, location, text("/c/b"), SYNC).unwrap();
-    let c_b = de.engine.terms.term_id_of(location, &text("/c/b")).unwrap();
+    let c_b = de.engine.terms.id_of(location, &text("/c/b")).unwrap();
     assert_eq!(de.engine.forward_index.entry_of(moved).unwrap().terms.iter().copied().collect::<Vec<_>>(), [c_b]);
-    assert_eq!(de.engine.terms.term_id_of(location, &text("/a/b")), Some(a_b), "the old nodes never change");
-    assert_eq!(de.engine.terms.term_id_of(location, &text("/a")), Some(a));
+    assert_eq!(de.engine.terms.id_of(location, &text("/a/b")), Some(a_b), "the old nodes never change");
+    assert_eq!(de.engine.terms.id_of(location, &text("/a")), Some(a));
     assert!(de.engine.terms.members_of(a_b).unwrap().contains(stays.to_u64()));
     assert!(!de.engine.terms.members_of(a_b).unwrap().contains(moved.to_u64()));
 
@@ -1243,25 +1267,25 @@ fn moving_one_object_from_a_b_to_c_b_changes_only_its_leaf_and_roll_ups_follow_t
             oid
         })
         .collect();
-    let r = de.engine.terms.term_id_of(location, &text("/r")).unwrap();
-    let rollup = de.engine.terms.rollup_of(r).expect("past the threshold");
+    let r = de.engine.terms.id_of(location, &text("/r")).unwrap();
+    let rollup = de.engine.terms.rollup(r).expect("past the threshold");
     de.set_attr(files[0], location, text("/r/second"), SYNC).unwrap();
     de.remove_attr(files[0], location, &text("/r/x0"), SYNC).unwrap();
-    assert!(de.engine.terms.members_of(rollup).unwrap().contains(files[0].to_u64()), "still under /r");
+    assert!(de.engine.terms.rollup_members(rollup).unwrap().contains(files[0].to_u64()), "still under /r");
     de.remove_attr(files[0], location, &text("/r/second"), SYNC).unwrap();
-    assert!(!de.engine.terms.members_of(rollup).unwrap().contains(files[0].to_u64()));
-    let members = de.engine.terms.members_of(rollup).unwrap().clone();
+    assert!(!de.engine.terms.rollup_members(rollup).unwrap().contains(files[0].to_u64()));
+    let members = de.engine.terms.rollup_members(rollup).unwrap().clone();
     assert_eq!(members.len(), 69);
     drop(de); // journaled only
 
     let mut de = DiskEngine::open(&cfg_path).unwrap();
-    assert_eq!(de.engine.terms.members_of(rollup).as_ref(), Some(&members), "replay rebuilds the roll-up");
+    assert_eq!(de.engine.terms.rollup_members(rollup).as_ref(), Some(&members), "replay rebuilds the roll-up");
     let values = |de: &DiskEngine, oid: ObjectId| -> Vec<(Assertion, TagOrigin)> { de.engine.assertions(oid) };
     assert_eq!(values(&de, moved), [(Assertion::Attr { key: location, value: text("/c/b") }, TagOrigin::Direct)]);
     de.checkpoint().unwrap();
     drop(de);
     let de = DiskEngine::open(&cfg_path).unwrap();
-    assert_eq!(de.engine.terms.members_of(rollup).as_ref(), Some(&members), "and the checkpoint keeps it");
+    assert_eq!(de.engine.terms.rollup_members(rollup).as_ref(), Some(&members), "and the checkpoint keeps it");
     assert_eq!(values(&de, moved), [(Assertion::Attr { key: location, value: text("/c/b") }, TagOrigin::Direct)]);
 }
 
@@ -1349,13 +1373,13 @@ fn term_ids_are_identical_after_reopen_and_after_journal_replay() {
     de.set_attr(oid, key, journaled.clone(), SYNC).unwrap();
     de.remove_attr(oid, key, &committed, SYNC).unwrap();
     let ids: Vec<Option<u64>> =
-        [&committed, &removed, &journaled].map(|value| de.engine.terms.term_id_of(key, value)).into();
+        [&committed, &removed, &journaled].map(|value| de.engine.terms.id_of(key, value)).into();
     let next_term_id = de.engine.terms.next_term_id();
     drop(de);
 
     let mut de2 = DiskEngine::open(&cfg_path).unwrap();
     let reopened: Vec<Option<u64>> =
-        [&committed, &removed, &journaled].map(|value| de2.engine.terms.term_id_of(key, value)).into();
+        [&committed, &removed, &journaled].map(|value| de2.engine.terms.id_of(key, value)).into();
     assert_eq!(reopened, ids);
     assert!(ids.iter().all(Option::is_some));
     assert_eq!(de2.engine.terms.next_term_id(), next_term_id);
@@ -1366,7 +1390,7 @@ fn term_ids_are_identical_after_reopen_and_after_journal_replay() {
     // A new value continues from the counter, never reusing an id.
     let fresh = de2.create_object(SYNC).unwrap();
     de2.set_attr(fresh, key, Value::Int(1), SYNC).unwrap();
-    assert_eq!(de2.engine.terms.term_id_of(key, &Value::Int(1)), Some(next_term_id));
+    assert_eq!(de2.engine.terms.id_of(key, &Value::Int(1)), Some(next_term_id));
 }
 
 #[test]
@@ -1590,7 +1614,7 @@ fn fresh_pool_open_before_first_commit_sees_empty_migrated_indices() {
     }
     let de = DiskEngine::open(&cfg_path).unwrap();
     assert_eq!(de.engine.chunk_index.chunk_count(), 0);
-    assert_eq!(de.engine.terms.term_count(), 0);
+    assert_eq!(de.engine.terms.terms_total(), 0);
 }
 
 // ----------------------------------------------------------------------
@@ -1610,8 +1634,8 @@ fn fresh_pool_open_before_first_commit_sees_empty_r1b2_indices() {
     }
     let de = DiskEngine::open(&cfg_path).unwrap();
     assert_eq!(de.engine.forward_index.count(), 0);
-    assert_eq!(de.engine.terms.tag_count(), 0);
-    assert_eq!(de.engine.terms.term_count(), 0);
+    assert_eq!(de.engine.terms.tags_total(), 0);
+    assert_eq!(de.engine.terms.terms_total(), 0);
 }
 
 #[test]
@@ -1673,8 +1697,8 @@ fn r1b2_forward_tag_range_persist_across_commit_drop_open() {
     de.set_attr(oid2, year, Value::Int(2025), SYNC).unwrap();
 
     let pre_forward = de.engine.forward_index.count();
-    let pre_tags = de.engine.terms.tag_count();
-    let pre_terms = de.engine.terms.term_count();
+    let pre_tags = de.engine.terms.tags_total();
+    let pre_terms = de.engine.terms.terms_total();
     de.checkpoint().unwrap();
     drop(de);
 
@@ -1685,13 +1709,13 @@ fn r1b2_forward_tag_range_persist_across_commit_drop_open() {
     assert_eq!(de2.engine.assertions(oid2).len(), 2);
 
     // Tag index round-trip.
-    assert_eq!(de2.engine.terms.tag_count(), pre_tags);
+    assert_eq!(de2.engine.terms.tags_total(), pre_tags);
     let watched2 = de2.engine.resolve_tag_name("watched").unwrap();
     assert!(de2.engine.terms.has(watched2, oid1));
     assert!(de2.engine.terms.has(watched2, oid2));
 
     // Term dictionary round-trip — half-open scan.
-    assert_eq!(de2.engine.terms.term_count(), pre_terms);
+    assert_eq!(de2.engine.terms.terms_total(), pre_terms);
     let year2 = de2.engine.resolve_tag_name("year").unwrap();
     let scan = de2
         .engine
@@ -2421,9 +2445,10 @@ fn postings_stay_on_disk_after_mount_and_a_bounded_cache_answers_as_an_unbounded
         Query::Not(Box::new(Query::HasTag(tags[5]))),
     ]);
     let unbounded = DiskEngine::open(&cfg_path).unwrap();
-    assert_eq!(unbounded.engine.terms.held_tree_lists(), 0, "no tree-held list is read at mount");
+    assert_eq!(unbounded.engine.terms.held_entries(), 0, "no dictionary entry, term record or posting list is read at mount");
     let expected = unbounded.engine.query_full(&query).unwrap();
-    assert_eq!(unbounded.engine.terms.held_tree_lists(), 0, "nor kept after a query reads it");
+    assert_eq!(unbounded.engine.terms.held_entries(), 0, "nor kept after a query reads them");
+    assert_eq!(unbounded.engine.forward_index.count(), 800, "the forward index reads through its tree");
     assert!(!expected.is_empty());
     drop(unbounded);
 

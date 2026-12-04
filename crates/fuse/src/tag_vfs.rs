@@ -149,7 +149,7 @@ impl<'a> TagVfs<'a> {
 
         Ok(match entry.kind {
             VfsEntryKind::Root => self.readdir_root(),
-            VfsEntryKind::TagsRoot => self.readdir_tags_root(inode),
+            VfsEntryKind::TagsRoot => self.readdir_tags_root(inode)?,
             VfsEntryKind::TagDir { ref current_tags } => self.readdir_tag_dir(inode, current_tags)?,
             VfsEntryKind::PathDir { ref sub_path } => self.readdir_path_dir(inode, sub_path),
             VfsEntryKind::TagObject { .. } | VfsEntryKind::PathObject { .. } => Vec::new(),
@@ -218,21 +218,21 @@ impl<'a> TagVfs<'a> {
                 }),
                 _ => None,
             },
-            VfsEntryKind::TagsRoot => self.derive_child_under_tags_root(name),
+            VfsEntryKind::TagsRoot => self.derive_child_under_tags_root(name)?,
             VfsEntryKind::TagDir { current_tags } => self.derive_child_under_tag_dir(current_tags, name)?,
             VfsEntryKind::PathDir { sub_path } => self.derive_child_under_path_dir(sub_path, name),
             VfsEntryKind::TagObject { .. } | VfsEntryKind::PathObject { .. } => None,
         })
     }
 
-    fn derive_child_under_tags_root(&self, name: &str) -> Option<VfsEntryKind> {
-        let tag_id = *self.ontology.names.get(name)?;
-        if self.terms.tag_cardinality(tag_id) == 0 {
-            return None;
+    fn derive_child_under_tags_root(&self, name: &str) -> Result<Option<VfsEntryKind>, FuseError> {
+        let Some(&tag_id) = self.ontology.names.get(name) else { return Ok(None) };
+        if self.terms.tag_cardinality(tag_id)? == 0 {
+            return Ok(None);
         }
         let mut current_tags = BTreeSet::new();
         current_tags.insert(tag_id);
-        Some(VfsEntryKind::TagDir { current_tags })
+        Ok(Some(VfsEntryKind::TagDir { current_tags }))
     }
 
     fn derive_child_under_tag_dir(
@@ -303,13 +303,14 @@ impl<'a> TagVfs<'a> {
         out
     }
 
-    fn readdir_tags_root(&self, parent: InodeId) -> Vec<(String, VfsEntry)> {
+    fn readdir_tags_root(&self, parent: InodeId) -> Result<Vec<(String, VfsEntry)>, FuseError> {
         // Show every tag with a non-empty bitmap, sorted lexically by name.
-        let mut names: Vec<(String, TagId)> = self
-            .ontology
-            .display_names()
-            .filter(|(_, tag)| self.terms.tag_cardinality(*tag) > 0)
-            .collect();
+        let mut names: Vec<(String, TagId)> = Vec::new();
+        for (name, tag) in self.ontology.display_names() {
+            if self.terms.tag_cardinality(tag)? > 0 {
+                names.push((name, tag));
+            }
+        }
         names.sort_by(|a, b| a.0.cmp(&b.0));
 
         let mut out = Vec::with_capacity(names.len());
@@ -327,7 +328,7 @@ impl<'a> TagVfs<'a> {
                 out.push((name, entry));
             }
         }
-        out
+        Ok(out)
     }
 
     fn readdir_tag_dir(

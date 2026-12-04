@@ -242,8 +242,8 @@ impl Engine {
         }
         self.terms.add_posting(term_id, oid)?;
         // The roll-ups above a hierarchy node are derived terms (INDEX-DESIGN§2.4).
-        for rollup in self.terms.rollups_covering(term_id) {
-            self.terms.add_posting(rollup, oid)?;
+        for rollup in self.terms.rollups_covering(term_id)? {
+            self.terms.add_rollup_posting(&rollup, oid)?;
         }
         Ok(true)
     }
@@ -255,14 +255,14 @@ impl Engine {
             self.terms.remove_posting(term_id, oid)?;
             self.leave_collection(oid, term_id)?;
             // A roll-up stays while another of the object's terms lies under it.
-            let kept: std::collections::BTreeSet<u64> = self
-                .forward_index
-                .entry(oid)?
-                .map(|entry| entry.terms.iter().flat_map(|term| self.terms.rollups_covering(*term)).collect())
-                .unwrap_or_default();
-            for rollup in self.terms.rollups_covering(term_id) {
+            let mut kept = std::collections::BTreeSet::new();
+            let others: Vec<u64> = self.forward_index.entry(oid)?.map(|entry| entry.terms.iter().copied().collect()).unwrap_or_default();
+            for other in others {
+                kept.extend(self.terms.rollups_covering(other)?);
+            }
+            for rollup in self.terms.rollups_covering(term_id)? {
                 if !kept.contains(&rollup) {
-                    self.terms.remove_posting(rollup, oid)?;
+                    self.terms.remove_rollup_posting(&rollup, oid)?;
                 }
             }
         }
@@ -289,7 +289,7 @@ impl Engine {
     /// Place `oid` at `order` in collection `term_id`, moving its one
     /// sequence key (INDEX-DESIGN§3.3).
     pub(crate) fn apply_set_order(&mut self, oid: ObjectId, term_id: u64, order: u64) -> Result<(), EngineError> {
-        if !self.is_sequenced(term_id) {
+        if !self.is_sequenced(term_id)? {
             return Err(EngineError::NotSequenced { term_id });
         }
         if !self.carries_directly(oid, term_id)? {
@@ -304,15 +304,15 @@ impl Engine {
 
     /// Whether `term_id` — a label, or a value of an attribute key — has the ordered or
     /// ranked flavour, and so keeps a sequence (INDEX-DESIGN§3.3).
-    fn is_sequenced(&self, term_id: u64) -> bool {
+    fn is_sequenced(&self, term_id: u64) -> Result<bool, EngineError> {
         let tag = match u32::try_from(term_id) {
             Ok(tag) => TagId::new(tag),
-            Err(_) => match self.terms.term(term_id) {
+            Err(_) => match self.terms.term(term_id)? {
                 Some((key, _)) => key,
-                None => return false,
+                None => return Ok(false),
             },
         };
-        self.ontology.tags.get(&tag).is_some_and(|def| def.collection.is_sequenced())
+        Ok(self.ontology.tags.get(&tag).is_some_and(|def| def.collection.is_sequenced()))
     }
 
     /// Take every value of single-valued `key` but `keep` off `oid`, as `SetAttr` on such
@@ -321,14 +321,13 @@ impl Engine {
         if !self.ontology.tags.get(&key).is_some_and(|def| def.key_options.single) {
             return Ok(0);
         }
-        let others: Vec<u64> = self.forward_index.entry(oid)?.map_or_else(Vec::new, |entry| {
-            entry
-                .terms
-                .iter()
-                .copied()
-                .filter(|&term_id| term_id != keep && self.terms.term(term_id).is_some_and(|(term_key, _)| term_key == key))
-                .collect()
-        });
+        let held: Vec<u64> = self.forward_index.entry(oid)?.map(|entry| entry.terms.iter().copied().collect()).unwrap_or_default();
+        let mut others = Vec::new();
+        for term_id in held {
+            if term_id != keep && self.terms.term(term_id)?.is_some_and(|(term_key, _)| term_key == key) {
+                others.push(term_id);
+            }
+        }
         let mut taken = 0;
         for term_id in others {
             taken += u16::from(self.apply_remove_term(oid, term_id, modified_ns)?);
@@ -399,8 +398,8 @@ impl Engine {
         }
         for term_id in terms {
             self.terms.remove_posting(term_id, oid)?;
-            for rollup in self.terms.rollups_covering(term_id) {
-                self.terms.remove_posting(rollup, oid)?;
+            for rollup in self.terms.rollups_covering(term_id)? {
+                self.terms.remove_rollup_posting(&rollup, oid)?;
             }
         }
         Ok(())
@@ -440,9 +439,9 @@ impl Engine {
             })
             .collect();
         for term_id in &entry.terms {
-            if let Some((key, value)) = self.terms.term(*term_id) {
-                assertions.push((Assertion::Attr { key, value: value.clone() }, TagOrigin::Direct));
-            } else if let Some((predicate, target)) = self.terms.relation(*term_id) {
+            if let Some((key, value)) = self.terms.term(*term_id)? {
+                assertions.push((Assertion::Attr { key, value }, TagOrigin::Direct));
+            } else if let Some((predicate, target)) = self.terms.relation(*term_id)? {
                 assertions.push((Assertion::Relation { predicate, target }, TagOrigin::Direct));
             }
         }
@@ -519,7 +518,7 @@ impl Engine {
             return Err(EngineError::ObjectNotFound(oid));
         }
         let ts = self.clock.now();
-        if self.terms.term(term_id).is_none() {
+        if self.terms.term(term_id)?.is_none() {
             return Err(mimisbrunnr_index::IndexError::UnknownTerm(term_id).into());
         }
         self.apply_remove_term(oid, term_id, ts.physical_ns)?;
@@ -542,7 +541,7 @@ impl Engine {
             return Err(EngineError::ObjectNotFound(oid));
         }
         let ts = self.clock.now();
-        let term_id = self.terms.intern_relation(predicate, target);
+        let term_id = self.terms.intern_relation(predicate, target)?;
         self.apply_add_term(oid, term_id, ts.physical_ns)?;
         self.oplog.record(
             OpKind::AddRelation {
@@ -568,7 +567,7 @@ impl Engine {
             return Err(EngineError::ObjectNotFound(oid));
         }
         let ts = self.clock.now();
-        if let Some(term_id) = self.terms.relation_term_id(predicate, target) {
+        if let Some(term_id) = self.terms.relation_term_id(predicate, target)? {
             self.apply_remove_term(oid, term_id, ts.physical_ns)?;
         }
         self.oplog.record(
@@ -780,15 +779,16 @@ impl Engine {
         for key in self.ontology.keys_turning_single(compiled) {
             // shortcut: reads every forward entry; a key's postings would bound it to the
             // key's holders (ONTOLOGY18 measures).
-            let objects: Vec<ObjectId> = self
-                .forward_index
-                .entries()?
-                .into_iter()
-                .filter(|(_, entry)| {
-                    entry.terms.iter().filter(|&&term_id| self.terms.term(term_id).is_some_and(|(term_key, _)| term_key == key)).count() > 1
-                })
-                .map(|(oid, _)| oid)
-                .collect();
+            let mut objects: Vec<ObjectId> = Vec::new();
+            for (oid, entry) in self.forward_index.entries()? {
+                let mut values = 0;
+                for term_id in &entry.terms {
+                    values += usize::from(self.terms.term(*term_id)?.is_some_and(|(term_key, _)| term_key == key));
+                }
+                if values > 1 {
+                    objects.push(oid);
+                }
+            }
             if !objects.is_empty() {
                 return Err(EngineError::SeveralValues { key, objects });
             }
@@ -921,7 +921,7 @@ impl Engine {
         term_id: u64,
         _lsn: u64,
     ) -> Result<(), EngineError> {
-        if self.terms.term(term_id).is_none() {
+        if self.terms.term(term_id)?.is_none() {
             return Err(mimisbrunnr_index::IndexError::UnknownTerm(term_id).into());
         }
         self.apply_remove_term(oid, term_id, 0)?;
@@ -936,7 +936,7 @@ impl Engine {
         _lsn: u64,
     ) -> Result<(), EngineError> {
         self.ensure_record(oid);
-        let term_id = self.terms.intern_relation(predicate, target);
+        let term_id = self.terms.intern_relation(predicate, target)?;
         self.apply_add_term(oid, term_id, 0)?;
         Ok(())
     }
@@ -948,7 +948,7 @@ impl Engine {
         target: ObjectId,
         _lsn: u64,
     ) -> Result<(), EngineError> {
-        if let Some(term_id) = self.terms.relation_term_id(predicate, target) {
+        if let Some(term_id) = self.terms.relation_term_id(predicate, target)? {
             self.apply_remove_term(oid, term_id, 0)?;
         }
         Ok(())
@@ -989,8 +989,8 @@ impl Engine {
     }
 
     /// Quickly probe whether a tag has at least one member object.
-    pub fn tag_has_members(&self, tag: TagId) -> bool {
-        self.terms.tag_cardinality(tag) > 0
+    pub fn tag_has_members(&self, tag: TagId) -> Result<bool, EngineError> {
+        Ok(self.terms.tag_cardinality(tag)? > 0)
     }
 
     /// Diagnostic — total bytes the object table would occupy if flushed

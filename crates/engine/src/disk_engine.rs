@@ -865,8 +865,8 @@ impl DiskEngine {
         Ok(EngineStatus {
             pool: self.pool.status(),
             object_count: self.engine.object_count(),
-            tag_count: self.engine.terms.tag_count(),
-            term_count: self.engine.terms.term_count(),
+            tag_count: self.engine.terms.tag_count()?,
+            term_count: self.engine.terms.term_count()?,
             chunk_count: self.engine.chunk_index.chunk_count(),
             forward_objects: self.engine.forward_index.object_count()?,
             oplog_len: self.engine.oplog.len(),
@@ -944,7 +944,7 @@ impl DiskEngine {
         if self.read_only {
             return Err(EngineError::ReadOnly);
         }
-        let Some(term_id) = self.engine.terms.term_id_of(key, value) else {
+        let Some(term_id) = self.engine.terms.term_id_of(key, value)? else {
             return Ok(());
         };
         self.engine.remove_attr(oid, term_id)?;

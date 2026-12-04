@@ -108,7 +108,7 @@ impl<'a> SqlEngine<'a> {
     fn ordered(&self, ids: Vec<ObjectId>, order: &SequenceOrder) -> Result<Vec<ObjectId>, SqlError> {
         let sequences = self.sequences.ok_or_else(|| SqlError::Unsupported("ORDER BY sequence(...) without the sequences".into()))?;
         let term_id = match &order.value {
-            Some(value) => self.executor.terms.term_id_of(order.tag, value),
+            Some(value) => self.executor.terms.term_id_of(order.tag, value)?,
             None => Some(u64::from(order.tag.raw())),
         };
         let result: std::collections::BTreeSet<ObjectId> = ids.iter().copied().collect();
@@ -158,11 +158,13 @@ impl<'a> SqlEngine<'a> {
         let mut kept = Vec::with_capacity(ids.len());
         for oid in ids {
             let Some(entry) = forward_index.entry(oid)? else { continue };
-            let holds = |like: &crate::planner::LikeFilter| {
-                entry.terms.iter().any(|term_id| {
-                    matches!(terms.term(*term_id), Some((key, mimisbrunnr_types::Value::Text(text))) if key == like.key && like.matches(text))
-                })
-            };
+            let mut texts = Vec::new();
+            for term_id in &entry.terms {
+                if let Some((key, mimisbrunnr_types::Value::Text(text))) = terms.term(*term_id)? {
+                    texts.push((key, text));
+                }
+            }
+            let holds = |like: &crate::planner::LikeFilter| texts.iter().any(|(key, text)| *key == like.key && like.matches(text));
             if planned.like_filters.iter().all(holds) {
                 kept.push(oid);
             }
@@ -471,7 +473,7 @@ kind = "label"
         let (name, song) = (f.ont.names["name"], f.ont.names["song"]);
         for (local, value) in [(1, "middle"), (2, "mid-riddle"), (3, "middles"), (4, "amid idle"), (5, "muddle")] {
             f.set(name, Value::Text(value.into()), local);
-            let term_id = f.tag.0.term_id_of(name, &Value::Text(value.into())).unwrap();
+            let term_id = f.tag.0.term_id_of(name, &Value::Text(value.into())).unwrap().unwrap();
             f.fwd.add_term(oid(local), term_id, 0).unwrap();
         }
         for local in [1, 2, 3] {

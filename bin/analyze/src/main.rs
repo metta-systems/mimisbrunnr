@@ -235,7 +235,7 @@ pub fn build_snapshot(engine: &DiskEngine) -> Result<PoolSnapshot, EngineError> 
         .collect();
 
     let total_objects = engine.engine.object_count();
-    let total_tags = engine.engine.terms.tag_count();
+    let total_tags = engine.engine.terms.tag_count()?;
 
     Ok(PoolSnapshot {
         pool_config,
@@ -349,7 +349,7 @@ fn root_pointer_view(rp: &RootPointer) -> RootPointerView {
 fn collect_tags(engine: &DiskEngine) -> Result<Vec<TagSnapshot>, EngineError> {
     let dag = &engine.engine.ontology.dag;
     let mut tags: Vec<TagSnapshot> = Vec::new();
-    for tag in engine.engine.terms.tags() {
+    for tag in engine.engine.terms.tags()? {
         let tag_id = &tag;
         let objects = engine.engine.terms.tag_members(tag)?;
         let count = objects.len() as u32;
@@ -370,7 +370,7 @@ fn collect_tags(engine: &DiskEngine) -> Result<Vec<TagSnapshot>, EngineError> {
     // Also include tags that exist in the ontology but have empty bitmaps,
     // so the Ontology tab matches the tag-index tab counts.
     for tag_id in dag.tags() {
-        if engine.engine.terms.tag_cardinality(tag_id) == 0 {
+        if engine.engine.terms.tag_cardinality(tag_id)? == 0 {
             let def = engine.engine.ontology.tags.get(&tag_id);
             let (name, semantics) = match def {
                 Some(d) => (d.name.clone(), semantics_label(&d.semantics)),
