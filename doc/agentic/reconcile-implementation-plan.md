@@ -2,7 +2,7 @@
 
 Design: [reconcile-design.md](reconcile-design.md) · Decisions: [reconcile-decisions.md](reconcile-decisions.md) · Order: [operations-plan.md](operations-plan.md)
 
-Prerequisites for the whole scope: [ENGINE3](engine-implementation-plan.md), [JOURNAL4](journal-implementation-plan.md), [BLOB2](blob-implementation-plan.md), [ENGINE5](engine-implementation-plan.md).
+Prerequisites for the whole scope: [ENGINE3](engine-implementation-plan.md), [BLOB2](blob-implementation-plan.md), [ENGINE5](engine-implementation-plan.md).
 
 - [ ] **RECONCILE1 — Reconcile trees.** `ReconcileWork` and `ReconcilePending` keyed by `WorkKey` (priority, then physical position) with `WorkValue`, and `ReconcileScan` with `ScanRecord`s (RECONCILE-DESIGN§1.2–1.3), persisted through the root list; the physical-order and high-priority trees and stored desired state go. Acceptance: entries for two disks and three priorities come back in key order after reopen; layouts asserted.
 - [ ] **RECONCILE2 — `reconcile_step` consumer.** Inside the engine's `step` ([ENGINE13](engine-implementation-plan.md)): take queue entries and scan progress up to the step budget, re-evaluate desired state through the backpointer at each entry's location, and act through the move path (RECONCILE-DESIGN§1.5), updating every owner and version of a moved location. Acceptance: an entry whose mismatch was fixed by a later mutation is dropped without a move; moving a packed block updates every object in it.

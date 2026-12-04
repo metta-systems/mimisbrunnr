@@ -30,14 +30,20 @@
 
 #![forbid(unsafe_code)]
 
+mod cadence;
 mod clock;
 mod disk_engine;
+#[cfg(feature = "std")]
+mod driver;
 mod engine;
 mod error;
 mod oplog;
 mod wal_proj;
 
+pub use cadence::{CHECKPOINT_AFTER, CHECKPOINT_DIRTY_BYTES, CheckpointReason, Due, ReclaimBand};
 pub use clock::HybridClock;
+#[cfg(feature = "std")]
+pub use driver::Driver;
 pub use disk_engine::{DiskEngine, EngineStatus};
 pub use engine::{BlobWriteResult, Engine};
 pub use error::EngineError;

@@ -8,7 +8,8 @@
 //!   HLC offsets from the set's base.
 //! - JOURNAL-DESIGN§1.3 — every op's binary payload record, hand-written in `payload`,
 //!   and `WalOp` / `WalOpKind` with the op-kind table's values 0–43.
-//! - JOURNAL-DESIGN§1.4 — trimming by `last_seq`; `DirtyNode` (in-memory pin metadata only).
+//! - JOURNAL-DESIGN§1.4 — trimming by `last_seq`, pins through `Wal::set_pins`, and journal
+//!   fill for the engine's reclaim bands.
 //! - JOURNAL-DESIGN§1.5 — `Sync` and `Buffered` durability through the open jset;
 //!   recovery by walking valid consecutive jsets.
 //!
@@ -17,9 +18,7 @@
 //! - Encrypted journal sets — ENCRYPTION3.
 //! - Compressed journal sets — JOURNAL5.
 //! - Journal mirroring across disks — JOURNAL6.
-//! - The journal-reclaim driver itself (struct only) — JOURNAL4.
 
-mod dirty;
 mod entry;
 mod error;
 mod journal;
@@ -27,7 +26,6 @@ mod jset;
 mod payload;
 
 pub use {
-    dirty::DirtyNode,
     entry::{
         AddRelation, AddTag, AppendChunks, BucketAlloc, BucketDiscard, BucketGenBump,
         CHUNK_SPEC_EXISTING, Checkpoint, ChunkSpec, CreateObject, DeleteObject, FinalizeObject,

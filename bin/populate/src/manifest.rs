@@ -192,7 +192,7 @@ pub fn run_manifest(
         }
     }
 
-    engine.commit().map_err(|error| format!("commit: {error}"))?;
+    engine.checkpoint().map_err(|error| format!("checkpoint: {error}"))?;
     Ok(report)
 }
 

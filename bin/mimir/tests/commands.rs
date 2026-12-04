@@ -46,7 +46,7 @@ impl Fixture {
         // `DiskEngine::create` formats every disk in the config and writes
         // pool.toml.
         let mut de = DiskEngine::create(config, pool_toml.clone()).unwrap();
-        de.commit().unwrap();
+        de.checkpoint().unwrap();
 
         Self {
             _tmp: tmp,
@@ -660,7 +660,7 @@ fn round_trip_through_commit_and_reopen() {
             &["song".into()],
         )
         .unwrap();
-        engine.commit().unwrap();
+        engine.checkpoint().unwrap();
     }
 
     let mut reopened = f.open();

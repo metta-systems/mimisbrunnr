@@ -1,8 +1,8 @@
 //! Command handlers — one `pub fn` per CLI subcommand.
 //!
 //! All commands take a `&mut DiskEngine`, perform their work, and **never**
-//! call `commit()` themselves; the caller (the binary, or a test) commits
-//! after the dispatch.
+//! call `checkpoint()` themselves; the caller (the binary, or a test)
+//! checkpoints after the dispatch.
 //!
 //! Output goes to a generic `&mut dyn Write` so unit tests can capture it. In
 //! the binary we pass `std::io::stdout()` for stdout-bound output and

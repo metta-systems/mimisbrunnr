@@ -1,8 +1,8 @@
 //! `mimir` — query / mutation CLI for a Mímisbrunnr pool.
 //!
 //! Entry point: parse args with `clap`, open the [`DiskEngine`],
-//! dispatch to a command handler in `mimir::commands`, and `commit()` on the
-//! way out so the WAL is durable.
+//! dispatch to a command handler in `mimir::commands`, and `checkpoint()` on
+//! the way out so the trees are written and the journal trimmed.
 
 #![forbid(unsafe_code)]
 
@@ -212,13 +212,13 @@ fn dispatch(cli: Cli) -> Result<(), CommandError> {
     drop(stdout);
 
     if mutated {
-        engine.commit().map_err(CommandError::Engine)?;
+        engine.checkpoint().map_err(CommandError::Engine)?;
     }
     Ok(())
 }
 
 /// Run a single command. Returns whether the command performed a durable
-/// mutation that should trigger a `commit()` before exit.
+/// mutation that should trigger a `checkpoint()` before exit.
 fn run<W: Write>(
     engine: &mut DiskEngine,
     out: &mut W,

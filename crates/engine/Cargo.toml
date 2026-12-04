@@ -5,6 +5,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["std"]
+# The host checkpoint driver thread (`Driver`).
+std = []
+
 [dependencies]
 mimisbrunnr-types = { workspace = true }
 mimisbrunnr-storage = { workspace = true }

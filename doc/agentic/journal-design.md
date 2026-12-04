@@ -627,7 +627,7 @@ single-threaded embedder the locks are uncontended by construction.
 - `Sync` — the call returns once the jset holding its entries, and every earlier jset, is
   durable.
 - `Buffered { max_delay }` — the call returns at once; its entries become durable no later than
-  `max_delay` after it, through the embedder's driver (JOURNAL-DESIGN§1.4 "Stall", JOURNAL4).
+  `max_delay` after it, through the embedder's driver (JOURNAL-DESIGN§1.4 "Stall").
   Streams, bulk imports and caches use this.
 
 **Group commit.** Entries accumulate in the open jset. A commit seals it when a `Sync` caller

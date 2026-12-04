@@ -52,6 +52,10 @@ pub struct Wal {
     open_timestamp: Option<HybridTimestamp>,
     /// Physical time (ns) by which the open jset's `Buffered` entries must be durable.
     open_deadline_ns: Option<i64>,
+    /// Entry bytes journaled since the newest checkpoint: what the trees hold unflushed.
+    bytes_since_checkpoint: u64,
+    /// Physical time (ns) of the first entry journaled since the newest checkpoint.
+    first_entry_since_checkpoint_ns: Option<i64>,
 }
 
 /// How durable a mutation is when its call returns (JOURNAL-DESIGN§1.5).
@@ -88,6 +92,8 @@ impl Wal {
             open: Vec::new(),
             open_timestamp: None,
             open_deadline_ns: None,
+            bytes_since_checkpoint: 0,
+            first_entry_since_checkpoint_ns: None,
         })
     }
 
@@ -295,6 +301,42 @@ impl Wal {
             .count()
     }
 
+    /// Journal fill (JOURNAL-DESIGN§1.4), in percent of the journal's sectors: every bucket
+    /// replay still needs counts whole, the bucket being written up to its next sector.
+    /// Buckets the next jset frees, by naming the newest checkpoint or pin, count as free.
+    pub fn fill_percent(&self) -> u8 {
+        let trim_seq = self.trim_seq().max(self.durable_last_seq);
+        let spb = u64::from(self.sectors_per_bucket());
+        let full_buckets = (0..self.buckets.len())
+            .filter(|&index| index != self.current)
+            .filter(|&index| self.buckets[index].seqs.is_some_and(|(_, newest)| newest >= trim_seq))
+            .count() as u64;
+        let used = full_buckets * spb + u64::from(self.next_sector);
+        (used * 100 / (self.buckets.len() as u64 * spb)) as u8
+    }
+
+    /// Count `entry`, replayed from after the committed root, as journaled since the newest
+    /// checkpoint: replay puts it back into the trees unflushed.
+    pub fn note_replayed(&mut self, entry: &WalEntry) {
+        self.bytes_since_checkpoint += jset::entries_len([entry.payload.len()]) as u64;
+        self.first_entry_since_checkpoint_ns.get_or_insert(entry.timestamp.physical_ns);
+    }
+
+    /// Entry bytes journaled since the newest checkpoint, replayed ones included.
+    pub fn bytes_since_checkpoint(&self) -> u64 {
+        self.bytes_since_checkpoint
+    }
+
+    /// Physical time (ns) of the first entry journaled since the newest checkpoint, if any.
+    pub fn first_entry_since_checkpoint_ns(&self) -> Option<i64> {
+        self.first_entry_since_checkpoint_ns
+    }
+
+    /// Physical time (ns) by which the open jset must be written for its `Buffered` entries.
+    pub fn flush_deadline_ns(&self) -> Option<i64> {
+        self.open_deadline_ns
+    }
+
     // ---------- Append ----------
 
     /// Append `op` and make it durable, with every entry before it, before
@@ -342,6 +384,8 @@ impl Wal {
         let lsns = (0..encoded.len()).map(|index| jset::lsn(self.next_seq, (first_index + index) as u16)).collect();
         self.open.extend(encoded);
         self.open_timestamp.get_or_insert(timestamp);
+        self.bytes_since_checkpoint += batch_len as u64;
+        self.first_entry_since_checkpoint_ns.get_or_insert(timestamp.physical_ns);
         match durability {
             Durability::Sync => self.flush(device)?,
             Durability::Buffered { max_delay } => {
@@ -440,6 +484,8 @@ impl Wal {
             return Err(WalError::ReadOnly);
         }
         self.checkpoint_seq = self.checkpoint_seq.max(lsn >> 16);
+        self.bytes_since_checkpoint = 0;
+        self.first_entry_since_checkpoint_ns = None;
         Ok(())
     }
 

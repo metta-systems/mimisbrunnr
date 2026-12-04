@@ -253,7 +253,7 @@ pub fn run(config: &Config) -> Result<RunReport, EngineError> {
 
         let done = i + 1;
         if done.is_multiple_of(commit_every) {
-            engine.commit()?;
+            engine.checkpoint()?;
         }
         if done.is_multiple_of(report_every) {
             let elapsed = started.elapsed().as_secs_f64().max(1e-9);
@@ -274,7 +274,7 @@ pub fn run(config: &Config) -> Result<RunReport, EngineError> {
     }
 
     // Final commit before exit.
-    engine.commit()?;
+    engine.checkpoint()?;
 
     report.duration_secs = started.elapsed().as_secs_f64();
     Ok(report)

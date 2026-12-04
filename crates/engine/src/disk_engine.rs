@@ -174,7 +174,7 @@ fn root_ref_for(
 }
 
 /// Populate every `RootPointer.*_root` slot the engine knows about.
-/// Called once at format time and again on every `commit()`
+/// Called once at format time and again on every `checkpoint()`
 /// (the slots stay stable across commits; TODO(ENGINE3) rotates them
 /// per commit).
 fn seed_root_pointer(
@@ -251,9 +251,11 @@ pub struct DiskEngine {
     pub config: PoolConfig,
     pub config_path: PathBuf,
     /// `true` when constructed via [`DiskEngine::open_read_only`]. Every
-    /// mutation method (`create_object`, `add_tag`, `commit`, …) returns
+    /// mutation method (`create_object`, `add_tag`, `checkpoint`, …) returns
     /// [`EngineError::ReadOnly`] in this mode.
     read_only: bool,
+    /// Wakes the embedder's driver when the journal enters the aggressive band.
+    pub(crate) pressure_hook: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 // ---------- Index-zone CBOR blob shape ----------
@@ -343,6 +345,7 @@ impl DiskEngine {
             config,
             config_path,
             read_only: false,
+            pressure_hook: None,
         })
     }
 
@@ -403,6 +406,7 @@ impl DiskEngine {
             config,
             config_path: config_path.to_path_buf(),
             read_only: false,
+            pressure_hook: None,
         };
 
         // 2. Replay WAL entries past the last applied LSN.
@@ -492,6 +496,7 @@ impl DiskEngine {
             config,
             config_path: config_path.to_path_buf(),
             read_only: true,
+            pressure_hook: None,
         };
 
         // Replay WAL entries past last_applied_lsn — purely in-memory; the
@@ -693,7 +698,7 @@ impl DiskEngine {
             return Err(EngineError::ReadOnly);
         }
         let id = self.pool.add_placement_rule(rule);
-        if let Err(error) = self.commit() {
+        if let Err(error) = self.checkpoint() {
             self.pool.placement_rules_mut().remove(id);
             return Err(error);
         }
@@ -710,7 +715,7 @@ impl DiskEngine {
         }
         let removed = self.pool.placement_rules_mut().remove(id);
         if removed.is_some() {
-            self.commit()?;
+            self.checkpoint()?;
         }
         Ok(removed)
     }
@@ -736,26 +741,36 @@ impl DiskEngine {
                 continue;
             }
             self.engine.note_journaled(lsn);
+            self.wal.note_replayed(&entry);
         }
         self.engine.settle_ontology()?;
         self.wal.set_pins(self.engine.journal_pins());
         Ok(())
     }
 
-    /// Atomic root-commit (SPECIFICATION-DESIGN§15 MVP cadence):
-    ///
-    /// 1. Save index state to the index zone.
-    /// 2. Append a `Checkpoint` WAL entry recording the new root.
-    /// 3. Name the checkpoint's jset as the journal's trim point.
-    /// 4. Flip the active root in all 3 superblock copies.
-    /// 5. fsync.
+    /// Make every mutation before this call durable in the journal (JOURNAL-DESIGN§1.5),
+    /// whatever durability it was made with; the trees are written only by a checkpoint.
     pub fn commit(&mut self) -> Result<(), EngineError> {
         if self.read_only {
             return Err(EngineError::ReadOnly);
         }
-        // Everything the trees are about to hold is durable in the journal first.
         self.journal_ontology(Durability::Sync)?;
-        self.wal.flush(self.primary_device.as_ref())?;
+        Ok(self.wal.flush(self.primary_device.as_ref())?)
+    }
+
+    /// Checkpoint (JOURNAL-DESIGN§1.5): mutations otherwise reach only the journal and the
+    /// in-memory trees; [`Self::due`] says when one is due and [`Self::run_due`] runs it.
+    ///
+    /// 1. Make every journaled entry durable, then save index state to the index zone.
+    /// 2. Append a `Checkpoint` WAL entry recording the new root.
+    /// 3. Name the checkpoint's jset as the journal's trim point.
+    /// 4. Flip the active root in all 3 superblock copies.
+    pub fn checkpoint(&mut self) -> Result<(), EngineError> {
+        if self.read_only {
+            return Err(EngineError::ReadOnly);
+        }
+        // Everything the trees are about to hold is durable in the journal first.
+        self.commit()?;
         // 1. Save index state; the flushed trees' pins clear.
         self.save_index_state()?;
         self.wal.set_pins(self.engine.journal_pins());
@@ -1150,6 +1165,7 @@ impl DiskEngine {
         let lsns = self.wal.append_batch(self.primary_device.as_ref(), &[wal_op], self.engine.clock.now(), durability)?;
         self.engine.note_journaled(lsns[0]);
         self.wal.set_pins(self.engine.journal_pins());
+        self.relieve_journal_pressure()?;
         Ok(lsns[0])
     }
 }
