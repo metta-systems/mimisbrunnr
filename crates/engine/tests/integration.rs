@@ -2401,6 +2401,34 @@ fn rootpointer_survives_open_cycle() {
 }
 
 #[test]
+fn an_upgrade_dropping_a_carried_tag_is_blocked_and_one_dropping_an_unused_tag_applies() {
+    let tmp = TempDir::new().unwrap();
+    let (cfg, cfg_path) = small_pool(&tmp);
+    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    de.install_ontology_module(parse(COLLECTIONS).unwrap(), SYNC).unwrap();
+    let (top, queue) = (de.engine.resolve_tag_name("top").unwrap(), de.engine.resolve_tag_name("queue").unwrap());
+    let oid = de.create_object(SYNC).unwrap();
+    de.add_tag(oid, top, SYNC).unwrap();
+    let version_two = COLLECTIONS.replace("version = \"1.0.0\"", "version = \"2.0.0\"");
+    let without = |name: &str, collection: &str| {
+        version_two.replace(&format!("[[tags]]\nname = \"{name}\"\nkind = \"label\"\ncollection = \"{collection}\"\n\n"), "")
+    };
+    let err = de.upgrade_ontology_module(parse(&without("top", "ranked")).unwrap(), SYNC).unwrap_err();
+    assert!(
+        matches!(&err, EngineError::Ontology(mimisbrunnr_ontology::OntologyError::UpgradeBlocked(report))
+            if report == &[mimisbrunnr_ontology::BlockedChange::RemovesCarriedTag { tag: "collections:top".into() }]),
+        "{err:?}"
+    );
+    assert!(de.engine.ontology.tags.contains_key(&top));
+    de.upgrade_ontology_module(parse(&without("queue", "ordered")).unwrap(), SYNC).unwrap();
+    assert!(!de.engine.ontology.tags.contains_key(&queue), "no object carried it");
+    drop(de);
+    let de = DiskEngine::open(&cfg_path).unwrap();
+    assert_eq!(de.engine.ontology.installed_modules["collections"].version, "2.0.0");
+    assert!(!de.engine.ontology.tags.contains_key(&queue) && de.engine.terms.has(top, oid), "journaled");
+}
+
+#[test]
 fn a_reopened_pool_reads_its_disk_through_the_bounded_block_cache() {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);

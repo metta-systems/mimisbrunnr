@@ -24,6 +24,15 @@ A storage policy (chunking, deduplication, compression, encryption; SPECIFICATIO
 
 Affects SPECIFICATION-DESIGN§3.5 and its sibling-tag case, [ONTOLOGY-D5](#ontology-d5--storage-policy-priority) (precedence of policy sources) and the single-valued keys of `TagRecord` (ONTOLOGY-DESIGN§1).
 
+## ONTOLOGY-D11 — Upgrades changing a key's hierarchy or n-grams
+
+The ONTOLOGY-DESIGN "Upgrade" table names kind, value type and collection flavour as blocked changes and says nothing of a key's `hierarchy` separator or `ngram` length; `single` may change once no object holds several values. Changing the separator or the gram length re-indexes every value of the key (its trie, its gram postings). The code blocks both. Options:
+
+- (a) **Blocked**, like a kind change: the report carries the change, ONTOLOGY8's `--force` re-indexes.
+- (b) **Applied** as a rework of the key's terms, journaled like any derived-term rework (ONTOLOGY18 measures its cost).
+
+Affects the "Upgrade" table of ONTOLOGY-DESIGN and [ONTOLOGY8](ontology-implementation-plan.md).
+
 ## Future work
 
 - `extensible` tags: whether other modules may add rules under a tag (SPECIFICATION-DESIGN§4.1).

@@ -754,7 +754,8 @@ impl Engine {
     /// is an upgrade, checked as [`Self::upgrade_ontology_module`] checks it.
     pub fn install_compiled_module(&mut self, compiled: CompiledModule, installer: &str) -> Result<InstallResult, EngineError> {
         self.check_keys_turning_single(&compiled)?;
-        let res = self.ontology.install_compiled(compiled, installer)?;
+        let carried = self.carried_removals(&compiled)?;
+        let res = self.ontology.install_compiled_carrying(compiled, installer, &carried)?;
         // TODO(ONTOLOGY6): rebuild only when `rules_epoch` advances, and post
         // the derived terms of new rules for objects already tagged.
         self.refresh_closures();
@@ -766,11 +767,31 @@ impl Engine {
     /// most one value on every object; otherwise the upgrade fails naming the objects
     /// that hold several, and changes nothing.
     pub fn upgrade_ontology_module(&mut self, module: OntologyModule) -> Result<InstallResult, EngineError> {
-        self.check_keys_turning_single(&module.compile()?)?;
-        let res = self.ontology.upgrade(module)?;
+        let compiled = module.compile()?;
+        self.check_keys_turning_single(&compiled)?;
+        let carried = self.carried_removals(&compiled)?;
+        let res = self.ontology.upgrade_compiled(compiled, mimisbrunnr_ontology::DEFAULT_INSTALLER, &carried)?;
         self.refresh_closures();
         self.subscriptions.refresh_ontology_links(&self.ontology);
         Ok(res)
+    }
+
+    /// The tags an upgrade to `compiled` would remove that objects carry: a label with
+    /// members, a key with a value on some object.
+    fn carried_removals(&self, compiled: &CompiledModule) -> Result<std::collections::BTreeSet<TagId>, EngineError> {
+        let mut carried = std::collections::BTreeSet::new();
+        for tag in self.ontology.upgrade_removals(compiled) {
+            let holds = match self.ontology.tags.get(&tag).map(|def| &def.semantics) {
+                Some(mimisbrunnr_types::TagSemantics::Attribute { .. }) => {
+                    self.terms.values_of(tag)?.iter().any(|(_, cardinality)| *cardinality > 0)
+                }
+                _ => self.terms.tag_cardinality(tag)? > 0,
+            };
+            if holds {
+                carried.insert(tag);
+            }
+        }
+        Ok(carried)
     }
 
     /// Fails with [`EngineError::SeveralValues`] when an object holds several values of a

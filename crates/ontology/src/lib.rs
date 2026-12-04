@@ -23,7 +23,7 @@ mod state;
 
 pub use closure::ClosureTables;
 pub use compiled::{COMPILED_MODULE_VERSION, CompiledModule};
-pub use error::{OntologyError, StorageAxis};
+pub use error::{BlockedChange, OntologyError, StorageAxis};
 pub use implication_dag::ImplicationDag;
 pub use materializer::Materializer;
 pub use module::{InstallResult, OntologyModule, RuleTarget};

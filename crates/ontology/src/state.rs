@@ -22,7 +22,7 @@ use mimisbrunnr_types::{
 
 use crate::{
     compiled::CompiledModule,
-    error::{OntologyError, StorageAxis},
+    error::{BlockedChange, OntologyError, StorageAxis},
     implication_dag::ImplicationDag,
     materializer::Materializer,
     module::{InstallResult, OntologyModule},
@@ -157,17 +157,30 @@ impl OntologyState {
         self.install_compiled(module.compile()?, DEFAULT_INSTALLER)
     }
 
+    /// Install a compiled module for `installer` into an ontology no object carries a tag
+    /// of: [`Self::install_compiled_carrying`] with nothing carried.
+    pub fn install_compiled(&mut self, compiled: CompiledModule, installer: &str) -> Result<InstallResult, OntologyError> {
+        self.install_compiled_carrying(compiled, installer, &BTreeSet::new())
+    }
+
     /// Install a compiled module for `installer` (ONTOLOGY-DESIGN "Install"), all or
     /// nothing: on any failure the ontology is left as it was. An installed module of the
-    /// same version gains the installer and nothing else; another version is an upgrade.
-    pub fn install_compiled(&mut self, compiled: CompiledModule, installer: &str) -> Result<InstallResult, OntologyError> {
+    /// same version gains the installer and nothing else; another version is an upgrade
+    /// ([`Self::upgrade_compiled`]), `carried` the tags of [`Self::upgrade_removals`] that
+    /// objects carry.
+    pub fn install_compiled_carrying(
+        &mut self,
+        compiled: CompiledModule,
+        installer: &str,
+        carried: &BTreeSet<TagId>,
+    ) -> Result<InstallResult, OntologyError> {
         let module_id = compiled.module.id.clone();
         if module_id == LOCAL_MODULE_ID {
             return Err(OntologyError::ModuleAlreadyInstalled(module_id));
         }
         if let Some(record) = self.installed_modules.get_mut(&module_id) {
             if record.version != compiled.module.module_version {
-                return self.upgrade_compiled(compiled, installer);
+                return self.upgrade_compiled(compiled, installer, carried);
             }
             if !record.installers.iter().any(|known| known == installer) {
                 record.installers.push(installer.to_owned());
@@ -298,15 +311,59 @@ impl OntologyState {
         Ok(InstallResult { tags_registered, tags_skipped, implications_added, module_id, module_name: module.name.clone() })
     }
 
-    /// Upgrade a previously installed module to a new version (SPECIFICATION-DESIGN§4.5).
-    /// The diff is "safe-only": new tags and new implications are added.
-    /// Removed tags / changed semantics require an explicit migration path
-    /// not yet implemented; we error rather than silently destroy data.
+    /// Compile `module` and upgrade its installed version to it, in an ontology no object
+    /// carries a tag of.
     pub fn upgrade(&mut self, new: OntologyModule) -> Result<InstallResult, OntologyError> {
         if !self.installed_modules.contains_key(&new.id) {
             return Err(OntologyError::ModuleNotInstalled(new.id));
         }
-        self.upgrade_compiled(new.compile()?, DEFAULT_INSTALLER)
+        self.upgrade_compiled(new.compile()?, DEFAULT_INSTALLER, &BTreeSet::new())
+    }
+
+    /// The tags an upgrade to `compiled` would remove from the ontology: the installed
+    /// module's tags `compiled` no longer declares and no other module declares. Empty
+    /// when the module is not installed.
+    pub fn upgrade_removals(&self, compiled: &CompiledModule) -> Vec<TagId> {
+        let Some(prev) = self.installed_modules.get(&compiled.module.id) else { return Vec::new() };
+        let kept: BTreeSet<Uid> = compiled.tags.iter().map(|record| record.uid).collect();
+        let elsewhere: BTreeSet<TagId> = self
+            .installed_modules
+            .iter()
+            .filter(|(id, _)| **id != compiled.module.id)
+            .flat_map(|(_, record)| record.installed_tags.iter().copied())
+            .collect();
+        prev.installed_tags
+            .iter()
+            .copied()
+            .filter(|tag| self.uids.get(tag).is_some_and(|uid| !kept.contains(&uid.0)) && !elsewhere.contains(tag))
+            .collect()
+    }
+
+    /// The changes of an upgrade to `compiled` that cannot apply without migrating objects
+    /// (ONTOLOGY-DESIGN "Upgrade"): removing a tag `carried` holds, and changing a kept
+    /// tag's kind, value type, collection flavour or key options other than `single`.
+    // TODO(ONTOLOGY8): object counts, migration plans and `--force`.
+    fn blocked_changes(&self, compiled: &CompiledModule, carried: &BTreeSet<TagId>) -> Result<Vec<BlockedChange>, OntologyError> {
+        let mut blocked: Vec<BlockedChange> = self
+            .upgrade_removals(compiled)
+            .into_iter()
+            .filter(|tag| carried.contains(tag))
+            .map(|tag| BlockedChange::RemovesCarriedTag { tag: self.qualified_name(tag) })
+            .collect();
+        for record in &compiled.tags {
+            let Some(&existing_id) = self.tags_by_uid.get(&TagUid(record.uid)) else { continue };
+            let declared = tag_definition(existing_id, record)?;
+            let existing = &self.tags[&existing_id];
+            let tag = self.qualified_name(existing_id);
+            if existing.semantics != declared.semantics {
+                blocked.push(BlockedChange::ChangesTag { tag, what: "kind or value type" });
+            } else if existing.collection != declared.collection {
+                blocked.push(BlockedChange::ChangesTag { tag, what: "collection flavour" });
+            } else if (KeyOptions { single: existing.key_options.single, ..declared.key_options }) != existing.key_options {
+                blocked.push(BlockedChange::ChangesTag { tag, what: "key options" });
+            }
+        }
+        Ok(blocked)
     }
 
     /// The installed keys `compiled` declares single-valued that are not single yet.
@@ -320,89 +377,108 @@ impl OntologyState {
             .collect()
     }
 
-    /// Upgrade an installed module to `compiled`, adding `installer` to its installers.
-    fn upgrade_compiled(&mut self, compiled: CompiledModule, installer: &str) -> Result<InstallResult, OntologyError> {
+    /// Upgrade an installed module to `compiled` by the diff of their tags by uid
+    /// (ONTOLOGY-DESIGN "Upgrade"), adding `installer` to its installers: additions are
+    /// applied, removed tags no object carries go, the module's rules and constraints become
+    /// the new ones. A blocked change fails the whole upgrade with one report naming every
+    /// blocked change, the ontology unchanged; `carried` are the tags of
+    /// [`Self::upgrade_removals`] objects carry. A key may turn single (the caller checks no
+    /// object holds several of its values).
+    // TODO(ONTOLOGY7): withdraw the terms removed rules alone derived.
+    pub fn upgrade_compiled(
+        &mut self,
+        compiled: CompiledModule,
+        installer: &str,
+        carried: &BTreeSet<TagId>,
+    ) -> Result<InstallResult, OntologyError> {
         let module_id = compiled.module.id.clone();
-        let prev = self.installed_modules.get(&module_id).ok_or_else(|| OntologyError::ModuleNotInstalled(module_id.clone()))?.clone();
-
-        // Refuse on tag removal (would orphan data with no migration path).
-        let new_uids: BTreeSet<Uid> = compiled.tags.iter().map(|record| record.uid).collect();
-        if let Some(removed) = prev.installed_tags.iter().find(|tag| self.uids.get(tag).is_some_and(|uid| !new_uids.contains(&uid.0))) {
-            return Err(OntologyError::ModuleParse(format!(
-                "upgrade would remove tag `{}`; explicit migration required",
-                self.qualified_name(*removed)
-            )));
+        if !self.installed_modules.contains_key(&module_id) {
+            return Err(OntologyError::ModuleNotInstalled(module_id));
         }
-
-        // Walk new tags: skip ones already registered with the same declaration,
-        // error on any change but `single` (the caller checks no object holds
-        // several values of a key turning single).
-        // TODO(ONTOLOGY5): the uid diff with blocked-change reports.
-        let mut single_changes = Vec::new();
-        for record in &compiled.tags {
-            if let Some(&existing_id) = self.tags_by_uid.get(&TagUid(record.uid)) {
-                let declared = tag_definition(existing_id, record)?;
-                let existing = &self.tags[&existing_id];
-                let options = KeyOptions { single: existing.key_options.single, ..declared.key_options };
-                if existing.semantics != declared.semantics || existing.collection != declared.collection || existing.key_options != options {
-                    return Err(OntologyError::ModuleParse(format!(
-                        "upgrade would change semantics of tag `{}`",
-                        record.name
-                    )));
-                }
-                if existing.key_options.single != declared.key_options.single {
-                    single_changes.push((existing_id, declared.key_options.single));
-                }
-            }
+        let blocked = self.blocked_changes(&compiled, carried)?;
+        if !blocked.is_empty() {
+            return Err(OntologyError::UpgradeBlocked(blocked));
         }
+        let removals = self.upgrade_removals(&compiled);
+        let single_changes: Vec<(TagId, bool)> = compiled
+            .tags
+            .iter()
+            .filter_map(|record| {
+                let existing = *self.tags_by_uid.get(&TagUid(record.uid))?;
+                let single = record.flags & TAG_FLAG_SINGLE != 0;
+                (self.tags[&existing].key_options.single != single).then_some((existing, single))
+            })
+            .collect();
 
-        // Backup, drop the old record, reinstall the additive parts.
         let backup = self.clone();
-        let prev_record = self.installed_modules.remove(&module_id).expect("checked above");
-        let mut installers = prev_record.installers.clone();
-        if !installers.iter().any(|known| known == installer) {
-            installers.push(installer.to_owned());
-        }
-
-        match self.install_records(&compiled, installers) {
-            Ok(mut res) => {
-                // Carry over previously installed_tags so scrub still
-                // covers them, plus any newly added.
-                let new_record = self.installed_modules.get_mut(&res.module_id).unwrap();
-                let mut combined_tags = prev_record.installed_tags.clone();
-                for t in &new_record.installed_tags {
-                    if !combined_tags.contains(t) {
-                        combined_tags.push(*t);
-                    }
-                }
-                let mut combined_imps = prev_record.installed_implications.clone();
-                for i in &new_record.installed_implications {
-                    if !combined_imps.contains(i) {
-                        combined_imps.push(*i);
-                    }
-                }
-                let mut combined_rels = prev_record.installed_relations.clone();
-                for r in &new_record.installed_relations {
-                    if !combined_rels.contains(r) {
-                        combined_rels.push(*r);
-                    }
-                }
-                new_record.installed_tags = combined_tags;
-                new_record.installed_implications = combined_imps;
-                new_record.installed_relations = combined_rels;
-                res.tags_skipped += prev_record.installed_tags.len();
+        let result = self.apply_upgrade(&compiled, installer, &removals);
+        match result {
+            Ok(result) => {
                 for (tag, single) in single_changes {
                     if let Some(def) = self.tags.get_mut(&tag) {
                         def.key_options.single = single;
                     }
                 }
-                Ok(res)
+                Ok(result)
             }
-            Err(e) => {
+            Err(error) => {
                 *self = backup;
-                Err(e)
+                Err(error)
             }
         }
+    }
+
+    /// Replace the installed module's record by `compiled`'s: its rules and constraints
+    /// no other module declares go, `removals` go, then `compiled` installs over the tags
+    /// it keeps.
+    fn apply_upgrade(&mut self, compiled: &CompiledModule, installer: &str, removals: &[TagId]) -> Result<InstallResult, OntologyError> {
+        let module_id = &compiled.module.id;
+        let prev = self.installed_modules.remove(module_id).expect("checked by the caller");
+        self.drop_unshared_rules(&prev);
+        for &tag in removals {
+            self.remove_tag(tag);
+        }
+        let mut installers = prev.installers.clone();
+        if !installers.iter().any(|known| known == installer) {
+            installers.push(installer.to_owned());
+        }
+        let mut result = self.install_records(compiled, installers)?;
+        result.tags_skipped = result.tags_skipped.saturating_sub(removals.len());
+        Ok(result)
+    }
+
+    /// Drop the implications and relations of `record` that no installed module's record
+    /// also holds.
+    fn drop_unshared_rules(&mut self, record: &ModuleRecord) {
+        let shared_imps: BTreeSet<(TagId, TagId)> =
+            self.installed_modules.values().flat_map(|other| other.installed_implications.iter().copied()).collect();
+        let shared_rels: BTreeSet<(TagId, TagRelation, TagId)> =
+            self.installed_modules.values().flat_map(|other| other.installed_relations.iter().copied()).collect();
+        for &(from, to) in &record.installed_implications {
+            if !shared_imps.contains(&(from, to)) {
+                self.dag.remove_implication(from, to);
+                if let Some(def) = self.tags.get_mut(&from) {
+                    def.implies.retain(|t| *t != to);
+                }
+            }
+        }
+        for edge in &record.installed_relations {
+            if !shared_rels.contains(edge) {
+                self.relations.retain(|e| e != edge);
+            }
+        }
+    }
+
+    /// Take `tag` out of the ontology: its definition, uid, aliases and rules.
+    fn remove_tag(&mut self, tag: TagId) {
+        self.tags.remove(&tag);
+        if let Some(uid) = self.uids.remove(&tag) {
+            self.tags_by_uid.remove(&uid);
+        }
+        self.aliases.retain(|_, target| *target != tag);
+        self.relations.retain(|(from, _, to)| *from != tag && *to != tag);
+        self.dag.remove_tag(tag);
+        self.rebuild_names();
     }
 
     /// Remove a module (SPECIFICATION-DESIGN§4.6 `RemoveUnique` policy). Tags exclusive to

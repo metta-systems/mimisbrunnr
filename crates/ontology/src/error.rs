@@ -20,6 +20,17 @@ impl std::fmt::Display for StorageAxis {
     }
 }
 
+/// A change an upgrade cannot apply without migrating objects (ONTOLOGY-DESIGN "Upgrade").
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum BlockedChange {
+    /// The upgrade drops a tag objects carry.
+    #[error("removes tag `{tag}`, which objects carry")]
+    RemovesCarriedTag { tag: String },
+    /// The upgrade changes a kept tag's declaration.
+    #[error("changes the {what} of tag `{tag}`")]
+    ChangesTag { tag: String, what: &'static str },
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum OntologyError {
     #[error("tag not found: {0}")]
@@ -81,6 +92,11 @@ pub enum OntologyError {
     /// A compiled module names a tag by a uid no installed tag has.
     #[error("no installed tag has uid {0:02x?}")]
     UnknownTagUid([u8; 16]),
+
+    /// An upgrade holds changes that cannot apply without migrating objects
+    /// (ONTOLOGY-DESIGN "Upgrade"); nothing was applied.
+    #[error("upgrade blocked: {}", .0.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))]
+    UpgradeBlocked(Vec<BlockedChange>),
 
     /// A core module cannot be removed (ONTOLOGY-DESIGN "Modules").
     #[error("module `{0}` is core and cannot be removed")]

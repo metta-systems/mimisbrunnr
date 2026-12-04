@@ -1,6 +1,8 @@
 //! Module sources compiled and installed (ONTOLOGY-DESIGN "Modules", "Install").
 
-use mimisbrunnr_ontology::{CompiledModule, OntologyError, OntologyState, TagRelation, module_tag_uid};
+use std::collections::BTreeSet;
+
+use mimisbrunnr_ontology::{BlockedChange, CompiledModule, OntologyError, OntologyState, TagRelation, module_tag_uid};
 use mimisbrunnr_ontology_compiler::{compile, parse};
 use mimisbrunnr_storage::FileBlockDevice;
 use mimisbrunnr_types::{Collection, KeyOptions, TagSemantics};
@@ -188,6 +190,97 @@ fn a_core_module_cannot_be_removed() {
     let err = state.scrub(&"systems.metta.core".to_owned()).unwrap_err();
     assert!(matches!(err, OntologyError::CoreModule(id) if id == "systems.metta.core"));
     assert!(state.names.contains_key("audio"), "nothing was removed");
+}
+
+const MIXING_V1: &str = r#"
+[module]
+id = "com.djapp.mixing"
+version = "1.0.0"
+name = "Mixing"
+
+[[tags]]
+name = "bpm"
+kind = "attribute"
+value_type = "int"
+
+[[tags]]
+name = "beats"
+
+[[tags]]
+name = "cue-point"
+
+[[tags]]
+name = "loop"
+
+[[rules]]
+kind = "implies"
+from = "loop"
+to = "cue-point"
+"#;
+
+#[test]
+fn an_upgrade_changing_a_value_type_is_blocked_with_a_report_and_changes_nothing() {
+    let mut state = OntologyState::new();
+    state.install_compiled(compile(MIXING_V1).unwrap(), "dj").unwrap();
+    let before = (state.tags.clone(), state.installed_modules.clone(), state.names.clone());
+    let retyped = MIXING_V1.replace("version = \"1.0.0\"", "version = \"2.0.0\"").replace("value_type = \"int\"", "value_type = \"text\"");
+    let err = state.install_compiled(compile(&retyped).unwrap(), "dj").unwrap_err();
+    let OntologyError::UpgradeBlocked(report) = err else { panic!("expected a blocked upgrade, got {err:?}") };
+    assert_eq!(report, [BlockedChange::ChangesTag { tag: "com.djapp.mixing:bpm".into(), what: "kind or value type" }]);
+    assert_eq!((state.tags.clone(), state.installed_modules.clone(), state.names.clone()), before);
+
+    // A carried tag the new version drops is blocked too, in the same report.
+    let cue = state.names["cue-point"];
+    let dropped = retyped.replace("[[tags]]\nname = \"cue-point\"\n\n", "").replace("[[rules]]\nkind = \"implies\"\nfrom = \"loop\"\nto = \"cue-point\"\n", "");
+    let compiled = compile(&dropped).unwrap();
+    assert_eq!(state.upgrade_removals(&compiled), [cue]);
+    let err = state.install_compiled_carrying(compiled, "dj", &BTreeSet::from([cue])).unwrap_err();
+    let OntologyError::UpgradeBlocked(report) = err else { panic!("expected a blocked upgrade, got {err:?}") };
+    assert_eq!(report.len(), 2);
+    assert!(report.contains(&BlockedChange::RemovesCarriedTag { tag: "com.djapp.mixing:cue-point".into() }));
+}
+
+#[test]
+fn an_upgrade_adds_drops_unused_tags_and_rules_and_a_renamed_tag_keeps_its_old_name() {
+    let mut state = OntologyState::new();
+    state.install_compiled(compile(MIXING_V1).unwrap(), "dj").unwrap();
+    let (old_beats, cue, looped) = (state.names["beats"], state.names["cue-point"], state.names["loop"]);
+    assert!(state.dag.is_a(looped, cue));
+    let v2 = r#"
+[module]
+id = "com.djapp.mixing"
+version = "2.0.0"
+name = "Mixing"
+
+[[tags]]
+name = "bpm"
+kind = "attribute"
+value_type = "int"
+
+[[tags]]
+name = "tempo-beats"
+aliases = ["beats"]
+
+[[tags]]
+name = "cue-point"
+
+[[tags]]
+name = "loop"
+
+[[tags]]
+name = "key"
+kind = "attribute"
+"#;
+    let result = state.install_compiled(compile(v2).unwrap(), "mixer").unwrap();
+    assert_eq!(result.tags_registered, 2, "tempo-beats and key");
+    let renamed = state.names["tempo-beats"];
+    assert_eq!(state.resolve("beats").unwrap(), renamed, "queries by the old name reach the renamed tag");
+    assert!(!state.tags.contains_key(&old_beats), "the old tag no object carried is gone");
+    assert!(!state.dag.is_a(looped, cue), "the dropped rule is gone");
+    assert!(state.names.contains_key("key"));
+    let record = &state.installed_modules["com.djapp.mixing"];
+    assert_eq!((record.version.as_str(), record.installers.clone()), ("2.0.0", vec!["dj".to_owned(), "mixer".to_owned()]));
+    assert!(!record.installed_tags.contains(&old_beats));
 }
 
 #[test]
