@@ -459,7 +459,7 @@ local diff see which terms changed without reading postings.
 #[repr(C)]
 struct TermRecord {                          // 8-byte head
     kind:  u8,                               // [0..1]  as in the dictionary key
-    flags: u8,                               // [1..2]  TERM_FLAG_OUT_OF_LINE
+    flags: u8,                               // [1..2]  TERM_FLAG_*
     _pad:  u16,                              // [2..4]
     key:   u32,                              // [4..8]  attribute key or predicate
 }
@@ -467,8 +467,12 @@ struct TermRecord {                          // 8-byte head
 //   Attr, inline:       the value's INDEX-DESIGN§1.1 encoding (≤ 96 bytes), padded to 8
 //   Attr, out of line:  BlobRef (16 B) to a data-bucket extent holding the encoding
 //   Relation:           target: u64
-//   Attr, hierarchy node: parent: u64, then the component's encoding as for inline Attr
+//   Attr, hierarchy node (TERM_FLAG_PATH_NODE): parent: u64, then the component's encoding
+//                       as for inline Attr
 //   NGram, RollUp:      nothing (the dictionary key holds everything)
+
+const TERM_FLAG_OUT_OF_LINE: u8 = 1 << 0;    // the value is in a data-bucket extent
+const TERM_FLAG_PATH_NODE:   u8 = 1 << 1;    // a hierarchy node: parent, then component
 ```
 
 Tag terms have no term-table entry; the ontology defines tags.
@@ -502,7 +506,10 @@ equality-only: a range over Blob values is rejected by the query layer.
 **Hierarchical keys** (ONTOLOGY-DESIGN "Tags and attribute keys", `hierarchy = sep`) store each value
 as a trie of path components: interning `europe/france/paris` interns `europe` under the root,
 `france` under `europe` and `paris` under `france`, each a term keyed by `(parent, component)`, and
-the object's forward entry holds only the leaf's `TermId`. Shared prefixes are stored once, and
+the object's forward entry holds only the leaf's `TermId`. A value splits at every separator,
+empty components included, so its components joined by the separator give back the value
+exactly: `/a/b` is the component `""` under the root, then `a`, then `b`, and differs from
+`a/b`. Shared prefixes are stored once, and
 every component fits the 16-byte `NormalisedValue` far more often than a whole path would. The
 children of a node are contiguous in the dictionary, so listing one level is one range scan.
 Node terms never change once interned: there is no operation that renames a prefix, and an

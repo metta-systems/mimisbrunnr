@@ -715,12 +715,14 @@ const _: () = assert!(std::mem::offset_of!(DictEntry, inline) == 24);
 #[repr(C)]
 pub struct TermRecordHead {
     pub kind: u8,                               // [0..1]
-    pub flags: u8,                              // [1..2]  TERM_FLAG_OUT_OF_LINE
+    pub flags: u8,                              // [1..2]  TERM_FLAG_*
     pub _pad: u16,                              // [2..4]
     pub key: u32,                               // [4..8]
 }
 const _: () = assert!(size_of::<TermRecordHead>() == 8);
 const _: () = assert!(std::mem::offset_of!(TermRecordHead, key) == 4);
+pub const TERM_FLAG_OUT_OF_LINE: u8 = 1 << 0;
+pub const TERM_FLAG_PATH_NODE:   u8 = 1 << 1;
 
 // =====================================================================
 // INDEX-DESIGN§3.3 SequencePage / RankedPage — 4096 B each

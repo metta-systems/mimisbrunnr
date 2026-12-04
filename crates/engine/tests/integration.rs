@@ -1155,6 +1155,60 @@ fn a_hierarchical_key_installs_and_its_separator_round_trips_through_reopen() {
 }
 
 #[test]
+fn moving_one_object_from_a_b_to_c_b_changes_only_its_leaf_and_roll_ups_follow_through_reopen() {
+    let tmp = TempDir::new().unwrap();
+    let (cfg, cfg_path) = small_pool(&tmp);
+    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    de.install_ontology_module(OntologyModule::from_toml(COLLECTIONS).unwrap(), SYNC).unwrap();
+    let location = de.engine.resolve_tag_name("location").unwrap();
+    let text = |path: &str| Value::Text(path.into());
+    let (moved, stays) = (de.create_object(SYNC).unwrap(), de.create_object(SYNC).unwrap());
+    for oid in [moved, stays] {
+        de.set_attr(oid, location, text("/a/b"), SYNC).unwrap();
+    }
+    let a_b = de.engine.terms.term_id_of(location, &text("/a/b")).unwrap();
+    let a = de.engine.terms.term_id_of(location, &text("/a")).unwrap();
+    de.remove_attr(moved, location, &text("/a/b"), SYNC).unwrap();
+    de.set_attr(moved, location, text("/c/b"), SYNC).unwrap();
+    let c_b = de.engine.terms.term_id_of(location, &text("/c/b")).unwrap();
+    assert_eq!(de.engine.forward_index.entry(moved).unwrap().terms.iter().copied().collect::<Vec<_>>(), [c_b]);
+    assert_eq!(de.engine.terms.term_id_of(location, &text("/a/b")), Some(a_b), "the old nodes never change");
+    assert_eq!(de.engine.terms.term_id_of(location, &text("/a")), Some(a));
+    assert!(de.engine.terms.term_objects(a_b).unwrap().contains(stays.to_u64()));
+    assert!(!de.engine.terms.term_objects(a_b).unwrap().contains(moved.to_u64()));
+
+    // Seventy files under `/r` give `/r` a roll-up; one object holding two of them
+    // stays in it until both are gone.
+    let files: Vec<ObjectId> = (0..70)
+        .map(|index| {
+            let oid = de.create_object(SYNC).unwrap();
+            de.set_attr(oid, location, text(&format!("/r/x{index}")), SYNC).unwrap();
+            oid
+        })
+        .collect();
+    let r = de.engine.terms.term_id_of(location, &text("/r")).unwrap();
+    let rollup = de.engine.terms.rollup_of(r).expect("past the threshold");
+    de.set_attr(files[0], location, text("/r/second"), SYNC).unwrap();
+    de.remove_attr(files[0], location, &text("/r/x0"), SYNC).unwrap();
+    assert!(de.engine.terms.term_objects(rollup).unwrap().contains(files[0].to_u64()), "still under /r");
+    de.remove_attr(files[0], location, &text("/r/second"), SYNC).unwrap();
+    assert!(!de.engine.terms.term_objects(rollup).unwrap().contains(files[0].to_u64()));
+    let members = de.engine.terms.term_objects(rollup).unwrap().clone();
+    assert_eq!(members.len(), 69);
+    drop(de); // journaled only
+
+    let mut de = DiskEngine::open(&cfg_path).unwrap();
+    assert_eq!(de.engine.terms.term_objects(rollup), Some(&members), "replay rebuilds the roll-up");
+    let values = |de: &DiskEngine, oid: ObjectId| -> Vec<(Assertion, TagOrigin)> { de.engine.assertions_of(oid) };
+    assert_eq!(values(&de, moved), [(Assertion::Attr { key: location, value: text("/c/b") }, TagOrigin::Direct)]);
+    de.checkpoint().unwrap();
+    drop(de);
+    let de = DiskEngine::open(&cfg_path).unwrap();
+    assert_eq!(de.engine.terms.term_objects(rollup), Some(&members), "and the checkpoint keeps it");
+    assert_eq!(values(&de, moved), [(Assertion::Attr { key: location, value: text("/c/b") }, TagOrigin::Direct)]);
+}
+
+#[test]
 fn declaring_an_existing_key_single_reports_objects_holding_several_values_and_changes_none() {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);

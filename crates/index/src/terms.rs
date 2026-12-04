@@ -77,6 +77,13 @@ pub const TERM_RECORD_HEAD_SIZE: usize = 8;
 /// The value lives in a data-bucket extent named by a `BlobRef`.
 pub const TERM_FLAG_OUT_OF_LINE: u8 = 1 << 0;
 
+/// A hierarchy node: the record holds its parent, then its component (INDEX-DESIGN§4.1).
+pub const TERM_FLAG_PATH_NODE: u8 = 1 << 1;
+
+/// Distinct node terms below a hierarchy node past which it keeps a roll-up term
+/// (INDEX-DESIGN§4.2). TODO(POOL3): set per pool in the pool state record.
+pub const ROLLUP_THRESHOLD: u64 = 64;
+
 /// Head of a term table record (INDEX-DESIGN§4.1), followed by the value.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, Debug, Default, PartialEq, Eq)]
@@ -121,8 +128,14 @@ impl DictKey {
         Self { kind: TERM_KIND_RELATION, key: predicate.raw(), parent: 0, value, term_id, snapshot: 0 }
     }
 
-    fn attr(key: TagId, value: NormalisedValue, term_id: u64) -> Self {
-        Self { kind: TERM_KIND_ATTR, key: key.raw(), parent: 0, value, term_id, snapshot: 0 }
+    /// An attribute term; `parent` is the parent node of a hierarchy node, else 0.
+    fn attr(key: TagId, parent: u64, value: NormalisedValue, term_id: u64) -> Self {
+        Self { kind: TERM_KIND_ATTR, key: key.raw(), parent, value, term_id, snapshot: 0 }
+    }
+
+    /// The roll-up term of hierarchy node `node`.
+    fn rollup(key: TagId, node: u64, term_id: u64) -> Self {
+        Self { kind: TERM_KIND_ROLLUP, key: key.raw(), parent: node, value: NormalisedValue::default(), term_id, snapshot: 0 }
     }
 }
 
@@ -207,11 +220,33 @@ impl TermPostings {
 /// A tree-held list returns inline when it falls to this many objects.
 const DEMOTE_AT: u64 = 2;
 
-/// An attribute term's identity: its key and full value.
+/// An attribute term's identity: its key and full value (for a hierarchy node, the
+/// whole path down to it).
 #[derive(Debug, Clone, PartialEq)]
 struct AttrTerm {
     key: TagId,
     value: Value,
+    node: Option<PathNode>,
+}
+
+impl AttrTerm {
+    /// What the dictionary key normalises: a node's component, else the value.
+    fn dictionary_value(&self) -> &Value {
+        self.node.as_ref().map_or(&self.value, |node| &node.component)
+    }
+
+    fn parent(&self) -> u64 {
+        self.node.as_ref().map_or(0, |node| node.parent)
+    }
+}
+
+/// A hierarchy node's place in its key's trie (INDEX-DESIGN§4.2).
+#[derive(Debug, Clone, PartialEq)]
+struct PathNode {
+    /// The parent node's `TermId`, 0 at the root.
+    parent: u64,
+    /// The component, a text.
+    component: Value,
 }
 
 /// A relation term's identity: its predicate and target.
@@ -236,6 +271,14 @@ pub struct TermIndex {
     /// term also has its tree-held postings rewritten.
     dictionary_tree: LiveTree<DictKey>,
     table_tree: LiveTree<u64>,
+    /// The separator of each hierarchical key, from the ontology.
+    hierarchies: BTreeMap<TagId, char>,
+    /// Hierarchy node → its roll-up term.
+    rollups: BTreeMap<u64, u64>,
+    /// Roll-up term → its key and node.
+    rollup_nodes: BTreeMap<u64, (TagId, u64)>,
+    /// Hierarchy node → distinct node terms below it.
+    descendants: BTreeMap<u64, u64>,
 }
 
 impl Default for TermIndex {
@@ -255,6 +298,10 @@ impl TermIndex {
             postings_tree: PersistedPostings::default(),
             dictionary_tree: LiveTree::default(),
             table_tree: LiveTree::default(),
+            hierarchies: BTreeMap::new(),
+            rollups: BTreeMap::new(),
+            rollup_nodes: BTreeMap::new(),
+            descendants: BTreeMap::new(),
         }
     }
 
@@ -317,17 +364,155 @@ impl TermIndex {
         self.relations.get(&term_id).map(|term| (term.predicate, term.target))
     }
 
-    /// The `TermId` of `(key, value)`, if interned.
+    /// The `TermId` of `(key, value)`, if interned; for a hierarchical key, of the
+    /// value's leaf node.
     pub fn term_id_of(&self, key: TagId, value: &Value) -> Option<u64> {
+        if let Some(components) = self.components(key, value) {
+            return components.into_iter().try_fold(0, |parent, component| self.node_id(key, parent, component));
+        }
+        self.entry_id(key, 0, value)
+    }
+
+    /// The term of `key` under `parent` whose dictionary value is `value`.
+    fn entry_id(&self, key: TagId, parent: u64, value: &Value) -> Option<u64> {
         let (normalised, _) = NormalisedValue::of(value);
-        let start = DictKey::attr(key, normalised, 0);
-        let end = DictKey::attr(key, normalised, u64::MAX);
+        let start = DictKey::attr(key, parent, normalised, 0);
+        let end = DictKey::attr(key, parent, normalised, u64::MAX);
         // Full values are compared even for exact entries: a key may hold
         // values of several types whose encodings coincide (`Int(5)`, `Timestamp(5)`).
         self.dictionary
             .range(start..=end)
             .map(|(dict_key, _)| dict_key.term_id)
-            .find(|term_id| self.table.get(term_id).is_some_and(|term| term.value == *value))
+            .find(|term_id| self.table.get(term_id).is_some_and(|term| term.dictionary_value() == value))
+    }
+
+    /// The node of `key` holding `component` under `parent`.
+    fn node_id(&self, key: TagId, parent: u64, component: &str) -> Option<u64> {
+        self.entry_id(key, parent, &Value::Text(component.to_owned()))
+    }
+
+    /// The components of a text value of a hierarchical key, split at every separator
+    /// (INDEX-DESIGN§4.2); `None` for any other key or value.
+    fn components<'value>(&self, key: TagId, value: &'value Value) -> Option<Vec<&'value str>> {
+        let separator = self.hierarchies.get(&key)?;
+        match value {
+            Value::Text(text) => Some(text.split(*separator).collect()),
+            _ => None,
+        }
+    }
+
+    /// Take each hierarchical key's separator from the ontology, and give every node
+    /// its full path back (record loads leave a node holding its component only).
+    pub fn set_hierarchies(&mut self, hierarchies: BTreeMap<TagId, char>) {
+        let mut paths: BTreeMap<u64, String> = BTreeMap::new();
+        // A parent is interned before its children, so its path is known first.
+        for (term_id, term) in &mut self.table {
+            let (Some(node), Some(separator)) = (&term.node, hierarchies.get(&term.key)) else {
+                continue;
+            };
+            let Value::Text(component) = &node.component else {
+                continue;
+            };
+            let path = match paths.get(&node.parent) {
+                Some(parent) => format!("{parent}{separator}{component}"),
+                None => component.clone(),
+            };
+            term.value = Value::Text(path.clone());
+            paths.insert(*term_id, path);
+        }
+        self.hierarchies = hierarchies;
+    }
+
+    /// The children of hierarchy node `parent` of `key` (0: the root), one dictionary
+    /// range in component order, with their components.
+    pub fn children(&self, key: TagId, parent: u64) -> Vec<(u64, &Value)> {
+        let start = DictKey::attr(key, parent, NormalisedValue([0; 16]), 0);
+        let end = DictKey::attr(key, parent, NormalisedValue([0xFF; 16]), u64::MAX);
+        self.dictionary
+            .range(start..=end)
+            .filter_map(|(dict_key, _)| {
+                let node = self.table.get(&dict_key.term_id)?.node.as_ref()?;
+                Some((dict_key.term_id, &node.component))
+            })
+            .collect()
+    }
+
+    /// The postings that together hold every object in node `node`'s subtree: a
+    /// node with a roll-up gives its roll-up's alone, any other its own and its
+    /// children's in turn (INDEX-DESIGN§4.2 "Subtree query").
+    pub fn subtree_postings(&self, node: u64) -> Vec<&RoaringTreemap> {
+        let mut postings = Vec::new();
+        let mut pending = vec![node];
+        while let Some(node) = pending.pop() {
+            if let Some(objects) = self.rollups.get(&node).and_then(|rollup| self.term_objects(*rollup)) {
+                postings.push(objects);
+                continue;
+            }
+            let Some(term) = self.table.get(&node) else { continue };
+            postings.extend(self.term_objects(node));
+            pending.extend(self.children(term.key, node).into_iter().map(|(child, _)| child));
+        }
+        postings
+    }
+
+    /// The roll-up terms whose postings an object holding `term_id` belongs to:
+    /// those of the node and its ancestors (INDEX-DESIGN§2.4).
+    pub fn rollups_covering(&self, term_id: u64) -> Vec<u64> {
+        self.path_to_root(term_id).filter_map(|node| self.rollups.get(&node).copied()).collect()
+    }
+
+    /// `term_id` and its ancestors up to the root; empty for anything but a node.
+    fn path_to_root(&self, term_id: u64) -> impl Iterator<Item = u64> + '_ {
+        let start = self.table.get(&term_id).and_then(|term| term.node.as_ref()).map(|_| term_id);
+        std::iter::successors(start, |node| {
+            let parent = self.table.get(node)?.parent();
+            (parent != 0).then_some(parent)
+        })
+    }
+
+    /// The roll-up term of hierarchy node `node`, if it has one.
+    pub fn rollup_of(&self, node: u64) -> Option<u64> {
+        self.rollups.get(&node).copied()
+    }
+
+    /// A new node `component` under `parent`, whose path is `path`; ancestors whose
+    /// subtrees cross [`ROLLUP_THRESHOLD`] get their roll-up term.
+    fn new_node(&mut self, key: TagId, parent: u64, component: &str, path: String) -> u64 {
+        let term_id = self.next_term_id;
+        self.next_term_id += 1;
+        let component = Value::Text(component.to_owned());
+        let dict_key = DictKey::attr(key, parent, NormalisedValue::of(&component).0, term_id);
+        self.dictionary.insert(dict_key, TermPostings::default());
+        self.table.insert(term_id, AttrTerm { key, value: Value::Text(path), node: Some(PathNode { parent, component }) });
+        self.dictionary_tree.touch(dict_key);
+        self.table_tree.touch(term_id);
+        let ancestors: Vec<u64> = self.path_to_root(parent).collect();
+        for ancestor in ancestors {
+            let below = self.descendants.entry(ancestor).or_default();
+            *below += 1;
+            if *below == ROLLUP_THRESHOLD + 1 && !self.rollups.contains_key(&ancestor) {
+                self.new_rollup(key, ancestor);
+            }
+        }
+        // TODO(INDEX17): drop a roll-up whose subtree falls below half the threshold.
+        term_id
+    }
+
+    /// Node `node`'s roll-up term, its postings the union of the subtree's.
+    fn new_rollup(&mut self, key: TagId, node: u64) {
+        let objects = self.subtree_postings(node).into_iter().fold(RoaringTreemap::new(), |union, objects| union | objects);
+        let term_id = self.next_term_id;
+        self.next_term_id += 1;
+        let postings = TermPostings { inline: objects.len() <= INLINE_POSTINGS_MAX as u64, objects, generation: 1 };
+        let dict_key = DictKey::rollup(key, node, term_id);
+        self.dictionary.insert(dict_key, postings);
+        self.dictionary_tree.touch(dict_key);
+        self.rollups.insert(node, term_id);
+        self.rollup_nodes.insert(term_id, (key, node));
+        // The node's entry now carries `DICT_FLAG_HAS_ROLLUP`.
+        if let Some(node_key) = self.dict_key_of(node) {
+            self.dictionary_tree.touch(node_key);
+        }
     }
 
     /// The key and value of attribute term `term_id`.
@@ -345,6 +530,21 @@ impl TermIndex {
         if let Some(term_id) = self.term_id_of(key, value) {
             return Ok(term_id);
         }
+        if let (Some(&separator), Value::Text(text)) = (self.hierarchies.get(&key), value) {
+            let mut parent = 0;
+            let mut path = String::new();
+            for (index, component) in text.split(separator).enumerate() {
+                if index > 0 {
+                    path.push(separator);
+                }
+                path.push_str(component);
+                parent = match self.node_id(key, parent, component) {
+                    Some(node) => node,
+                    None => self.new_node(key, parent, component, path.clone()),
+                };
+            }
+            return Ok(parent);
+        }
         let term_id = self.next_term_id;
         self.next_term_id += 1;
         let value = match value {
@@ -352,9 +552,9 @@ impl TermIndex {
             other => other.clone(),
         };
         let (normalised, _) = NormalisedValue::of(&value);
-        let dict_key = DictKey::attr(key, normalised, term_id);
+        let dict_key = DictKey::attr(key, 0, normalised, term_id);
         self.dictionary.insert(dict_key, TermPostings::default());
-        self.table.insert(term_id, AttrTerm { key, value });
+        self.table.insert(term_id, AttrTerm { key, value, node: None });
         self.dictionary_tree.touch(dict_key);
         self.table_tree.touch(term_id);
         Ok(term_id)
@@ -371,9 +571,9 @@ impl TermIndex {
 
     fn dict_key_of(&self, term_id: u64) -> Option<DictKey> {
         match (self.table.get(&term_id), self.relations.get(&term_id)) {
-            (Some(term), _) => Some(DictKey::attr(term.key, NormalisedValue::of(&term.value).0, term_id)),
+            (Some(term), _) => Some(DictKey::attr(term.key, term.parent(), NormalisedValue::of(term.dictionary_value()).0, term_id)),
             (None, Some(term)) => Some(DictKey::relation(term.predicate, term.target, term_id)),
-            (None, None) => None,
+            (None, None) => self.rollup_nodes.get(&term_id).map(|(key, node)| DictKey::rollup(*key, *node, term_id)),
         }
     }
 
@@ -510,8 +710,13 @@ impl TermIndex {
         if floor > ceiling {
             return Vec::new();
         }
-        let start = DictKey::attr(key, floor, 0);
-        let end = DictKey::attr(key, ceiling, u64::MAX);
+        let (start, end) = if self.hierarchies.contains_key(&key) {
+            // shortcut: every node of the key, matched by full path; a walk of the trie in
+            // component order would read only the nodes in range (INDEX-DESIGN§4.2 "Ordering").
+            (DictKey::attr(key, 0, NormalisedValue([0; 16]), 0), DictKey::attr(key, u64::MAX, NormalisedValue([0xFF; 16]), u64::MAX))
+        } else {
+            (DictKey::attr(key, 0, floor, 0), DictKey::attr(key, 0, ceiling, u64::MAX))
+        };
         self.dictionary
             .range(start..=end)
             .filter(|(dict_key, _)| self.table.get(&dict_key.term_id).is_some_and(|term| matches(&term.value)))
@@ -520,9 +725,11 @@ impl TermIndex {
     }
 
     /// The values `key` takes, in dictionary order, with their cardinalities.
+    /// For a hierarchical key, every node, interior ones included.
     pub fn values_of(&self, key: TagId) -> impl Iterator<Item = (&Value, u64)> {
-        let start = DictKey::attr(key, NormalisedValue([0; 16]), 0);
-        let end = DictKey::attr(key, NormalisedValue([0xFF; 16]), u64::MAX);
+        let last_parent = if self.hierarchies.contains_key(&key) { u64::MAX } else { 0 };
+        let start = DictKey::attr(key, 0, NormalisedValue([0; 16]), 0);
+        let end = DictKey::attr(key, last_parent, NormalisedValue([0xFF; 16]), u64::MAX);
         self.dictionary.range(start..=end).filter_map(|(dict_key, postings)| {
             self.table.get(&dict_key.term_id).map(|term| (&term.value, postings.objects.len()))
         })
@@ -559,16 +766,20 @@ impl TermIndex {
         }
         let postings_written = self.postings_tree.flush(device, postings, changes)?;
 
-        let (dictionary, table, relations) = (&self.dictionary, &self.table, &self.relations);
+        let (dictionary, table, relations, rollups) = (&self.dictionary, &self.table, &self.relations, &self.rollups);
         let dict_entry = |dict_key: &DictKey, term_postings: &TermPostings| -> Result<Vec<u8>, IndexError> {
             let exact = match dict_key.kind {
                 TERM_KIND_ATTR => {
                     let term = table.get(&dict_key.term_id).ok_or(IndexError::UnknownTerm(dict_key.term_id))?;
-                    NormalisedValue::of(&term.value).1
+                    NormalisedValue::of(term.dictionary_value()).1
                 }
                 _ => true,
             };
-            Ok(encode_dict_entry(exact, term_postings))
+            let mut flags = if exact { DICT_FLAG_EXACT } else { 0 };
+            if rollups.contains_key(&dict_key.term_id) {
+                flags |= DICT_FLAG_HAS_ROLLUP;
+            }
+            Ok(encode_dict_entry(flags, term_postings))
         };
         self.dictionary_tree.flush(
             device,
@@ -623,6 +834,16 @@ impl TermIndex {
                 StoredTerm::Relation(term) => index.relations.insert(term_id, term).map(|_| ()),
             };
         }
+        let nodes: Vec<(u64, u64)> = index.table.iter().filter_map(|(term_id, term)| Some((*term_id, term.node.as_ref()?.parent))).collect();
+        for (term_id, parent) in nodes {
+            if parent != 0 && index.table.get(&parent).is_none_or(|term| term.node.is_none() || parent >= term_id) {
+                return Err(IndexError::CorruptTermRecord("a hierarchy node's parent is not an earlier node"));
+            }
+            let ancestors: Vec<u64> = index.path_to_root(parent).collect();
+            for ancestor in ancestors {
+                *index.descendants.entry(ancestor).or_default() += 1;
+            }
+        }
         index.postings_tree = PersistedPostings::load(device, postings)?;
         let mut tree_held: BTreeMap<u64, RoaringTreemap> = BTreeMap::new();
         for (key, image) in index.postings_tree.images() {
@@ -636,6 +857,15 @@ impl TermIndex {
                 TERM_KIND_RELATION => index.relations.get(&dict_key.term_id).is_some_and(|term| {
                     DictKey::relation(term.predicate, term.target, dict_key.term_id) == dict_key
                 }),
+                TERM_KIND_ROLLUP => {
+                    let node = dict_key.parent;
+                    let is_node = index.table.get(&node).is_some_and(|term| term.node.is_some() && term.key.raw() == dict_key.key);
+                    if is_node {
+                        index.rollups.insert(node, dict_key.term_id);
+                        index.rollup_nodes.insert(dict_key.term_id, (TagId::new(dict_key.key), node));
+                    }
+                    is_node && dict_key.term_id < index.next_term_id
+                }
                 _ => index.table.contains_key(&dict_key.term_id),
             };
             if !known {
@@ -679,13 +909,13 @@ fn region_is_blank<D: BlockDevice>(device: &D, offset: u64) -> Result<bool, Inde
 
 /// A term's `DictEntry`: its postings inline, or the `INLINE` flag clear
 /// when they are in the postings tree.
-fn encode_dict_entry(exact: bool, postings: &TermPostings) -> Vec<u8> {
+fn encode_dict_entry(flags: u8, postings: &TermPostings) -> Vec<u8> {
     let mut entry = DictEntry {
         cardinality: postings.objects.len(),
         // TODO(INDEX17): the LSN of the last change, which reclamation reads.
         last_modify_lsn: 0,
         generation: postings.generation,
-        flags: if exact { DICT_FLAG_EXACT } else { 0 },
+        flags,
         ..DictEntry::default()
     };
     if postings.inline {
@@ -718,13 +948,18 @@ fn decode_dict_entry(bytes: &[u8]) -> Result<(TermPostings, u64), IndexError> {
     Ok((TermPostings { objects, generation: entry.generation, inline }, entry.cardinality))
 }
 
-/// The head, then the value's INDEX-DESIGN§1.1 encoding padded to 8 bytes.
+/// The head, then the value's INDEX-DESIGN§1.1 encoding padded to 8 bytes; a hierarchy
+/// node's parent, then its component's encoding.
 fn encode_term_record(term: &AttrTerm) -> Result<Vec<u8>, IndexError> {
-    let head = TermRecordHead { kind: TERM_KIND_ATTR, flags: 0, _pad: 0, key: term.key.raw() };
+    let flags = if term.node.is_some() { TERM_FLAG_PATH_NODE } else { 0 };
+    let head = TermRecordHead { kind: TERM_KIND_ATTR, flags, _pad: 0, key: term.key.raw() };
     let mut writer = CborWriter::new();
-    term.value.encode(&mut writer)?;
+    term.dictionary_value().encode(&mut writer)?;
     // TODO(BLOB1): values over 96 bytes go out of line (TERM_FLAG_OUT_OF_LINE).
     let mut bytes = bytemuck::bytes_of(&head).to_vec();
+    if let Some(node) = &term.node {
+        bytes.extend_from_slice(&node.parent.to_le_bytes());
+    }
     bytes.extend_from_slice(&writer.into_bytes());
     bytes.resize(bytes.len().next_multiple_of(8), 0);
     Ok(bytes)
@@ -753,7 +988,17 @@ fn decode_term_record(bytes: &[u8]) -> Result<StoredTerm, IndexError> {
     match (head.kind, head.flags) {
         (TERM_KIND_ATTR, 0) => {
             let value = Value::decode(&mut CborReader::new(body))?;
-            Ok(StoredTerm::Attr(AttrTerm { key: TagId::new(head.key), value }))
+            Ok(StoredTerm::Attr(AttrTerm { key: TagId::new(head.key), value, node: None }))
+        }
+        (TERM_KIND_ATTR, TERM_FLAG_PATH_NODE) if body.len() > 8 => {
+            let parent = u64::from_le_bytes(body[..8].try_into().expect("8 bytes"));
+            let component = Value::decode(&mut CborReader::new(&body[8..]))?;
+            if !matches!(component, Value::Text(_)) {
+                return Err(IndexError::CorruptTermRecord("a hierarchy node's component is not a text"));
+            }
+            // The full path is rebuilt once the key's separator is known (`set_hierarchies`).
+            let node = PathNode { parent, component: component.clone() };
+            Ok(StoredTerm::Attr(AttrTerm { key: TagId::new(head.key), value: component, node: Some(node) }))
         }
         (TERM_KIND_RELATION, 0) if body.len() == 8 => Ok(StoredTerm::Relation(RelationTerm {
             predicate: TagId::new(head.key),
@@ -781,9 +1026,13 @@ mod tests {
         FileBlockDevice::open(&dir.path().join("terms.img"), 2 << 20).unwrap()
     }
 
+    /// Assert `(key, value)` on object `local`, its roll-ups too, as the engine does.
     fn set(index: &mut TermIndex, key: TagId, value: Value, local: u64) -> u64 {
         let term_id = index.intern(key, &value).unwrap();
         index.add_posting(term_id, object(local)).unwrap();
+        for rollup in index.rollups_covering(term_id) {
+            index.add_posting(rollup, object(local)).unwrap();
+        }
         term_id
     }
 
@@ -811,8 +1060,13 @@ mod tests {
         assert_eq!(bytes[24], 10);
         assert_eq!(bytes[32], 11);
 
-        let record = encode_term_record(&AttrTerm { key: KEY, value: Value::Int(42) }).unwrap();
+        let record = encode_term_record(&AttrTerm { key: KEY, value: Value::Int(42), node: None }).unwrap();
         assert_eq!(record, [1, 0, 0, 0, 7, 0, 0, 0, 0x82, 0x01, 0x18, 0x2a, 0, 0, 0, 0]);
+        let node = PathNode { parent: 0x1_0000_0002, component: Value::Text("a".into()) };
+        let record = encode_term_record(&AttrTerm { key: KEY, value: Value::Text("/a".into()), node: Some(node) }).unwrap();
+        // Head with TERM_FLAG_PATH_NODE, the parent, then the component's encoding.
+        assert_eq!(record[..16], [1, TERM_FLAG_PATH_NODE, 0, 0, 7, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0]);
+        assert_eq!(record.len() % 8, 0);
     }
 
     #[test]
@@ -1012,6 +1266,89 @@ mod tests {
 
     fn load(device: &FileBlockDevice, next_term_id: u64) -> Result<TermIndex, IndexError> {
         TermIndex::load_from_regions(device, 0, TABLE_OFFSET, area(), next_term_id)
+    }
+
+    fn paths() -> TermIndex {
+        let mut index = TermIndex::new();
+        index.set_hierarchies(BTreeMap::from([(KEY, '/')]));
+        index
+    }
+
+    /// The node `path` names, walked component by component.
+    fn node(index: &TermIndex, path: &str) -> u64 {
+        index.term_id_of(KEY, &Value::Text(path.into())).unwrap()
+    }
+
+    fn components(index: &TermIndex, parent: u64) -> Vec<String> {
+        index.children(KEY, parent).into_iter().map(|(_, component)| component.as_text().unwrap().to_owned()).collect()
+    }
+
+    #[test]
+    fn a_hundred_thousand_paths_under_a_shared_prefix_store_each_shared_component_once() {
+        let mut index = paths();
+        for local in 0..100_000 {
+            set(&mut index, KEY, Value::Text(format!("/data/set/file-{local}")), local);
+        }
+        assert_eq!(index.term_count(), 100_003, "\"\", data and set once, then one leaf per path");
+        assert_eq!(components(&index, 0), [""]);
+        assert_eq!(components(&index, node(&index, "")), ["data"]);
+        assert_eq!(components(&index, node(&index, "/data")), ["set"]);
+        let set_node = node(&index, "/data/set");
+        assert_eq!(index.children(KEY, set_node).len(), 100_000, "one level, one dictionary range");
+        let leaf = node(&index, "/data/set/file-7");
+        assert_eq!(index.term(leaf), Some((KEY, &Value::Text("/data/set/file-7".into()))));
+        assert_eq!(locals(index.lookup(KEY, &Value::Text("/data/set/file-7".into()))), [7]);
+
+        // Every node above the leaves has a roll-up; the subtree query reads one posting list.
+        assert!(index.rollup_of(set_node).is_some());
+        assert_eq!(index.rollups_covering(leaf).len(), 3);
+        let subtree = index.subtree_postings(node(&index, "/data"));
+        assert_eq!(subtree.len(), 1);
+        assert_eq!(subtree[0].len(), 100_000, "the roll-up was built from the postings below it");
+    }
+
+    #[test]
+    fn a_subtree_query_reads_at_most_the_threshold_below_each_roll_up() {
+        let mut index = paths();
+        // Ten groups of twenty files: each group below the threshold, `/d` above it.
+        for group in 0..10 {
+            for file in 0..20 {
+                set(&mut index, KEY, Value::Text(format!("/d/g{group}/f{file}")), group * 20 + file);
+            }
+        }
+        let group = node(&index, "/d/g3");
+        assert_eq!(index.rollup_of(group), None);
+        assert_eq!(index.subtree_postings(group).len(), 21, "the group and its twenty files");
+        let d = node(&index, "/d");
+        assert!(index.rollup_of(d).is_some());
+        let subtree = index.subtree_postings(d);
+        assert!(subtree.len() as u64 <= ROLLUP_THRESHOLD);
+        assert_eq!(subtree.into_iter().fold(RoaringTreemap::new(), |union, objects| union | objects).len(), 200);
+    }
+
+    #[test]
+    fn hierarchy_nodes_and_roll_ups_round_trip_and_values_split_at_every_separator() {
+        let dir = TempDir::new().unwrap();
+        let device = device(&dir);
+        let mut index = paths();
+        for local in 0..70 {
+            set(&mut index, KEY, Value::Text(format!("/r/x{local}")), local);
+        }
+        let relative = set(&mut index, KEY, Value::Text("r/x1".into()), 100);
+        let doubled = set(&mut index, KEY, Value::Text("/r//x1/".into()), 101);
+        assert_ne!(relative, node(&index, "/r/x1"), "a leading separator is a component");
+        assert_eq!(index.term(doubled).unwrap().1, &Value::Text("/r//x1/".into()), "read back byte for byte");
+        index.flush_to_regions(&device, 0, TABLE_OFFSET, area()).unwrap();
+
+        let mut back = load(&device, index.next_term_id()).unwrap();
+        back.set_hierarchies(BTreeMap::from([(KEY, '/')]));
+        assert_eq!(back, index);
+        assert_eq!(back.term(doubled), index.term(doubled));
+        let r = node(&back, "/r");
+        assert_eq!(back.rollup_of(r), index.rollup_of(r));
+        assert_eq!(components(&back, r).len(), 71, "x0..x69 and the empty component of //");
+        let mut more = back.clone();
+        assert_eq!(more.intern(KEY, &Value::Text("/r/x5".into())).unwrap(), node(&index, "/r/x5"));
     }
 
     #[test]

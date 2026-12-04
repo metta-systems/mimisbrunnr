@@ -241,6 +241,10 @@ impl Engine {
             return Ok(false);
         }
         self.terms.add_posting(term_id, oid)?;
+        // The roll-ups above a hierarchy node are derived terms (INDEX-DESIGN§2.4).
+        for rollup in self.terms.rollups_covering(term_id) {
+            self.terms.add_posting(rollup, oid)?;
+        }
         Ok(true)
     }
 
@@ -250,6 +254,17 @@ impl Engine {
         if removed {
             self.terms.remove_posting(term_id, oid);
             self.leave_collection(oid, term_id);
+            // A roll-up stays while another of the object's terms lies under it.
+            let kept: std::collections::BTreeSet<u64> = self
+                .forward_index
+                .entry(oid)
+                .map(|entry| entry.terms.iter().flat_map(|term| self.terms.rollups_covering(*term)).collect())
+                .unwrap_or_default();
+            for rollup in self.terms.rollups_covering(term_id) {
+                if !kept.contains(&rollup) {
+                    self.terms.remove_posting(rollup, oid);
+                }
+            }
         }
         removed
     }
@@ -373,12 +388,22 @@ impl Engine {
         }
         for term_id in terms {
             self.terms.remove_posting(term_id, oid);
+            for rollup in self.terms.rollups_covering(term_id) {
+                self.terms.remove_posting(rollup, oid);
+            }
         }
     }
 
     /// Rebuild the closure tables from the ontology's rules.
     pub fn refresh_closures(&mut self) {
         self.closures = ClosureTables::build(&self.ontology.dag);
+        let hierarchies = self
+            .ontology
+            .tags
+            .iter()
+            .filter_map(|(tag, def)| Some((*tag, def.key_options.hierarchy_sep?)))
+            .collect();
+        self.terms.set_hierarchies(hierarchies);
     }
 
     /// Settle replayed ontology records and, when that rebuilt the ontology,
