@@ -1311,7 +1311,7 @@ are the application's.
 
 ### 12.5 Import
 
-Ingesting a Unix tree: walk directory, create objects (dedup by content hash, METADATA-D6), set each object's `unix-path` and mode, uid and gid, and auto-tag with the unix-interop module's path conventions (`lang = rust`, `type = source`):
+Ingesting a Unix tree: walk directory, create objects (dedup by content hash, METADATA-D6), set each object's `unix-path` and mode, uid and gid, and auto-tag with the unix-interop module's path conventions (`language = rust`, `origin = source`, `role = test`):
 
 ```
 mimir project import ./vesper-checkout --project vesper --auto-tag
