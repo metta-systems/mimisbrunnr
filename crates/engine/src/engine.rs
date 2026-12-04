@@ -397,13 +397,8 @@ impl Engine {
     /// Rebuild the closure tables from the ontology's rules.
     pub fn refresh_closures(&mut self) {
         self.closures = ClosureTables::build(&self.ontology.dag);
-        let hierarchies = self
-            .ontology
-            .tags
-            .iter()
-            .filter_map(|(tag, def)| Some((*tag, def.key_options.hierarchy_sep?)))
-            .collect();
-        self.terms.set_hierarchies(hierarchies);
+        let key_options = self.ontology.tags.iter().map(|(tag, def)| (*tag, def.key_options)).collect();
+        self.terms.set_key_options(&key_options);
     }
 
     /// Settle replayed ontology records and, when that rebuilt the ontology,

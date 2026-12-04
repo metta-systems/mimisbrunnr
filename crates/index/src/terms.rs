@@ -15,7 +15,7 @@ use {
         region::{FieldKind, Region, RegionKey, RegionParams},
     },
     mimisbrunnr_types::{
-        ObjectId, TagId, Value,
+        KeyOptions, ObjectId, TagId, Value,
         cbor::{CborReader, CborWriter},
     },
     roaring::RoaringTreemap,
@@ -137,6 +137,24 @@ impl DictKey {
     fn rollup(key: TagId, node: u64, term_id: u64) -> Self {
         Self { kind: TERM_KIND_ROLLUP, key: key.raw(), parent: node, value: NormalisedValue::default(), term_id, snapshot: 0 }
     }
+
+    /// The n-gram term of `gram` (its bytes, zero-padded) on `key`.
+    fn ngram(key: TagId, gram: NormalisedValue, term_id: u64) -> Self {
+        Self { kind: TERM_KIND_NGRAM, key: key.raw(), parent: 0, value: gram, term_id, snapshot: 0 }
+    }
+}
+
+/// `gram` (at most 14 bytes) zero-padded to a dictionary value.
+fn gram_value(gram: &[u8]) -> NormalisedValue {
+    let mut value = NormalisedValue::default();
+    value.0[..gram.len()].copy_from_slice(gram);
+    value
+}
+
+/// The distinct `length`-byte windows of `text`, in order of first appearance.
+fn grams(text: &str, length: u8) -> Vec<&[u8]> {
+    let mut seen = std::collections::BTreeSet::new();
+    text.as_bytes().windows(usize::from(length)).filter(|gram| seen.insert(*gram)).collect()
 }
 
 impl RegionKey for DictKey {
@@ -195,7 +213,12 @@ impl Default for TermPostings {
 
 impl TermPostings {
     fn add(&mut self, object: ObjectId) -> bool {
-        let added = self.objects.insert(object.to_u64());
+        self.add_id(object.to_u64())
+    }
+
+    /// Add a member by raw id: an `ObjectId`, or a `TermId` in a term set.
+    fn add_id(&mut self, id: u64) -> bool {
+        let added = self.objects.insert(id);
         if added {
             self.generation = self.generation.wrapping_add(1);
             if self.objects.len() > INLINE_POSTINGS_MAX as u64 {
@@ -206,7 +229,11 @@ impl TermPostings {
     }
 
     fn remove(&mut self, object: ObjectId) -> bool {
-        let removed = self.objects.remove(object.to_u64());
+        self.remove_id(object.to_u64())
+    }
+
+    fn remove_id(&mut self, id: u64) -> bool {
+        let removed = self.objects.remove(id);
         if removed {
             self.generation = self.generation.wrapping_add(1);
             if self.objects.len() <= DEMOTE_AT {
@@ -279,6 +306,10 @@ pub struct TermIndex {
     rollup_nodes: BTreeMap<u64, (TagId, u64)>,
     /// Hierarchy node → distinct node terms below it.
     descendants: BTreeMap<u64, u64>,
+    /// The gram length of each n-grammed key, from the ontology.
+    ngrams: BTreeMap<TagId, u8>,
+    /// N-gram term → its key and gram.
+    gram_terms: BTreeMap<u64, (TagId, NormalisedValue)>,
 }
 
 impl Default for TermIndex {
@@ -302,6 +333,8 @@ impl TermIndex {
             rollups: BTreeMap::new(),
             rollup_nodes: BTreeMap::new(),
             descendants: BTreeMap::new(),
+            ngrams: BTreeMap::new(),
+            gram_terms: BTreeMap::new(),
         }
     }
 
@@ -401,9 +434,15 @@ impl TermIndex {
         }
     }
 
-    /// Take each hierarchical key's separator from the ontology, and give every node
-    /// its full path back (record loads leave a node holding its component only).
-    pub fn set_hierarchies(&mut self, hierarchies: BTreeMap<TagId, char>) {
+    /// Take the attribute key options from the ontology: each hierarchical key's
+    /// separator, after which every node gets its full path back (record loads leave a
+    /// node holding its component only), and each n-grammed key's gram length.
+    pub fn set_key_options(&mut self, options: &BTreeMap<TagId, KeyOptions>) {
+        self.ngrams = options.iter().filter(|(_, key)| key.ngram > 0).map(|(tag, key)| (*tag, key.ngram)).collect();
+        self.set_hierarchies(options.iter().filter_map(|(tag, key)| Some((*tag, key.hierarchy_sep?))).collect());
+    }
+
+    fn set_hierarchies(&mut self, hierarchies: BTreeMap<TagId, char>) {
         let mut paths: BTreeMap<u64, String> = BTreeMap::new();
         // A parent is interned before its children, so its path is known first.
         for (term_id, term) in &mut self.table {
@@ -470,6 +509,69 @@ impl TermIndex {
         })
     }
 
+    /// Add attribute term `term_id` to the postings of each gram of `text` when `key` is
+    /// n-grammed (INDEX-DESIGN§4.2); grams are byte windows of the UTF-8 text.
+    fn post_grams(&mut self, key: TagId, term_id: u64, text: &Value) {
+        let (Some(&length), Value::Text(text)) = (self.ngrams.get(&key), text) else {
+            return;
+        };
+        for gram in grams(text, length) {
+            let value = gram_value(gram);
+            let gram_term = match self.gram_term(key, value) {
+                Some(gram_term) => gram_term,
+                None => {
+                    let gram_term = self.next_term_id;
+                    self.next_term_id += 1;
+                    self.dictionary.insert(DictKey::ngram(key, value, gram_term), TermPostings::default());
+                    self.gram_terms.insert(gram_term, (key, value));
+                    gram_term
+                }
+            };
+            self.change_postings(DictKey::ngram(key, value, gram_term), |postings| postings.add_id(term_id));
+        }
+    }
+
+    /// The n-gram term of `gram` on `key`, if interned.
+    fn gram_term(&self, key: TagId, gram: NormalisedValue) -> Option<u64> {
+        self.dictionary.range(DictKey::ngram(key, gram, 0)..=DictKey::ngram(key, gram, u64::MAX)).next().map(|(dict_key, _)| dict_key.term_id)
+    }
+
+    /// Take attribute term `term_id` out of every gram of its value, as reclaiming it does
+    /// (INDEX-DESIGN§4.2). TODO(INDEX17): called by the reclamation scan.
+    pub fn remove_from_grams(&mut self, term_id: u64) {
+        let Some(term) = self.table.get(&term_id) else { return };
+        let (Some(&length), Value::Text(text)) = (self.ngrams.get(&term.key), term.dictionary_value()) else {
+            return;
+        };
+        let key = term.key;
+        let values: Vec<NormalisedValue> = grams(text, length).into_iter().map(gram_value).collect();
+        for value in values {
+            if let Some(gram_term) = self.gram_term(key, value) {
+                self.change_postings(DictKey::ngram(key, value, gram_term), |postings| postings.remove_id(term_id));
+            }
+        }
+    }
+
+    /// The value terms of n-grammed `key` holding every gram of `pattern` — candidates
+    /// for `Contains(pattern)`, each to be confirmed against its full value (INDEX-DESIGN§4.2).
+    /// `None` when `key` has no n-grams or `pattern` is shorter than a gram.
+    pub fn gram_candidates(&self, key: TagId, pattern: &str) -> Option<RoaringTreemap> {
+        let length = *self.ngrams.get(&key)?;
+        let mut candidates: Option<RoaringTreemap> = None;
+        for gram in grams(pattern, length) {
+            let terms = self
+                .gram_term(key, gram_value(gram))
+                .and_then(|gram_term| self.dictionary.get(&DictKey::ngram(key, gram_value(gram), gram_term)))
+                .map(|postings| postings.objects.clone())
+                .unwrap_or_default();
+            candidates = Some(match candidates {
+                Some(found) => found & terms,
+                None => terms,
+            });
+        }
+        candidates
+    }
+
     /// The roll-up term of hierarchy node `node`, if it has one.
     pub fn rollup_of(&self, node: u64) -> Option<u64> {
         self.rollups.get(&node).copied()
@@ -483,6 +585,7 @@ impl TermIndex {
         let component = Value::Text(component.to_owned());
         let dict_key = DictKey::attr(key, parent, NormalisedValue::of(&component).0, term_id);
         self.dictionary.insert(dict_key, TermPostings::default());
+        self.post_grams(key, term_id, &component);
         self.table.insert(term_id, AttrTerm { key, value: Value::Text(path), node: Some(PathNode { parent, component }) });
         self.dictionary_tree.touch(dict_key);
         self.table_tree.touch(term_id);
@@ -554,6 +657,7 @@ impl TermIndex {
         let (normalised, _) = NormalisedValue::of(&value);
         let dict_key = DictKey::attr(key, 0, normalised, term_id);
         self.dictionary.insert(dict_key, TermPostings::default());
+        self.post_grams(key, term_id, &value);
         self.table.insert(term_id, AttrTerm { key, value, node: None });
         self.dictionary_tree.touch(dict_key);
         self.table_tree.touch(term_id);
@@ -573,7 +677,11 @@ impl TermIndex {
         match (self.table.get(&term_id), self.relations.get(&term_id)) {
             (Some(term), _) => Some(DictKey::attr(term.key, term.parent(), NormalisedValue::of(term.dictionary_value()).0, term_id)),
             (None, Some(term)) => Some(DictKey::relation(term.predicate, term.target, term_id)),
-            (None, None) => self.rollup_nodes.get(&term_id).map(|(key, node)| DictKey::rollup(*key, *node, term_id)),
+            (None, None) => self
+                .rollup_nodes
+                .get(&term_id)
+                .map(|(key, node)| DictKey::rollup(*key, *node, term_id))
+                .or_else(|| self.gram_terms.get(&term_id).map(|(key, gram)| DictKey::ngram(*key, *gram, term_id))),
         }
     }
 
@@ -779,6 +887,9 @@ impl TermIndex {
             if rollups.contains_key(&dict_key.term_id) {
                 flags |= DICT_FLAG_HAS_ROLLUP;
             }
+            if dict_key.kind == TERM_KIND_NGRAM {
+                flags |= DICT_FLAG_TERM_SET;
+            }
             Ok(encode_dict_entry(flags, term_postings))
         };
         self.dictionary_tree.flush(
@@ -857,6 +968,10 @@ impl TermIndex {
                 TERM_KIND_RELATION => index.relations.get(&dict_key.term_id).is_some_and(|term| {
                     DictKey::relation(term.predicate, term.target, dict_key.term_id) == dict_key
                 }),
+                TERM_KIND_NGRAM => {
+                    index.gram_terms.insert(dict_key.term_id, (TagId::new(dict_key.key), dict_key.value));
+                    dict_key.term_id < index.next_term_id
+                }
                 TERM_KIND_ROLLUP => {
                     let node = dict_key.parent;
                     let is_node = index.table.get(&node).is_some_and(|term| term.node.is_some() && term.key.raw() == dict_key.key);
@@ -1266,6 +1381,65 @@ mod tests {
 
     fn load(device: &FileBlockDevice, next_term_id: u64) -> Result<TermIndex, IndexError> {
         TermIndex::load_from_regions(device, 0, TABLE_OFFSET, area(), next_term_id)
+    }
+
+    fn grammed(hierarchy_sep: Option<char>) -> TermIndex {
+        let mut index = TermIndex::new();
+        index.set_key_options(&BTreeMap::from([(KEY, KeyOptions { hierarchy_sep, ngram: 3, single: false })]));
+        index
+    }
+
+    /// Whether any n-gram entry changed since the last flush.
+    fn grams_dirty(index: &TermIndex) -> bool {
+        index.dictionary_tree.dirty().iter().any(|dict_key| dict_key.kind == TERM_KIND_NGRAM)
+    }
+
+    #[test]
+    fn a_thousand_objects_with_one_name_touch_the_grams_once() {
+        let dir = TempDir::new().unwrap();
+        let device = device(&dir);
+        let mut index = grammed(None);
+        let name = Value::Text("aphex twin".into());
+        let term_id = set(&mut index, KEY, name.clone(), 0);
+        assert!(grams_dirty(&index), "interning the value posts its grams");
+        index.flush_to_regions(&device, 0, TABLE_OFFSET, area()).unwrap();
+        for local in 1..1_000 {
+            assert_eq!(set(&mut index, KEY, name.clone(), local), term_id);
+        }
+        assert!(!grams_dirty(&index), "object writes never touch n-gram postings");
+        assert_eq!(index.gram_candidates(KEY, "x tw").unwrap().iter().collect::<Vec<_>>(), [term_id]);
+        assert_eq!(index.gram_candidates(KEY, "tw"), None, "shorter than a gram");
+        assert!(index.gram_candidates(KEY, "zzz").unwrap().is_empty());
+        assert_eq!(index.gram_candidates(TagId::new(8), "aph"), None, "no n-grams on that key");
+    }
+
+    #[test]
+    fn a_reclaimed_value_leaves_every_gram_and_grams_round_trip() {
+        let dir = TempDir::new().unwrap();
+        let device = device(&dir);
+        let mut index = grammed(None);
+        let twin = set(&mut index, KEY, Value::Text("aphex twin".into()), 1);
+        let twins = set(&mut index, KEY, Value::Text("twin peaks".into()), 2);
+        assert_eq!(index.gram_candidates(KEY, "twin").unwrap().iter().collect::<Vec<_>>(), [twin, twins]);
+        index.remove_from_grams(twin);
+        assert_eq!(index.gram_candidates(KEY, "twin").unwrap().iter().collect::<Vec<_>>(), [twins]);
+        assert!(index.gram_candidates(KEY, "aphex").unwrap().is_empty(), "gone from every gram");
+        index.flush_to_regions(&device, 0, TABLE_OFFSET, area()).unwrap();
+
+        let mut back = load(&device, index.next_term_id()).unwrap();
+        back.set_key_options(&BTreeMap::from([(KEY, KeyOptions { hierarchy_sep: None, ngram: 3, single: false })]));
+        assert_eq!(back, index);
+        assert_eq!(back.gram_candidates(KEY, "peak").unwrap().iter().collect::<Vec<_>>(), [twins]);
+    }
+
+    #[test]
+    fn a_hierarchical_keys_grams_are_of_its_components() {
+        let mut index = grammed(Some('/'));
+        let leaf = set(&mut index, KEY, Value::Text("/usr/lib/libfoo.so".into()), 1);
+        assert_eq!(index.gram_candidates(KEY, "libf").unwrap().iter().collect::<Vec<_>>(), [leaf]);
+        let lib = node(&index, "/usr/lib");
+        assert_eq!(index.gram_candidates(KEY, "lib").unwrap().iter().collect::<Vec<_>>(), [lib, leaf]);
+        assert!(index.gram_candidates(KEY, "r/l").unwrap().is_empty(), "no gram spans a separator");
     }
 
     fn paths() -> TermIndex {

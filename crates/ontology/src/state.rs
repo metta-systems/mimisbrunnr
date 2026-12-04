@@ -177,6 +177,10 @@ impl OntologyState {
         {
             return Err(OntologyError::KeyOptionOnLabel(def.name.clone()));
         }
+        // A gram is held whole in the dictionary's 14 exact bytes (INDEX-DESIGN§4.1).
+        if let Some(def) = module.tags.iter().find(|def| def.key_options.ngram > 14) {
+            return Err(OntologyError::NgramTooLong(def.name.clone()));
+        }
         // TODO(ONTOLOGY14): the compiled module's digest.
         let digest = *blake3::hash(module.to_toml()?.as_bytes()).as_bytes();
 
@@ -1774,6 +1778,9 @@ collection = "ranked"
         favourite.key_options.single = true;
         let err = state.install(module("labels", vec![favourite], &[])).unwrap_err();
         assert!(matches!(err, OntologyError::KeyOptionOnLabel(name) if name == "favourite"));
+        let long_grams = FLAVOURS_SOURCE.replace("ngram = 3", "ngram = 15");
+        let err = state.install(OntologyModule::from_toml(&long_grams).unwrap()).unwrap_err();
+        assert!(matches!(err, OntologyError::NgramTooLong(name) if name == "title"));
 
         let mutex = "[module]\nid = \"m\"\nversion = \"1\"\nname = \"m\"\n\n[[relations]]\nfrom = \"active\"\nkind = \"mutually-exclusive\"\nto = \"discontinued\"\n";
         assert!(matches!(OntologyModule::from_toml(mutex), Err(OntologyError::MutuallyExclusive { .. })));

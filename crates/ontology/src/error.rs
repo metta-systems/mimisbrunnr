@@ -74,6 +74,10 @@ pub enum OntologyError {
     #[error("label `{0}` declares an attribute key option")]
     KeyOptionOnLabel(String),
 
+    /// N-grams are at most 14 bytes long.
+    #[error("key `{0}` declares n-grams longer than 14 bytes")]
+    NgramTooLong(String),
+
     /// A rule may not derive a value of a single-valued key (ONTOLOGY-DESIGN "Rules and
     /// constraints").
     #[error("rule from `{from}` derives a value of single-valued key `{key}`")]
