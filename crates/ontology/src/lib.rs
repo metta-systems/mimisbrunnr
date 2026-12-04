@@ -27,10 +27,10 @@ pub use compiled::{COMPILED_MODULE_VERSION, CompiledModule};
 pub use error::{BlockedChange, OntologyError, StorageAxis};
 pub use implication_dag::ImplicationDag;
 pub use materializer::Materializer;
-pub use module::{InstallResult, OntologyModule, RuleTarget, ValueRuleSource};
+pub use module::{ConstraintViolation, InstallResult, OntologyModule, RuleTarget, ValueRuleSource};
 pub use value_rules::{
-    Derives, GRANULARITY_DAY, GRANULARITY_HOUR, GRANULARITY_MONTH, GRANULARITY_POW2_BASE, GRANULARITY_WEEK,
-    GRANULARITY_YEAR, ValueRule, bucket,
+    GRANULARITY_DAY, GRANULARITY_HOUR, GRANULARITY_MONTH, GRANULARITY_POW2_BASE, GRANULARITY_WEEK,
+    GRANULARITY_YEAR, Term, ValueRule, bucket,
 };
 pub use state::{DEFAULT_INSTALLER, LOCAL_MODULE_ID, ModuleRecord, OntologyState, RecordChange, module_tag_uid, module_uid};
 

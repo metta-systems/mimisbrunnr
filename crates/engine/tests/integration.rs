@@ -2801,3 +2801,126 @@ fn removing_a_module_withdraws_what_its_rules_derived_before_and_after_reopen() 
     assert!(!de.engine.ontology.installed_modules.contains_key("listening"));
     expect(&de.engine);
 }
+
+// ----------------------------------------------------------------------
+// Constraints (ONTOLOGY-DESIGN "Rules and constraints")
+// ----------------------------------------------------------------------
+
+const BUILDS_V1: &str = r#"
+[module]
+id = "builds"
+version = "1.0.0"
+name = "Builds"
+
+[[tags]]
+name = "flac"
+
+[[tags]]
+name = "audio"
+
+[[tags]]
+name = "lossless"
+
+[[tags]]
+name = "profile"
+kind = "attribute"
+
+[[tags]]
+name = "origin"
+kind = "attribute"
+
+[[rules]]
+kind = "implies"
+from = "flac"
+to = "audio"
+"#;
+
+const BUILDS_CONSTRAINTS: &str = r#"
+[[constraints]]
+kind = "requires"
+tag = "lossless"
+needs = "audio"
+
+[[constraints]]
+kind = "requires"
+tag = "profile"
+needs = { key = "origin", value = "generated" }
+"#;
+
+fn builds_v2() -> String {
+    format!("{}{BUILDS_CONSTRAINTS}", BUILDS_V1.replace("version = \"1.0.0\"", "version = \"2.0.0\""))
+}
+
+fn builds_engine<const N: usize>(names: [&str; N]) -> (Engine, [TagId; N]) {
+    let mut engine = Engine::new(1);
+    engine.install_ontology_module(parse(&builds_v2()).unwrap()).unwrap();
+    let ids = names.map(|name| engine.resolve_tag_name(name).unwrap());
+    (engine, ids)
+}
+
+#[test]
+fn a_local_write_violating_requires_fails_and_changes_nothing() {
+    let (mut engine, [flac, lossless, profile, origin]) = builds_engine(["flac", "lossless", "profile", "origin"]);
+    let plain = engine.create_object();
+    let err = engine.add_tag(plain, lossless).unwrap_err();
+    assert!(matches!(&err, EngineError::Requires { tag, needs, .. } if tag == "builds:lossless" && needs == "builds:audio"), "{err}");
+    assert!(engine.forward_index.entry_of(plain).is_none_or(|entry| entry.tags.is_empty()));
+    assert!(!engine.terms.has(lossless, plain));
+
+    let audio = engine.create_object();
+    engine.add_tag(audio, flac).unwrap();
+    engine.add_tag(audio, lossless).unwrap();
+    assert!(matches!(engine.remove_tag(audio, flac), Err(EngineError::Requires { .. })), "losing what it needs violates too");
+    assert!(engine.terms.has(flac, audio));
+
+    let release = Value::Text("release".into());
+    let source = engine.create_object();
+    engine.set_attr(source, origin, Value::Text("source".into())).unwrap();
+    assert!(matches!(engine.set_attr(source, profile, release.clone()), Err(EngineError::Requires { .. })));
+    assert!(engine.terms.id_of(profile, &release).is_none_or(|term| !engine.terms.members_of(term).is_some_and(|members| members.contains(source.to_u64()))));
+    let generated = engine.create_object();
+    engine.set_attr(generated, origin, Value::Text("generated".into())).unwrap();
+    engine.set_attr(generated, profile, release).unwrap();
+    assert!(engine.constraint_violations().unwrap().is_empty());
+}
+
+#[test]
+fn an_applied_batch_violating_requires_is_accepted_and_reported_until_a_later_batch_satisfies_it() {
+    let (mut engine, [flac, lossless]) = builds_engine(["flac", "lossless"]);
+    let oid = ObjectId::from_parts(2, 7);
+    let mut lsn = 0;
+    let mut apply = |engine: &mut Engine, op: OpKind| {
+        lsn += 1;
+        let (kind, payload) = project_op(&op).encode().unwrap();
+        replay_wal_op(engine, kind, &payload, lsn).unwrap();
+    };
+    apply(&mut engine, OpKind::CreateObject { oid });
+    apply(&mut engine, OpKind::AddTag { oid, tag: lossless });
+    let violations = engine.constraint_violations().unwrap();
+    assert_eq!(violations.len(), 1);
+    assert_eq!((engine.term_name(&violations[0].tag).as_str(), violations[0].objects.as_slice()), ("builds:lossless", [oid].as_slice()));
+    apply(&mut engine, OpKind::AddTag { oid, tag: flac });
+    assert!(engine.constraint_violations().unwrap().is_empty(), "the second batch makes it audio");
+}
+
+#[test]
+fn installing_a_constraint_reports_existing_violators_without_changing_them() {
+    let mut engine = Engine::new(1);
+    engine.install_ontology_module(parse(BUILDS_V1).unwrap()).unwrap();
+    let tag = |engine: &Engine, name: &str| engine.resolve_tag_name(name).unwrap();
+    let (flac, lossless) = (tag(&engine, "flac"), tag(&engine, "lossless"));
+    let violators: Vec<ObjectId> = (0..2).map(|_| engine.create_object()).collect();
+    for oid in &violators {
+        engine.add_tag(*oid, lossless).unwrap();
+    }
+    let audio = engine.create_object();
+    engine.add_tag(audio, flac).unwrap();
+    engine.add_tag(audio, lossless).unwrap();
+
+    let result = engine.upgrade_ontology_module(parse(&builds_v2()).unwrap()).unwrap();
+    assert_eq!(result.violations.len(), 1, "{:?}", result.violations);
+    assert_eq!(result.violations[0].objects, violators);
+    for oid in &violators {
+        assert!(engine.terms.has(lossless, *oid), "reported, not changed");
+    }
+}

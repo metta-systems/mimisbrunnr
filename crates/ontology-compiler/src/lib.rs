@@ -98,7 +98,7 @@ fn granularity_code(name: &str) -> Result<u64, OntologyError> {
 #[derive(Debug, Deserialize)]
 struct SourceConstraint {
     kind: String,
-    tag: Option<String>,
+    tag: Option<RuleTarget>,
     needs: Option<RuleTarget>,
 }
 
@@ -190,13 +190,13 @@ fn parse_source(source: &str) -> Result<Parsed, OntologyError> {
         }
     }
     for constraint in parsed.constraints {
-        match (constraint.kind.as_str(), constraint.needs) {
-            ("requires", Some(RuleTarget::Tag(needs))) => {
-                relations.push((constraint.tag.ok_or_else(|| missing("requires", "tag"))?, TagRelation::Requires, needs));
-            }
-            ("requires", None) => return Err(missing("requires", "needs")),
-            // TODO(ONTOLOGY12): a required attribute value; TODO(ONTOLOGY21): relation-target.
-            (other, _) => return Err(OntologyError::ModuleParse(format!("constraint kind `{other}` with this target is not supported yet"))),
+        match constraint.kind.as_str() {
+            "requires" => value_rules.push(ValueRuleSource::Requires {
+                tag: constraint.tag.ok_or_else(|| missing("requires", "tag"))?,
+                needs: constraint.needs.ok_or_else(|| missing("requires", "needs"))?,
+            }),
+            // TODO(ONTOLOGY21): relation-target.
+            other => return Err(OntologyError::ModuleParse(format!("constraint kind `{other}` is not supported yet"))),
         }
     }
     Ok(Parsed {

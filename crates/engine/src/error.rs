@@ -78,6 +78,11 @@ pub enum EngineError {
     #[error("key {key} cannot become single-valued: {} objects hold several values", objects.len())]
     SeveralValues { key: TagId, objects: Vec<ObjectId> },
 
+    /// A local write would leave `oid` carrying a `Requires` constraint's `tag` without its
+    /// `needs`; nothing changed.
+    #[error("{oid} would carry {tag} without {needs}, which it requires")]
+    Requires { oid: ObjectId, tag: String, needs: String },
+
     #[error("LSN {0} already applied")]
     LsnAlreadyApplied(u64),
 

@@ -452,7 +452,35 @@ pub fn run_ontology_install<W: Write>(
         res.tags_skipped,
         res.implications_added
     )?;
+    write_violations(engine, out, &res.violations)?;
     Ok(())
+}
+
+/// One line per violated constraint, then its objects.
+fn write_violations<W: Write>(
+    engine: &DiskEngine,
+    out: &mut W,
+    violations: &[mimisbrunnr::ontology::ConstraintViolation],
+) -> CommandResult {
+    for violation in violations {
+        let objects: Vec<String> = violation.objects.iter().map(ToString::to_string).collect();
+        writeln!(
+            out,
+            "violated requires tag={:?} needs={:?} objects={} [{}]",
+            engine.engine.term_name(&violation.tag),
+            engine.engine.term_name(&violation.needs),
+            objects.len(),
+            objects.join(" ")
+        )?;
+    }
+    Ok(())
+}
+
+/// `mimir ontology conflicts`
+pub fn run_ontology_conflicts<W: Write>(engine: &mut DiskEngine, out: &mut W) -> CommandResult {
+    let violations = engine.engine.constraint_violations()?;
+    writeln!(out, "conflicts={}", violations.len())?;
+    write_violations(engine, out, &violations)
 }
 
 /// `mimir ontology remove <module-id>`

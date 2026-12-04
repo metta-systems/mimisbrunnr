@@ -140,6 +140,8 @@ enum OntologyAction {
     Remove { module_id: String },
     /// Show tags not registered by any installed module.
     Orphans,
+    /// List the objects violating constraints, by constraint.
+    Conflicts,
     /// Print a tag definition + its implication closure.
     Show { tag: String },
     /// Adopt an orphan tag into a module. (not implemented yet)
@@ -306,6 +308,10 @@ fn run<W: Write>(
             }
             OntologyAction::Orphans => {
                 commands::run_ontology_orphans(engine, out)?;
+                Ok(false)
+            }
+            OntologyAction::Conflicts => {
+                commands::run_ontology_conflicts(engine, out)?;
                 Ok(false)
             }
             OntologyAction::Show { tag } => {

@@ -11,7 +11,8 @@ use mimisbrunnr_meta::{
     BackpointerTable, ExtentLocator, OBJECT_RECORD_SIZE, ObjectRecord, ObjectTable,
 };
 use mimisbrunnr_ontology::{
-    ClosureTables, CompiledModule, DEFAULT_INSTALLER, Derived, InstallResult, OntologyModule, OntologyState, ValueRule,
+    ClosureTables, CompiledModule, ConstraintViolation, DEFAULT_INSTALLER, Derived, InstallResult, OntologyModule, OntologyState, Term,
+    ValueRule,
 };
 use mimisbrunnr_query::QueryExecutor;
 use mimisbrunnr_storage::{BucketAllocTable, FreespaceLru, JournalPin};
@@ -578,13 +579,128 @@ impl Engine {
         Ok(())
     }
 
-    /// The objects holding the input of value rule `rule`.
+    /// The objects holding the input of value rule `rule`; a constraint derives nothing.
     fn rule_inputs(&self, rule: &ValueRule) -> Result<RoaringTreemap, EngineError> {
         Ok(match rule {
             ValueRule::ImpliesValue { from, .. } => self.terms.tag_members(*from)?,
             ValueRule::ValueImplies { key, value, .. } => self.terms.lookup(*key, value)?,
             ValueRule::Bucket { key, .. } => self.terms.range(*key, std::ops::Bound::Unbounded, std::ops::Bound::Unbounded)?,
+            ValueRule::Requires { .. } => RoaringTreemap::new(),
         })
+    }
+
+    // ----------------------------------------------------------------------
+    // Constraints (ONTOLOGY-DESIGN "Rules and constraints").
+    // ----------------------------------------------------------------------
+
+    /// The `Requires` constraints in force.
+    fn requires(&self) -> Vec<(&Term, &Term)> {
+        self.ontology
+            .value_rules
+            .iter()
+            .filter_map(|rule| match rule {
+                ValueRule::Requires { tag, needs } => Some((tag, needs)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Whether `key` is an attribute key: as a `Requires` side it matches any value of it.
+    fn is_attribute_key(&self, key: TagId) -> bool {
+        matches!(self.ontology.tags.get(&key).map(|def| &def.semantics), Some(TagSemantics::Attribute { .. }))
+    }
+
+    /// The constraints of `requires` an object with direct tags `tags` and values `values`
+    /// violates, by index, checked against its derived closure.
+    fn violated(&self, requires: &[(&Term, &Term)], tags: &std::collections::BTreeSet<TagId>, values: &[(TagId, Value)]) -> Vec<usize> {
+        let derived = self.closures.derive(tags.iter().copied(), values);
+        let held: Vec<&(TagId, Value)> = values.iter().chain(&derived.values).collect();
+        let holds = |term: &Term| match term {
+            Term::Tag(key) if self.is_attribute_key(*key) => held.iter().any(|(held_key, _)| held_key == key),
+            Term::Tag(tag) => derived.tags.contains(tag),
+            Term::Value(key, value) => held.iter().any(|(held_key, held_value)| held_key == key && held_value == value),
+        };
+        requires.iter().enumerate().filter(|(_, (tag, needs))| holds(tag) && !holds(needs)).map(|(index, _)| index).collect()
+    }
+
+    /// Fail with [`EngineError::Requires`] when changing `oid`'s direct tags and values by
+    /// `change` would make it violate a constraint it did not violate before.
+    fn check_requires(
+        &self,
+        oid: ObjectId,
+        change: impl FnOnce(&mut std::collections::BTreeSet<TagId>, &mut Vec<(TagId, Value)>),
+    ) -> Result<(), EngineError> {
+        let requires = self.requires();
+        if requires.is_empty() {
+            return Ok(());
+        }
+        let (mut tags, mut values) = (std::collections::BTreeSet::new(), Vec::new());
+        if let Some(entry) = self.forward_index.entry(oid)? {
+            tags.extend(entry.tags.iter().copied());
+            for term_id in &entry.terms {
+                values.extend(self.terms.term(*term_id)?);
+            }
+        }
+        let before = self.violated(&requires, &tags, &values);
+        change(&mut tags, &mut values);
+        let after = self.violated(&requires, &tags, &values);
+        match after.into_iter().find(|index| !before.contains(index)) {
+            Some(index) => {
+                let (tag, needs) = requires[index];
+                Err(EngineError::Requires { oid, tag: self.term_name(tag), needs: self.term_name(needs) })
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// `term` as a user reads it: `name` or `key = value`.
+    pub fn term_name(&self, term: &Term) -> String {
+        match term {
+            Term::Tag(tag) => self.ontology.qualified_name(*tag),
+            Term::Value(key, value) => match value {
+                Value::Text(text) => format!("{} = {text}", self.ontology.qualified_name(*key)),
+                other => format!("{} = {other}", self.ontology.qualified_name(*key)),
+            },
+        }
+    }
+
+    /// The objects holding `term`, by the postings: a label's members, an attribute key's
+    /// holders of any value, a value's holders.
+    fn holders(&self, term: &Term) -> Result<RoaringTreemap, EngineError> {
+        Ok(match term {
+            Term::Tag(key) if self.is_attribute_key(*key) => {
+                self.terms.range(*key, std::ops::Bound::Unbounded, std::ops::Bound::Unbounded)?
+            }
+            Term::Tag(tag) => self.terms.tag_members(*tag)?,
+            Term::Value(key, value) => self.terms.lookup(*key, value)?,
+        })
+    }
+
+    /// The violations of the constraints not among `previous`: what installing them reports.
+    fn new_constraint_violations(&self, previous: &[ValueRule]) -> Result<Vec<ConstraintViolation>, EngineError> {
+        let mut violations = self.constraint_violations()?;
+        violations.retain(|violation| {
+            !previous.contains(&ValueRule::Requires { tag: violation.tag.clone(), needs: violation.needs.clone() })
+        });
+        Ok(violations)
+    }
+
+    /// The objects violating each constraint that some object violates: those holding its
+    /// `tag` and not its `needs`. Writes applied from elsewhere (replay of a peer's or an
+    /// import's changes) are not checked, and show here.
+    pub fn constraint_violations(&self) -> Result<Vec<ConstraintViolation>, EngineError> {
+        let mut violations = Vec::new();
+        for (tag, needs) in self.requires() {
+            let objects = self.holders(tag)? - self.holders(needs)?;
+            if !objects.is_empty() {
+                violations.push(ConstraintViolation {
+                    tag: tag.clone(),
+                    needs: needs.clone(),
+                    objects: objects.iter().map(ObjectId::from_u64).collect(),
+                });
+            }
+        }
+        Ok(violations)
     }
 
     /// The objects that may lose a term with the rules of `previous` not in `current`
@@ -597,7 +713,7 @@ impl Engine {
         let removed_implications: Vec<(TagId, TagId)> = previous.implications.difference(&current.implications).copied().collect();
         let mut tainted = std::collections::BTreeSet::new();
         let derived_tags = removed_implications.iter().map(|(_, to)| *to).chain(removed_rules.iter().filter_map(|rule| match rule {
-            ValueRule::ValueImplies { to: mimisbrunnr_ontology::Derives::Tag(to), .. } => Some(*to),
+            ValueRule::ValueImplies { to: mimisbrunnr_ontology::Term::Tag(to), .. } => Some(*to),
             _ => None,
         }));
         for tag in derived_tags {
@@ -617,7 +733,7 @@ impl Engine {
         }
         for rule in removed_rules {
             suspects |= match rule {
-                ValueRule::ValueImplies { to: mimisbrunnr_ontology::Derives::Tag(to), .. } => self.rule_inputs(rule)? - keep(*to)?,
+                ValueRule::ValueImplies { to: mimisbrunnr_ontology::Term::Tag(to), .. } => self.rule_inputs(rule)? - keep(*to)?,
                 _ => self.rule_inputs(rule)?,
             };
         }
@@ -666,6 +782,9 @@ impl Engine {
         if self.object_table.get(raw).is_none() {
             return Err(EngineError::ObjectNotFound(oid));
         }
+        self.check_requires(oid, |tags, _| {
+            tags.insert(tag);
+        })?;
         let ts = self.clock.now();
         // The record is untouched: the forward entry times assertion changes.
         self.apply_add_tag(oid, tag, ts.physical_ns)?;
@@ -684,6 +803,9 @@ impl Engine {
         if self.object_table.get(raw).is_none() {
             return Err(EngineError::ObjectNotFound(oid));
         }
+        self.check_requires(oid, |tags, _| {
+            tags.remove(&tag);
+        })?;
         let ts = self.clock.now();
         self.apply_remove_tag(oid, tag, ts.physical_ns)?;
 
@@ -711,6 +833,15 @@ impl Engine {
         {
             return Err(EngineError::ValueType { key, expected: *value_type });
         }
+        let single = self.ontology.tags.get(&key).is_some_and(|def| def.key_options.single);
+        self.check_requires(oid, |_, values| {
+            if single {
+                values.retain(|(held_key, _)| *held_key != key);
+            }
+            if !values.iter().any(|(held_key, held)| *held_key == key && *held == value) {
+                values.push((key, value.clone()));
+            }
+        })?;
         let ts = self.clock.now();
         let term_id = self.terms.intern(key, &value)?;
         self.apply_add_term(oid, term_id, ts.physical_ns)?;
@@ -730,9 +861,10 @@ impl Engine {
             return Err(EngineError::ObjectNotFound(oid));
         }
         let ts = self.clock.now();
-        if self.terms.term(term_id)?.is_none() {
+        let Some(removed) = self.terms.term(term_id)? else {
             return Err(mimisbrunnr_index::IndexError::UnknownTerm(term_id).into());
-        }
+        };
+        self.check_requires(oid, |_, values| values.retain(|held| *held != removed))?;
         self.apply_remove_term(oid, term_id, ts.physical_ns)?;
 
         self.subscriptions
@@ -968,8 +1100,10 @@ impl Engine {
         self.check_keys_turning_single(&compiled)?;
         let carried = self.carried_removals(&compiled)?;
         let previous = self.rules_in_force();
-        let res = self.ontology.install_compiled_carrying(compiled, installer, &carried)?;
+        let previous_rules = previous.value_rules.clone();
+        let mut res = self.ontology.install_compiled_carrying(compiled, installer, &carried)?;
         self.follow_rules(previous)?;
+        res.violations = self.new_constraint_violations(&previous_rules)?;
         Ok(res)
     }
 
@@ -981,8 +1115,10 @@ impl Engine {
         self.check_keys_turning_single(&compiled)?;
         let carried = self.carried_removals(&compiled)?;
         let previous = self.rules_in_force();
-        let res = self.ontology.upgrade_compiled(compiled, mimisbrunnr_ontology::DEFAULT_INSTALLER, &carried)?;
+        let previous_rules = previous.value_rules.clone();
+        let mut res = self.ontology.upgrade_compiled(compiled, mimisbrunnr_ontology::DEFAULT_INSTALLER, &carried)?;
         self.follow_rules(previous)?;
+        res.violations = self.new_constraint_violations(&previous_rules)?;
         Ok(res)
     }
 

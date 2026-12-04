@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use mimisbrunnr_types::{ModuleId, TagDefinition, TagRelation, Value};
+use mimisbrunnr_types::{ModuleId, ObjectId, TagDefinition, TagRelation, Value};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -12,6 +12,7 @@ use crate::{
     error::OntologyError,
     records::{ModuleRecord, RuleParams, RuleRecord, Target, Uid},
     state::{module_tag_uid, module_uid, tag_record},
+    value_rules::Term,
 };
 
 /// An ontology module by name.
@@ -42,6 +43,8 @@ pub enum ValueRuleSource {
     ValueImplies { key: String, value: String, to: RuleTarget },
     /// `granularity` is a code of ONTOLOGY-DESIGN§1.
     Bucket { key: String, out_key: String, granularity: u64 },
+    /// A `Requires` constraint; a tag naming an attribute key matches any value of it.
+    Requires { tag: RuleTarget, needs: RuleTarget },
 }
 
 /// What a rule derives, by name: a tag, or an attribute value `Attr(key, value)`
@@ -73,6 +76,17 @@ pub struct InstallResult {
     pub implications_added: usize,
     pub module_id: ModuleId,
     pub module_name: String,
+    /// The objects already violating each new constraint, reported, not changed
+    /// (ONTOLOGY-DESIGN "Install" step 7); the engine fills it.
+    pub violations: Vec<ConstraintViolation>,
+}
+
+/// The objects carrying a `Requires` constraint's `tag` without its `needs`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConstraintViolation {
+    pub tag: Term,
+    pub needs: Term,
+    pub objects: Vec<ObjectId>,
 }
 
 impl OntologyModule {
@@ -146,6 +160,7 @@ impl OntologyModule {
                 ValueRuleSource::Bucket { key, out_key, granularity } => {
                     RuleParams::Bucket { key: resolve(key)?, out_key: resolve(out_key)?, granularity: *granularity }
                 }
+                ValueRuleSource::Requires { tag, needs } => RuleParams::Requires { tag: target(tag)?, needs: target(needs)? },
             };
             rules.push(RuleRecord { params, provenance: Vec::new(), state: 0 });
         }

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use mimisbrunnr_ontology::{BlockedChange, CompiledModule, OntologyError, OntologyState, TagRelation, module_tag_uid};
+use mimisbrunnr_ontology::{BlockedChange, CompiledModule, OntologyError, OntologyState, module_tag_uid};
 use mimisbrunnr_ontology_compiler::{compile, parse};
 use mimisbrunnr_storage::FileBlockDevice;
 use mimisbrunnr_types::{Collection, KeyOptions, TagSemantics};
@@ -152,7 +152,7 @@ to = "flac"
 
 #[test]
 fn value_implies_and_bucket_rules_compile_install_and_round_trip_through_the_region() {
-    use mimisbrunnr_ontology::{Derives, GRANULARITY_MONTH, GRANULARITY_POW2_BASE, ValueRule};
+    use mimisbrunnr_ontology::{GRANULARITY_MONTH, GRANULARITY_POW2_BASE, Term, ValueRule};
     use mimisbrunnr_types::Value;
 
     let dir = TempDir::new().unwrap();
@@ -163,7 +163,7 @@ fn value_implies_and_bucket_rules_compile_install_and_round_trip_through_the_reg
     assert_eq!(state.value_rules, [
         ValueRule::Bucket { key: id("released"), out_key: id("released-month"), granularity: GRANULARITY_MONTH },
         ValueRule::Bucket { key: id("size"), out_key: id("size-class"), granularity: GRANULARITY_POW2_BASE + 20 },
-        ValueRule::ValueImplies { key: id("mime"), value: Value::Text("audio/flac".into()), to: Derives::Tag(id("flac")) },
+        ValueRule::ValueImplies { key: id("mime"), value: Value::Text("audio/flac".into()), to: Term::Tag(id("flac")) },
     ]);
     state.flush_to_region(&device, 0).unwrap();
     let back = OntologyState::load_from_region(&device, 0).unwrap();
@@ -255,7 +255,10 @@ fn rules_constraints_aliases_and_requirements_compile_and_round_trip() {
     let (playlist, audio, flac) = (music_tag("playlist"), music_tag("audio"), music_tag("flac"));
     assert_eq!(back.resolve("free-lossless-audio").unwrap(), flac);
     assert!(back.dag.is_a(flac, audio));
-    assert_eq!(back.relations, vec![(playlist, TagRelation::Requires, audio)]);
+    assert_eq!(back.value_rules, [mimisbrunnr_ontology::ValueRule::Requires {
+        tag: mimisbrunnr_ontology::Term::Tag(playlist),
+        needs: mimisbrunnr_ontology::Term::Tag(audio)
+    }]);
     let record = &back.installed_modules["systems.metta.music"];
     assert_eq!((record.installers.as_slice(), record.requires.len(), record.digest), (["music-app".to_owned()].as_slice(), 1, state.installed_modules["systems.metta.music"].digest));
 }

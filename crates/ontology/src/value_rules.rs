@@ -1,26 +1,30 @@
-//! Rules that read or derive attribute values (ONTOLOGY-DESIGN "Rules and constraints"):
-//! `Implies` into an attribute value, `ValueImplies` and `Bucket`, and the bucket labels a
-//! `Bucket` derives.
+//! Rules beyond tag-to-tag `Implies` (ONTOLOGY-DESIGN "Rules and constraints"): `Implies`
+//! into an attribute value, `ValueImplies`, `Bucket` and the `Requires` constraint, and the
+//! bucket labels a `Bucket` derives.
 
 use mimisbrunnr_types::{TagId, Value};
 
-/// What a rule derives: a tag, or an attribute value `Attr(key, value)`.
+/// A rule's `Target`: a tag, or an attribute value `Attr(key, value)`. As a `Requires`
+/// side, a tag naming an attribute key matches any value of it.
 #[derive(Debug, Clone, PartialEq)]
-pub enum Derives {
+pub enum Term {
     Tag(TagId),
     Value(TagId, Value),
 }
 
-/// A rule over attribute values. Tag-to-tag `Implies` lives in the implication DAG.
+/// A rule beyond tag-to-tag `Implies`, which lives in the implication DAG.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ValueRule {
     /// `Implies { from, to: Attr(key, value) }`: every object carrying `from` has the value.
     ImpliesValue { from: TagId, key: TagId, value: Value },
     /// `ValueImplies { key, value, to }`: every object with `Attr(key, value)` has `to`.
-    ValueImplies { key: TagId, value: Value, to: Derives },
+    ValueImplies { key: TagId, value: Value, to: Term },
     /// `Bucket { key, out_key, granularity }`: every object with `Attr(key, v)` has
     /// `Attr(out_key, bucket(v))`.
     Bucket { key: TagId, out_key: TagId, granularity: u64 },
+    /// `Requires { tag, needs }`: a local write must not leave an object carrying `tag`
+    /// without `needs`, both checked against its derived closure.
+    Requires { tag: Term, needs: Term },
 }
 
 /// Granularity codes (ONTOLOGY-DESIGN§1): timestamps by calendar unit, integers by

@@ -420,6 +420,8 @@ to = "album"
     });
     assert!(install.contains("test.music"), "{install}");
     assert!(install.contains("tags_registered=2"), "{install}");
+    let conflicts = capture(|w| commands::run_ontology_conflicts(&mut engine, w).unwrap());
+    assert_eq!(conflicts.trim(), "conflicts=0");
     let again = capture(|w| commands::run_ontology_install(&mut engine, w, &path, "music-app").unwrap());
     assert!(again.contains("tags_registered=0 tags_skipped=2 implications_added=0"), "{again}");
 

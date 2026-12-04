@@ -8,7 +8,7 @@ use mimisbrunnr_types::{TagId, Value};
 
 use crate::{
     implication_dag::ImplicationDag,
-    value_rules::{Derives, ValueRule, bucket},
+    value_rules::{Term, ValueRule, bucket},
 };
 
 /// `ancestors[t]` and `descendants[t]` as ascending arrays, and the rules over attribute
@@ -43,6 +43,7 @@ impl ClosureTables {
                 ValueRule::ValueImplies { key, .. } | ValueRule::Bucket { key, .. } => {
                     tables.value_rules.entry(*key).or_default().push(rule.clone());
                 }
+                ValueRule::Requires { .. } => {}
             }
         }
         tables
@@ -79,10 +80,10 @@ impl ClosureTables {
         for (key, value) in &inputs {
             for rule in self.value_rules.get(key).into_iter().flatten() {
                 match rule {
-                    ValueRule::ValueImplies { value: matched, to: Derives::Tag(tag), .. } if matched == value => {
+                    ValueRule::ValueImplies { value: matched, to: Term::Tag(tag), .. } if matched == value => {
                         tags.insert(*tag);
                     }
-                    ValueRule::ValueImplies { value: matched, to: Derives::Value(out_key, out_value), .. } if matched == value => {
+                    ValueRule::ValueImplies { value: matched, to: Term::Value(out_key, out_value), .. } if matched == value => {
                         push(&mut derived_values, *out_key, out_value.clone());
                     }
                     _ => {}
@@ -171,11 +172,11 @@ mod tests {
         dag.add_implication(t(1), t(2)).unwrap();
         let text = |label: &str| Value::Text(label.into());
         let rules = [
-            ValueRule::ValueImplies { key: t(10), value: text("audio/flac"), to: Derives::Tag(t(1)) },
+            ValueRule::ValueImplies { key: t(10), value: text("audio/flac"), to: Term::Tag(t(1)) },
             ValueRule::Bucket { key: t(11), out_key: t(12), granularity: crate::value_rules::GRANULARITY_MONTH },
-            ValueRule::ValueImplies { key: t(12), value: text("2026-11"), to: Derives::Tag(t(3)) },
+            ValueRule::ValueImplies { key: t(12), value: text("2026-11"), to: Term::Tag(t(3)) },
             ValueRule::ImpliesValue { from: t(2), key: t(13), value: text("sound") },
-            ValueRule::ValueImplies { key: t(13), value: text("sound"), to: Derives::Tag(t(4)) },
+            ValueRule::ValueImplies { key: t(13), value: text("sound"), to: Term::Tag(t(4)) },
         ];
         let tables = ClosureTables::build_with(&dag, &rules);
         let november = Value::Timestamp(20_760 * 86_400_000_000_000);
