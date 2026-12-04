@@ -149,11 +149,13 @@ fn rules_constraints_aliases_and_requirements_compile_and_round_trip() {
     let compiled = compile(MUSIC).unwrap();
     assert_eq!(compiled.module.requires, [("systems.metta.core".to_owned(), ">=1.0, <2.0".to_owned())]);
     let mut state = OntologyState::new();
+    state.install_compiled(compile(&core("1.2.0")).unwrap(), "system").unwrap();
     state.install_compiled(compiled, "music-app").unwrap();
     state.flush_to_region(&device, 0).unwrap();
     let back = OntologyState::load_from_region(&device, 0).unwrap();
-    let (playlist, audio, flac) = (back.names["playlist"], back.names["audio"], back.names["flac"]);
-    assert_eq!(back.names["free-lossless-audio"], flac);
+    let music_tag = |name: &str| back.resolve(&format!("systems.metta.music:{name}")).unwrap();
+    let (playlist, audio, flac) = (music_tag("playlist"), music_tag("audio"), music_tag("flac"));
+    assert_eq!(back.resolve("free-lossless-audio").unwrap(), flac);
     assert!(back.dag.is_a(flac, audio));
     assert_eq!(back.relations, vec![(playlist, TagRelation::Requires, audio)]);
     let record = &back.installed_modules["systems.metta.music"];
@@ -289,5 +291,43 @@ fn the_demo_modules_compile() {
     let mut state = OntologyState::new();
     state.install_compiled(compile(&demo("demo-labels.toml")).unwrap(), "test").unwrap();
     let music = compile(&demo("systems.metta.music.toml")).unwrap();
-    assert!(matches!(state.install_compiled(music, "test"), Err(OntologyError::UnknownTagUid(_))), "it needs the core module");
+    assert!(
+        matches!(state.install_compiled(music, "test"), Err(OntologyError::DependencyUnmet { dependency, .. }) if dependency == "systems.metta.core"),
+        "it needs the core module"
+    );
+}
+
+/// A core module source at `version`, declaring what the music modules use of it.
+fn core(version: &str) -> String {
+    format!(
+        "[module]\nid = \"systems.metta.core\"\nversion = \"{version}\"\nname = \"core\"\n\n[[tags]]\nname = \"audio\"\n\n[[tags]]\nname = \"rock\"\n\n[[tags]]\nname = \"flac\"\n"
+    )
+}
+
+#[test]
+fn dependencies_gate_install_upgrade_and_removal() {
+    let mut state = OntologyState::new();
+    let music = || compile(MUSIC).unwrap();
+    let err = state.install_compiled(music(), "music-app").unwrap_err();
+    assert!(
+        matches!(&err, OntologyError::DependencyUnmet { module, dependency, installed: None, .. } if module == "systems.metta.music" && dependency == "systems.metta.core"),
+        "{err}"
+    );
+    state.install_compiled(compile(&core("0.9.0")).unwrap(), "system").unwrap();
+    let err = state.install_compiled(music(), "music-app").unwrap_err();
+    assert!(matches!(&err, OntologyError::DependencyUnmet { installed: Some(version), .. } if version == "0.9.0"), "{err}");
+    assert!(!state.installed_modules.contains_key("systems.metta.music"), "nothing installed");
+
+    state.install_compiled(compile(&core("1.4.0")).unwrap(), "system").unwrap();
+    state.install_compiled(music(), "music-app").unwrap();
+    let err = state.install_compiled(compile(&core("2.0.0")).unwrap(), "system").unwrap_err();
+    assert!(matches!(&err, OntologyError::DependencyUnmet { module, .. } if module == "systems.metta.music"), "{err}");
+    assert_eq!(state.installed_modules["systems.metta.core"].version, "1.4.0");
+    state.install_compiled(compile(&core("1.9.1")).unwrap(), "system").unwrap();
+
+    let err = state.scrub(&"systems.metta.core".to_owned()).unwrap_err();
+    assert!(matches!(&err, OntologyError::RequiredBy { dependents, .. } if dependents == &["systems.metta.music".to_owned()]), "{err}");
+    state.scrub(&"systems.metta.music".to_owned()).unwrap();
+    state.scrub(&"systems.metta.core".to_owned()).unwrap();
+    assert!(state.installed_modules.is_empty());
 }

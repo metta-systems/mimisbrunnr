@@ -98,6 +98,19 @@ pub enum OntologyError {
     #[error("upgrade blocked: {}", .0.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))]
     UpgradeBlocked(Vec<BlockedChange>),
 
+    /// A module's dependency is not installed, or not at a version its requirement
+    /// admits (ONTOLOGY-DESIGN "Modules").
+    #[error("module `{module}` requires `{dependency}` {requirement}; {}", installed.as_ref().map_or("it is not installed".to_owned(), |version| format!("{version} is installed")))]
+    DependencyUnmet { module: ModuleId, dependency: ModuleId, requirement: String, installed: Option<String> },
+
+    /// Installed modules require the module being removed; they go first.
+    #[error("module `{module}` is required by {}", dependents.join(", "))]
+    RequiredBy { module: ModuleId, dependents: Vec<ModuleId> },
+
+    /// A module version or version requirement that is not semver.
+    #[error("`{0}` is not a semver version or requirement")]
+    BadVersion(String),
+
     /// A core module cannot be removed (ONTOLOGY-DESIGN "Modules").
     #[error("module `{0}` is core and cannot be removed")]
     CoreModule(ModuleId),

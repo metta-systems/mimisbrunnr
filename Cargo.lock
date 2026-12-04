@@ -2192,6 +2192,7 @@ dependencies = [
  "mimisbrunnr-types",
  "petgraph",
  "rand",
+ "semver",
  "serde",
  "tempfile",
  "thiserror 2.0.18",

@@ -201,12 +201,51 @@ impl OntologyState {
         result
     }
 
+    /// Whether every module `module_id` requires is installed at a version its requirement
+    /// admits (ONTOLOGY-DESIGN "Install" step 2).
+    fn check_requires(&self, module_id: &str, requires: &[(String, String)]) -> Result<(), OntologyError> {
+        for (dependency, requirement) in requires {
+            let installed = self.installed_modules.get(dependency).map(|record| record.version.clone());
+            let met = match &installed {
+                Some(version) => version_admits(requirement, version)?,
+                None => false,
+            };
+            if !met {
+                return Err(OntologyError::DependencyUnmet {
+                    module: module_id.to_owned(),
+                    dependency: dependency.clone(),
+                    requirement: requirement.clone(),
+                    installed,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether every installed module requiring `module_id` admits `version` of it.
+    fn check_dependents(&self, module_id: &str, version: &str) -> Result<(), OntologyError> {
+        for (dependent, record) in &self.installed_modules {
+            for (dependency, requirement) in &record.requires {
+                if dependency == module_id && !version_admits(requirement, version)? {
+                    return Err(OntologyError::DependencyUnmet {
+                        module: dependent.clone(),
+                        dependency: dependency.clone(),
+                        requirement: requirement.clone(),
+                        installed: Some(version.to_owned()),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Steps 1–5 of ONTOLOGY-DESIGN "Install" for a module not installed.
-    // TODO(ONTOLOGY20): check `requires`. TODO(ONTOLOGY6): post the derived terms of new
-    // rules. TODO(ONTOLOGY12): report objects violating new constraints.
+    // TODO(ONTOLOGY6): post the derived terms of new rules. TODO(ONTOLOGY12): report objects
+    // violating new constraints.
     fn install_records(&mut self, compiled: &CompiledModule, installers: Vec<String>) -> Result<InstallResult, OntologyError> {
         let module = &compiled.module;
         let module_id = module.id.clone();
+        self.check_requires(&module_id, &module.requires)?;
         let declared: Vec<TagDefinition> =
             compiled.tags.iter().map(|record| tag_definition(TagId::new(0), record)).collect::<Result<_, _>>()?;
         if let Some(def) = declared.iter().find(|def| def.semantics == TagSemantics::Label && def.key_options != KeyOptions::default()) {
@@ -395,6 +434,7 @@ impl OntologyState {
         if !self.installed_modules.contains_key(&module_id) {
             return Err(OntologyError::ModuleNotInstalled(module_id));
         }
+        self.check_dependents(&module_id, &compiled.module.module_version)?;
         let blocked = self.blocked_changes(&compiled, carried)?;
         if !blocked.is_empty() {
             return Err(OntologyError::UpgradeBlocked(blocked));
@@ -488,6 +528,15 @@ impl OntologyState {
     pub fn scrub(&mut self, module_id: &ModuleId) -> Result<usize, OntologyError> {
         if self.installed_modules.get(module_id).is_some_and(|record| record.core) {
             return Err(OntologyError::CoreModule(module_id.clone()));
+        }
+        let dependents: Vec<ModuleId> = self
+            .installed_modules
+            .iter()
+            .filter(|(_, record)| record.requires.iter().any(|(dependency, _)| dependency == module_id))
+            .map(|(dependent, _)| dependent.clone())
+            .collect();
+        if !dependents.is_empty() {
+            return Err(OntologyError::RequiredBy { module: module_id.clone(), dependents });
         }
         let record = self
             .installed_modules
@@ -1119,6 +1168,13 @@ impl OntologyState {
 
 /// `TagRecord.flags` bit 3 on an attribute key: single-valued.
 const TAG_FLAG_SINGLE: u64 = 1 << 3;
+
+/// Whether semver `requirement` (Cargo's range syntax) admits module version `version`.
+fn version_admits(requirement: &str, version: &str) -> Result<bool, OntologyError> {
+    let requirement = semver::VersionReq::parse(requirement).map_err(|_| OntologyError::BadVersion(requirement.to_owned()))?;
+    let version = semver::Version::parse(version).map_err(|_| OntologyError::BadVersion(version.to_owned()))?;
+    Ok(requirement.matches(&version))
+}
 
 /// Installer recorded when none is named (ONTOLOGY-DESIGN "CLI").
 pub const DEFAULT_INSTALLER: &str = "user";

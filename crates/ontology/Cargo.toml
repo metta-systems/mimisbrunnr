@@ -12,6 +12,7 @@ blake3 = { workspace = true }
 rand = { workspace = true }
 log = { workspace = true }
 petgraph = { workspace = true }
+semver = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
 
