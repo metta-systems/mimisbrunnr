@@ -22,10 +22,9 @@ use mimisbrunnr_storage::{
     region::{FieldKind, Region, RegionKey, RegionParams, RunEntry},
 };
 
-use crate::{
-    error::MetaError,
-    record::{OBJECT_RECORD_SIZE, ObjectRecord},
-};
+use crate::{error::MetaError, record::ObjectRecord};
+#[cfg(test)]
+use crate::record::OBJECT_RECORD_SIZE;
 
 /// 256 KiB region size in bytes (matches the spec's 18-bit
 /// `region_size_log2`). Engine code sizes the on-disk slot from this.
@@ -84,6 +83,9 @@ impl RegionKey for ObjectTableKey {
 #[derive(Debug, Default)]
 pub struct ObjectTable {
     records: BTreeMap<u64, ObjectRecord>,
+    /// Whether a record changed since the last flush or load: only creation, content,
+    /// state and replica changes touch records (METADATA-DESIGN§1 "COW write path").
+    dirty: bool,
 }
 
 impl ObjectTable {
@@ -102,10 +104,10 @@ impl ObjectTable {
         self.records.is_empty()
     }
 
-    /// Insert (or overwrite) the record for `record.id`.
-    pub fn insert(&mut self, record: ObjectRecord) {
-        let id = record.id;
-        self.records.insert(id, record);
+    /// Insert (or overwrite) the record of raw object id `oid`.
+    pub fn insert(&mut self, oid: u64, record: ObjectRecord) {
+        self.dirty = true;
+        self.records.insert(oid, record);
     }
 
     /// Look up by raw object id.
@@ -113,14 +115,23 @@ impl ObjectTable {
         self.records.get(&oid)
     }
 
-    /// Mutable lookup.
+    /// Mutable lookup; the table counts as changed.
     pub fn get_mut(&mut self, oid: u64) -> Option<&mut ObjectRecord> {
-        self.records.get_mut(&oid)
+        let record = self.records.get_mut(&oid);
+        self.dirty |= record.is_some();
+        record
     }
 
     /// Remove the record for `oid`. Returns the removed record.
     pub fn remove(&mut self, oid: u64) -> Option<ObjectRecord> {
-        self.records.remove(&oid)
+        let record = self.records.remove(&oid);
+        self.dirty |= record.is_some();
+        record
+    }
+
+    /// Whether a record changed since the last flush or load.
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
     }
 
     /// Iterator over `(oid, record)` pairs in ascending id order.
@@ -131,7 +142,7 @@ impl ObjectTable {
     /// Write the table as the 256 KiB region at byte `offset`, keyed by
     /// `(oid, snapshot = 0)`, each value a 128-byte [`ObjectRecord`].
     pub fn flush_to_region<D: BlockDevice>(
-        &self,
+        &mut self,
         device: &D,
         offset: u64,
     ) -> Result<(), MetaError> {
@@ -147,6 +158,7 @@ impl ObjectTable {
             })
             .collect();
         region.append_entries(device, 0, &entries)?;
+        self.dirty = false;
         Ok(())
     }
 
@@ -170,15 +182,9 @@ impl ObjectTable {
                 // sidecar `ObjectHistory` btree.
                 continue;
             }
-            let record = *bytemuck::try_from_bytes::<ObjectRecord>(&value).map_err(|_| {
-                MetaError::BufferTooSmall {
-                    needed: OBJECT_RECORD_SIZE,
-                    got: value.len(),
-                }
-            })?;
-            records.insert(key.oid, record);
+            records.insert(key.oid, ObjectRecord::decode(&value)?);
         }
-        Ok(Self { records })
+        Ok(Self { records, dirty: false })
     }
 }
 
@@ -197,25 +203,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn insert_get_remove() {
+    fn insert_get_remove_and_dirty_tracking() {
+        let (_dir, dev) = fresh_device();
         let mut t = ObjectTable::new();
-        assert!(t.is_empty());
-        let r = ObjectRecord::new(0xabcd_0000_0001_0000);
-        t.insert(r);
-        assert_eq!(t.len(), 1);
-        let got = t.get(r.id).unwrap();
-        assert_eq!(got.id, r.id);
-        let removed = t.remove(r.id).unwrap();
-        assert_eq!(removed.id, r.id);
-        assert!(t.is_empty());
+        assert!(t.is_empty() && !t.is_dirty());
+        let oid = 0xabcd_0000_0001_0000;
+        t.insert(oid, rec(oid));
+        assert_eq!((t.len(), t.is_dirty()), (1, true));
+        t.flush_to_region(&dev, 0).unwrap();
+        assert!(t.get(oid).is_some() && !t.is_dirty(), "reading does not dirty");
+        t.get_mut(oid).unwrap().modified_ns += 1;
+        assert!(t.is_dirty());
+        t.flush_to_region(&dev, 0).unwrap();
+        assert!(t.get_mut(oid + 1).is_none() && !t.is_dirty(), "a missing record dirties nothing");
+        assert_record_eq(&t.remove(oid).unwrap(), &{ let mut changed = rec(oid); changed.modified_ns += 1; changed });
+        assert!(t.is_empty() && t.is_dirty());
     }
 
     #[test]
     fn iter_ascending() {
         let mut t = ObjectTable::new();
-        t.insert(ObjectRecord::new(3));
-        t.insert(ObjectRecord::new(1));
-        t.insert(ObjectRecord::new(2));
+        for oid in [3, 1, 2] {
+            t.insert(oid, ObjectRecord::new());
+        }
         let ids: Vec<u64> = t.iter().map(|(id, _)| *id).collect();
         assert_eq!(ids, vec![1, 2, 3]);
     }
@@ -252,19 +262,11 @@ mod tests {
     }
 
     fn rec(id: u64) -> ObjectRecord {
-        let mut r = ObjectRecord::new(id);
-        r.generation = (id & 0xff) as u32;
-        r.record_version = 1;
-        r.content_hash = [(id & 0xff) as u8; 32];
-        r.blob_offset = id * 0x1000;
-        r.blob_length = 4096;
+        let mut r = ObjectRecord::new();
+        r.set_inline(&id.to_le_bytes(), [(id & 0xff) as u8; 32]);
         r.created_ns = 1_700_000_000_000_000_000;
         r.modified_ns = 1_700_001_000_000_000_000;
-        r.tag_count = 2;
-        r.attr_count = 1;
-        r.relation_count = 0;
-        r.inline_tags = [10, 20, 30, 40];
-        r.last_modify_lsn = id;
+        r.state_ns = r.created_ns;
         r
     }
 
@@ -294,7 +296,7 @@ mod tests {
         let (_dir, dev) = fresh_device();
         let mut t = ObjectTable::new();
         for i in 1u64..=10 {
-            t.insert(rec(i));
+            t.insert(i, rec(i));
         }
         t.flush_to_region(&dev, 0).unwrap();
         let region = Region::open(&dev, 0, BtreeKind::ObjectTable).unwrap();
@@ -309,7 +311,7 @@ mod tests {
         let (_dir, dev) = fresh_device();
         let mut t = ObjectTable::new();
         for i in 1u64..=50 {
-            t.insert(rec(i));
+            t.insert(i, rec(i));
         }
         t.flush_to_region(&dev, 0).unwrap();
         let back = ObjectTable::load_from_region(&dev, 0).unwrap();
@@ -328,7 +330,7 @@ mod tests {
         let node_high = 0x0003u64 << 48;
         let mut t = ObjectTable::new();
         for local in 0u64..1500 {
-            t.insert(rec(node_high | local));
+            t.insert(node_high | local, rec(node_high | local));
         }
         t.flush_to_region(&dev, 0).unwrap();
         let back = ObjectTable::load_from_region(&dev, 0).unwrap();
@@ -342,7 +344,7 @@ mod tests {
     fn object_table_region_round_trip_single_record() {
         let (_dir, dev) = fresh_device();
         let mut t = ObjectTable::new();
-        t.insert(rec(42));
+        t.insert(42, rec(42));
         t.flush_to_region(&dev, 0).unwrap();
         let back = ObjectTable::load_from_region(&dev, 0).unwrap();
         assert_eq!(back.len(), 1);
@@ -353,12 +355,12 @@ mod tests {
     fn object_table_region_overwrite_replaces_state() {
         let (_dir, dev) = fresh_device();
         let mut first = ObjectTable::new();
-        first.insert(rec(1));
-        first.insert(rec(2));
+        first.insert(1, rec(1));
+        first.insert(2, rec(2));
         first.flush_to_region(&dev, 0).unwrap();
 
         let mut second = ObjectTable::new();
-        second.insert(rec(99));
+        second.insert(99, rec(99));
         second.flush_to_region(&dev, 0).unwrap();
 
         let back = ObjectTable::load_from_region(&dev, 0).unwrap();

@@ -31,6 +31,14 @@ pub enum MetaError {
     #[error("invalid EncryptionState discriminant: {0}")]
     InvalidEncryptionState(u8),
 
+    /// A record's `content_kind` names no [`crate::ContentKind`].
+    #[error("invalid ContentKind discriminant: {0}")]
+    InvalidContentKind(u8),
+
+    /// A record written in a layout version this build does not read (FORMAT-DESIGN§15).
+    #[error("unknown ObjectRecord record_version {0}")]
+    UnknownRecordVersion(u16),
+
     /// An on-disk `u8` field carried a discriminant that does not map to a
     /// known [`crate::backpointer::OwnerKind`] variant.
     #[error("invalid OwnerKind discriminant: {0}")]
@@ -40,9 +48,7 @@ pub enum MetaError {
     #[error("extent of {0} sectors exceeds a backpointer's 24-bit length")]
     ExtentTooLong(u32),
 
-    /// `ObjectLocation::parse` was given a buffer that is shorter than
-    /// `LOCATION_HEADER_SIZE` or that does not contain enough trailing bytes
-    /// for the declared `replica_count`.
+    /// A stored value shorter or longer than the structure it holds.
     #[error("buffer too small: needed {needed} bytes, got {got}")]
     BufferTooSmall {
         /// Bytes required by the parser.
@@ -51,10 +57,6 @@ pub enum MetaError {
         got: usize,
     },
 
-    /// `ObjectLocation` declared a `replica_count` outside the legal range
-    /// `0..=4` (the inline cap; see SPECIFICATION-DESIGN§6.3 / METADATA-DESIGN§2.1).
-    #[error("invalid replica_count: {0} (must be 0..=4)")]
-    InvalidReplicaCount(u8),
 
     /// An object id (or local sequence) overflowed the radix tree's
     /// addressable range at the requested `root_level`. The caller should

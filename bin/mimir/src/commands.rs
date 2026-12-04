@@ -169,13 +169,11 @@ pub fn run_info<W: Write>(
     writeln!(out, "object={oid}")?;
     writeln!(
         out,
-        "state={:?} blob_length={} stored_size={} tag_count={} attr_count={} relation_count={}",
+        "state={:?} content={:?} length={} stored_length={}",
         rec.state().unwrap_or(mimisbrunnr::types::ObjectState::Active),
-        rec.blob_length,
-        rec.stored_size,
-        rec.tag_count,
-        rec.attr_count,
-        rec.relation_count,
+        rec.content_kind().map_err(|error| CommandError::BadArg(error.to_string()))?,
+        rec.length,
+        rec.stored_length,
     )?;
 
     // Snapshot assertions for this oid.

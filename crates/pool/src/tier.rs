@@ -329,9 +329,9 @@ impl PoolManager {
     /// persists the updated `PoolStateRoot`.
     ///
     /// No actual data evacuation yet. POOL6
-    /// will scan the location table and migrate matching extents.
+    /// will find the disk's extents through its backpointers and migrate them.
     //
-    // TODO(POOL6): evacuate per SPECIFICATION-DESIGN§8.4 (location-table scan,
+    // TODO(POOL6): evacuate per SPECIFICATION-DESIGN§8.4 (backpointer scan,
     // placement-rule re-evaluation, migration, then `state = Removed`).
     pub fn remove_disk(&mut self, disk_id: DiskId) -> Result<(), PoolError> {
         let runtime = self

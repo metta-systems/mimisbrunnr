@@ -33,8 +33,6 @@ pub const BLOCK_KIND_POOL_STATE_ROOT:   u16 = 2;
 // Tag-store pages
 pub const BLOCK_KIND_SEQUENCE_PAGE:     u16 = 4;   // INDEX-DESIGN§3.3 OrderedStore page
 pub const BLOCK_KIND_RANKED_PAGE:       u16 = 5;   // INDEX-DESIGN§3.3 RankedStore page
-// Per-object metadata overflow
-pub const BLOCK_KIND_OVERFLOW_RECORD:   u16 = 8;
 
 // BtreeKind (Preamble.kind of a "BREG" region), FORMAT-DESIGN§1.3 — contiguous 0–26
 // Object metadata
@@ -120,13 +118,8 @@ pub const JSET_FLAG_ENCRYPTED:      u16 = 1 << 0;
 pub const JSET_FLAG_COMPRESSED:     u16 = 1 << 1;
 pub const ENTRY_FLAG_HLC_EXPLICIT:  u8  = 1 << 0;
 
-// ObjectRecord.flags
-pub const OBJECT_FLAG_HAS_OVERFLOW: u8 = 1 << 0;
-pub const OBJECT_FLAG_CHUNKED:      u8 = 1 << 1;
-
-// ObjectLocation.flags
-pub const LOCATION_FLAG_CHUNKED:     u8 = 1 << 0;
-pub const LOCATION_FLAG_REMOTE_ONLY: u8 = 1 << 1;
+// ObjectRecord.flags (METADATA-DESIGN§1.2)
+pub const RECORD_FLAG_HASH_TWEAK: u8 = 1 << 0;
 
 // ForwardHead.flags (INDEX-DESIGN§2.1)
 pub const FORWARD_FLAG_OVERFLOW: u8 = 1 << 0;
@@ -382,8 +375,7 @@ pub struct RootPointer {
     pub lsn: u64,                                // 8
     pub object_table_root: BlockRef,             // 16
     pub object_history_root: BlockRef,
-    pub location_table_root: BlockRef,
-    pub location_history_root: BlockRef,
+    pub _unused: [BlockRef; 2],
     pub forward_index_root: BlockRef,
     pub postings_root: BlockRef,
     pub term_dictionary_root: BlockRef,
@@ -533,42 +525,61 @@ const _: () = assert!(size_of::<u64>() + size_of::<u32>() == 12);
 // =====================================================================
 // METADATA-DESIGN§1.1 ObjectRecord — 128 B
 // =====================================================================
-#[repr(C)]
+#[repr(C, align(8))]
 pub struct ObjectRecord {
-    pub id: u64,
-    pub generation: u32,
-    pub state: u8,
-    pub flags: u8,
-    pub record_version: u16,
-    pub content_hash: [u8; 32],
-    pub blob_offset: u64,
-    pub blob_length: u64,
-    pub created_ns: i64,
-    pub modified_ns: i64,
-    pub tag_count: u16,
-    pub attr_count: u16,
-    pub compression: u8,
-    pub encryption: u8,
-    pub relation_count: u16,            // was _pad0; absorbs into the slot at offset 86
-    pub inline_tags: [u32; 4],
-    pub overflow_offset: u64,
-    pub stored_size: u64,
-    pub last_modify_lsn: u64,
+    pub state: u8,                      //   [0..1]
+    pub flags: u8,                      //   [1..2]
+    pub content_kind: u8,               //   [2..3]
+    pub replica_count: u8,              //   [3..4]
+    pub compression: u8,                //   [4..5]
+    pub encryption: u8,                 //   [5..6]
+    pub record_version: u16,            //   [6..8]
+    pub length: u64,                    //   [8..16]
+    pub stored_length: u64,             //  [16..24]
+    pub content_hash: [u8; 32],         //  [24..56]
+    pub created_ns: i64,                //  [56..64]
+    pub modified_ns: i64,               //  [64..72]
+    pub state_ns: i64,                  //  [72..80]
+    pub snapshot: u32,                  //  [80..84]
+    pub _reserved: [u8; 4],             //  [84..88]
+    pub locator: [u8; 40],              //  [88..128]
 }
 const _: () = assert!(size_of::<ObjectRecord>() == 128);
-// Per-object cardinality fields land at fixed offsets — important because
-// they're hot-path on every mutation (tag/attr/relation add/remove).
-const _: () = assert!(std::mem::offset_of!(ObjectRecord, tag_count) == 80);
-const _: () = assert!(std::mem::offset_of!(ObjectRecord, attr_count) == 82);
-const _: () = assert!(std::mem::offset_of!(ObjectRecord, relation_count) == 86);
+const _: () = assert!(std::mem::offset_of!(ObjectRecord, content_kind) == 2);
+const _: () = assert!(std::mem::offset_of!(ObjectRecord, record_version) == 6);
+const _: () = assert!(std::mem::offset_of!(ObjectRecord, length) == 8);
+const _: () = assert!(std::mem::offset_of!(ObjectRecord, stored_length) == 16);
+const _: () = assert!(std::mem::offset_of!(ObjectRecord, content_hash) == 24);
+const _: () = assert!(std::mem::offset_of!(ObjectRecord, created_ns) == 56);
+const _: () = assert!(std::mem::offset_of!(ObjectRecord, modified_ns) == 64);
+const _: () = assert!(std::mem::offset_of!(ObjectRecord, state_ns) == 72);
+const _: () = assert!(std::mem::offset_of!(ObjectRecord, snapshot) == 80);
+const _: () = assert!(std::mem::offset_of!(ObjectRecord, locator) == 88);
 
 // =====================================================================
-// METADATA-DESIGN§1.2 OverflowRecord per-attribute layout — 32 B (spill) or 112 B (inline)
-// `OverflowAttr.flags` is the discriminator that tells a reader how many
-// bytes to consume for the body (the spill arm is 16 B, the inline arm
-// is 96 B; without the flag the variant is unrecoverable).
+// METADATA-DESIGN§1.2 content locators — 40 B each, read in place from ObjectRecord.locator
 // =====================================================================
-pub const OVERFLOW_ATTR_FLAG_SPILL: u8 = 1 << 0;
+#[repr(C)]
+pub struct ExtentLocator {
+    pub replicas: [ReplicaRef; 4],      //  [0..32]
+    pub generations: [u16; 4],          // [32..40]
+}
+const _: () = assert!(size_of::<ExtentLocator>() == 40);
+const _: () = assert!(std::mem::offset_of!(ExtentLocator, generations) == 32);
+
+#[repr(C)]
+pub struct ChunksLocator {
+    pub params: [u8; 16],               //  [0..16]  ChunkParamsRecord
+    pub _reserved: [u8; 24],            // [16..40]
+}
+const _: () = assert!(size_of::<ChunksLocator>() == 40);
+
+#[repr(C)]
+pub struct RemoteLocator {
+    pub origin_node: u16,               //  [0..2]
+    pub _reserved: [u8; 38],            //  [2..40]
+}
+const _: () = assert!(size_of::<RemoteLocator>() == 40);
 
 // ENGINE-DESIGN§1.2 BlobRef — 16 B, bucket-relative; a length in place of a generation.
 #[repr(C)]
@@ -585,43 +596,8 @@ const _: () = assert!(std::mem::offset_of!(BlobRef, sector) == 2);
 const _: () = assert!(std::mem::offset_of!(BlobRef, bucket_no) == 4);
 const _: () = assert!(std::mem::offset_of!(BlobRef, length) == 8);
 
-#[repr(C)]
-pub struct OverflowAttrHead {                // 16 B common prefix
-    pub flags: u8,                           // OVERFLOW_ATTR_FLAG_*
-    pub _pad0: [u8; 3],                      // align `key` to u32
-    pub key: u32,
-    pub value_hash: u64,
-}
-const _: () = assert!(size_of::<OverflowAttrHead>() == 16);
-const _: () = assert!(std::mem::offset_of!(OverflowAttrHead, key) == 4);
-const _: () = assert!(std::mem::offset_of!(OverflowAttrHead, value_hash) == 8);
-
-// Inline-body variant: head + 96 B value.
-#[repr(C)]
-pub struct OverflowAttrInline {
-    pub head: OverflowAttrHead,
-    pub inline_value: [u8; 96],
-}
-const _: () = assert!(size_of::<OverflowAttrInline>() == 112);
-
-// Spill-body variant: head + BlobRef (no length needed inline, the
-// referenced extent carries it).
-#[repr(C)]
-pub struct OverflowAttrSpill {
-    pub head: OverflowAttrHead,
-    pub spill: BlobRef,
-}
-const _: () = assert!(size_of::<OverflowAttrSpill>() == 32);
-
-// The inline arm is exactly 80 B larger than the spill arm — the delta
-// between a 96 B inline value and a 16 B BlobRef.
-const _: () = assert!(
-    size_of::<OverflowAttrInline>() - size_of::<OverflowAttrSpill>()
-        == 96 - size_of::<BlobRef>()
-);
-
 // =====================================================================
-// METADATA-DESIGN§2.1 ObjectLocation — 48 B, ReplicaRef — 8 B
+// METADATA-DESIGN§2.1 ReplicaRef — 8 B
 // ReplicaRef is bucket-relative, mirroring BackpointerKey's layout
 // (METADATA-DESIGN§2.2) so move/scrub/resilver paths share field-level conversions.
 // Per-disk reach: 2^32 buckets × bucket_size = 4 PiB (1 MiB buckets)
@@ -634,20 +610,6 @@ pub struct ReplicaRef {
     pub bucket_no: u32,
 }
 const _: () = assert!(size_of::<ReplicaRef>() == 8);
-
-// Symmetric replicas: every physical copy lives in replicas[0..replica_count].
-// No distinguished "primary"; replicas[0] is read-preferred by convention.
-// replica_count is ground-truth cardinality (≤ 4); enumerating it from
-// backpointers must yield exactly replica_count matches.
-#[repr(C, align(8))]
-pub struct ObjectLocation {
-    pub flags: u8,
-    pub replica_count: u8,
-    pub _pad: [u8; 6],
-    pub extent_length: u64,
-    pub replicas: [ReplicaRef; 4],
-}
-const _: () = assert!(size_of::<ObjectLocation>() == 48);
 
 // =====================================================================
 // METADATA-DESIGN§2.2 BackpointerKey — 32 B, BackpointerValue — 8 B

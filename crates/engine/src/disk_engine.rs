@@ -20,7 +20,7 @@
 //! [zone.offset + 768 KiB]            Postings root region     (256 KiB)
 //! [zone.offset + 1024 KiB]           TermTable region         (256 KiB)
 //! [zone.offset + 1280 KiB]           ObjectTable region       (256 KiB)
-//! [zone.offset + 1536 KiB]           LocationTable region     (256 KiB)
+//! [zone.offset + 1536 KiB]           unused                   (256 KiB)
 //! [zone.offset + 1792 KiB]           Ontology region          (256 KiB)
 //! [zone.offset + 2048 KiB]           Subscriptions region     (256 KiB)
 //! [zone.offset + 2304 KiB]           BackpointerTable region  (256 KiB)
@@ -76,7 +76,7 @@ use std::{
 use ciborium::{de::from_reader, ser::into_writer};
 use log::trace;
 use mimisbrunnr_index::{ChunkIndex, ForwardIndex, PostingsArea, SequenceIndex, TermIndex};
-use mimisbrunnr_meta::{BackpointerTable, LocationTable, ObjectTable};
+use mimisbrunnr_meta::{BackpointerTable, ObjectTable};
 
 /// Per-index slot offsets within the index zone: twelve
 /// dedicated 256 KiB BTREE-DESIGN§1 B+ tree regions, pushing the legacy CBOR blob
@@ -92,8 +92,6 @@ pub(crate) const POSTINGS_ROOT_REGION_OFFSET: u64 = 768 * 1024;
 pub(crate) const TERM_TABLE_REGION_OFFSET: u64 = 1024 * 1024;
 /// See [`CHUNK_INDEX_REGION_OFFSET`].
 pub(crate) const OBJECT_TABLE_REGION_OFFSET: u64 = 1280 * 1024;
-/// See [`CHUNK_INDEX_REGION_OFFSET`].
-pub(crate) const LOCATION_TABLE_REGION_OFFSET: u64 = 1536 * 1024;
 /// See [`CHUNK_INDEX_REGION_OFFSET`].
 pub(crate) const ONTOLOGY_REGION_OFFSET: u64 = 1792 * 1024;
 /// See [`CHUNK_INDEX_REGION_OFFSET`].
@@ -188,7 +186,6 @@ fn seed_root_pointer(
     root.postings_root = root_ref_for(addressing, zone_offset, POSTINGS_ROOT_REGION_OFFSET)?;
     root.term_table_root = root_ref_for(addressing, zone_offset, TERM_TABLE_REGION_OFFSET)?;
     root.object_table_root = root_ref_for(addressing, zone_offset, OBJECT_TABLE_REGION_OFFSET)?;
-    root.location_table_root = root_ref_for(addressing, zone_offset, LOCATION_TABLE_REGION_OFFSET)?;
     root.ontology_root = root_ref_for(addressing, zone_offset, ONTOLOGY_REGION_OFFSET)?;
     root.subscriptions_root = root_ref_for(addressing, zone_offset, SUBSCRIPTIONS_REGION_OFFSET)?;
     root.backpointer_root = root_ref_for(addressing, zone_offset, BACKPOINTER_TABLE_REGION_OFFSET)?;
@@ -263,7 +260,7 @@ pub struct DiskEngine {
 #[derive(Debug, Serialize, Deserialize)]
 struct IndexBlob {
     // Forward / tag / range / chunk / kv indices, the
-    // object_table / location_table tables, and the ontology /
+    // object table, and the ontology /
     // subscriptions modules live in dedicated 256 KiB BTREE-DESIGN§1
     // B+ tree regions; their bytes are not carried here.
     unix_paths_bytes: Vec<u8>,
@@ -385,7 +382,6 @@ impl DiskEngine {
             primary_addressing(&superblock),
             zone_offset,
             superblock.active_root_pointer(),
-            config.node_id,
         )?;
 
         // 1b. Restore everything else from the legacy CBOR blob (if any).
@@ -475,7 +471,6 @@ impl DiskEngine {
             primary_addressing(&superblock),
             zone_offset,
             superblock.active_root_pointer(),
-            config.node_id,
         )?;
 
         // Restore everything else from the legacy CBOR blob (if any).
@@ -577,14 +572,13 @@ impl DiskEngine {
             .sequences
             .flush_to_region(dev, block_ref_offset(active.sequences_root, addressing)?)
             .map_err(EngineError::from)?;
-        self.engine
-            .object_table
-            .flush_to_region(dev, block_ref_offset(active.object_table_root, addressing)?)
-            .map_err(EngineError::from)?;
-        self.engine
-            .location_table
-            .flush_to_region(dev, block_ref_offset(active.location_table_root, addressing)?)
-            .map_err(EngineError::from)?;
+        // Records change only with creation, content and state; tagging leaves them clean.
+        if self.engine.object_table.is_dirty() {
+            self.engine
+                .object_table
+                .flush_to_region(dev, block_ref_offset(active.object_table_root, addressing)?)
+                .map_err(EngineError::from)?;
+        }
         self.engine
             .ontology
             .flush_to_region(dev, block_ref_offset(active.ontology_root, addressing)?)
@@ -647,7 +641,6 @@ impl DiskEngine {
     pub fn load_index_state(&mut self) -> Result<(), EngineError> {
         let zone_offset = self.superblock.index_zone.offset;
         let root = *self.superblock.active_root_pointer();
-        let node_id = self.config.node_id;
 
         // Migrated indices and tables first.
         load_all_regions(
@@ -656,7 +649,6 @@ impl DiskEngine {
             primary_addressing(&self.superblock),
             zone_offset,
             &root,
-            node_id,
         )?;
 
         // Legacy CBOR blob (oplog + unix_paths + scalars + transient
@@ -742,6 +734,9 @@ impl DiskEngine {
             }
             self.engine.note_journaled(lsn);
             self.wal.note_replayed(&entry);
+            if let Ok(WalOp::AddTag(add)) = WalOp::decode(kind, &entry.payload) {
+                self.move_out_if_encrypted(ObjectId::from_u64(add.oid));
+            }
         }
         self.engine.settle_ontology()?;
         self.wal.set_pins(self.engine.journal_pins());
@@ -894,6 +889,7 @@ impl DiskEngine {
             return Err(EngineError::ReadOnly);
         }
         self.engine.add_tag(oid, tag)?;
+        self.move_out_if_encrypted(oid);
         self.append_wal(&OpKind::AddTag { oid, tag }, durability)?;
         Ok(())
     }
@@ -1051,6 +1047,15 @@ impl DiskEngine {
         if self.read_only {
             return Err(EngineError::ReadOnly);
         }
+        // At most 40 bytes live in the record, unless the object's policy encrypts it
+        // (METADATA-DESIGN§1.2 `Inline`).
+        if plaintext.len() <= mimisbrunnr_meta::LOCATOR_SIZE && !self.engine.policy_encrypts(oid) {
+            let content_hash = self.engine.write_inline(oid, plaintext)?;
+            self.blobs.remove(&oid.local_seq());
+            self.append_wal(&OpKind::WriteInline { oid, content_hash, data: plaintext.to_vec() }, durability)?;
+            let size = plaintext.len() as u64;
+            return Ok(BlobWriteResult { content_hash, original_size: size, stored_size: size, data: plaintext.to_vec() });
+        }
         let res = self.engine.write_blob(oid, plaintext)?;
         self.blobs.insert(oid.local_seq(), res.data.clone());
         self.append_wal(
@@ -1069,10 +1074,22 @@ impl DiskEngine {
     /// never been written. The bytes returned are the **post-transform**
     /// payload (whatever `write_blob` stored).
     ///
-    /// TODO(BLOB2): read from the blob zone via `ObjectLocation`
-    /// (chunked / replicated) and run the inverse transform pipeline.
+    /// `Inline` content is read from the record.
+    /// TODO(BLOB2): read what the record's locator names and run the inverse
+    /// transform pipeline.
     pub fn read_blob(&self, oid: ObjectId) -> Result<Option<Vec<u8>>, EngineError> {
+        if let Some(content) = self.engine.object_table.get(oid.to_u64()).and_then(|record| record.inline_content()) {
+            return Ok(Some(content.to_vec()));
+        }
         Ok(self.blobs.get(&oid.local_seq()).cloned())
+    }
+
+    /// An `Inline` object whose policy has come to encrypt it moves its content out of
+    /// the record, in the same commit as the tag that brought the policy (METADATA-DESIGN§1.2).
+    fn move_out_if_encrypted(&mut self, oid: ObjectId) {
+        if let Some(content) = self.engine.move_out_if_encrypted(oid) {
+            self.blobs.insert(oid.local_seq(), content);
+        }
     }
 
     /// Subscribe through the in-memory engine; no WAL entry. Subscriptions
@@ -1212,19 +1229,12 @@ impl DiskEngine {
 /// offsets in the index zone; per ALLOCATION-DESIGN§1.2 they're meant to live on
 /// per-disk roots (`DiskDescriptorOnDisk.{buckets_root, freespace_root}`)
 /// — the per-disk split is ALLOCATION4 / ALLOCATION5.
-///
-/// `node_id` is needed by [`LocationTable::load_from_region`]
-/// to reconstruct the full `ObjectId.to_u64()` keys from the leaf's
-/// `oid_local` slot index. Single-node pools pass their own node id;
-/// multi-node cluster recovery (CLUSTER5) needs cross-reference against
-/// `ObjectTable`.
 fn load_all_regions<D: BlockDevice>(
     engine: &mut Engine,
     device: &D,
     addressing: DiskAddressing,
     zone_offset: u64,
     root: &mimisbrunnr_storage::RootPointer,
-    node_id: u16,
 ) -> Result<(), EngineError> {
     let root = *root;
     let offset = |block_ref: BlockRef| block_ref_offset(block_ref, addressing);
@@ -1259,11 +1269,6 @@ fn load_all_regions<D: BlockDevice>(
     } else {
         ObjectTable::load_from_region(device, offset(root.object_table_root)?)?
     };
-    engine.location_table = if root.location_table_root.is_null() {
-        LocationTable::default()
-    } else {
-        LocationTable::load_from_region(device, offset(root.location_table_root)?, node_id)?
-    };
     engine.ontology = if root.ontology_root.is_null() {
         OntologyState::default()
     } else {
@@ -1294,7 +1299,7 @@ fn build_index_blob(
     engine: &Engine,
     blobs: &HashMap<u64, Vec<u8>>,
 ) -> Result<IndexBlob, EngineError> {
-    // object_table, location_table, ontology, subscriptions, and
+    // object_table, ontology, subscriptions, and
     // every index live in dedicated 256 KiB BTREE-DESIGN§1 B+
     // tree regions; they are not carried in the legacy blob.
     Ok(IndexBlob {
@@ -1343,7 +1348,7 @@ fn read_index_blob(
 
 fn apply_index_blob(engine: &mut Engine, blob: IndexBlob) {
     // Forward / tag / range / chunk / kv indices, plus
-    // object_table / location_table / ontology / subscriptions, all live
+    // object_table / ontology / subscriptions, all live
     // in dedicated B+ tree regions; the engine fields are populated by
     // the per-region loaders in `load_index_state` before this function
     // runs. The legacy blob carries only unix_paths, oplog, and a

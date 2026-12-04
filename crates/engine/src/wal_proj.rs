@@ -31,7 +31,7 @@ use mimisbrunnr_journal::{
     AddRelation as WalAddRelation, AddTag as WalAddTag, CreateObject as WalCreateObject,
     DeleteObject as WalDeleteObject, RemoveAttr as WalRemoveAttr,
     RemoveRelation as WalRemoveRelation, RemoveTag as WalRemoveTag, RenumberSequence, SetAttr as WalSetAttr,
-    SetOrder, WalOp, WalOpKind, WriteBlob as WalWriteBlob,
+    SetOrder, WalOp, WalOpKind, WriteBlob as WalWriteBlob, WriteInline,
 };
 
 use crate::{Engine, EngineError, OpKind};
@@ -101,6 +101,9 @@ pub fn project_op(op: &OpKind) -> WalOp {
             extent_sum: 0,
             replicas: Default::default(),
         }),
+        OpKind::WriteInline { oid, content_hash, data } => {
+            WalOp::WriteInline(WriteInline { oid: oid.to_u64(), content_hash: *content_hash, data: data.clone() })
+        }
     }
 }
 
@@ -166,11 +169,11 @@ pub fn replay_wal_op(
         }
         WalOp::SetOrder(p) => engine.apply_set_order(ObjectId::from_u64(p.oid), p.term_id, p.order)?,
         WalOp::RenumberSequence(p) => engine.apply_renumber(p.term_id),
+        WalOp::WriteInline(p) => engine.replay_write_inline(ObjectId::from_u64(p.oid), &p.data, p.content_hash)?,
         // Ops outside the engine's mutation surface — silently skipped during
         // replay. Each is owned by its own subsystem and recovered there.
         WalOp::Checkpoint(_)
         | WalOp::SetRelationAnnotation(_)
-        | WalOp::WriteInline(_)
         | WalOp::AppendChunks(_)
         | WalOp::ReplaceChunks(_)
         | WalOp::TruncateChunks(_)

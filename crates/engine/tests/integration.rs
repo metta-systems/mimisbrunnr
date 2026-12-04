@@ -381,9 +381,9 @@ fn write_blob_updates_object_record_metadata() {
     let res = e.write_blob(oid, b"hello world").unwrap();
     assert_eq!(res.original_size, 11);
     let rec = e.object_table.get(oid.to_u64()).unwrap();
-    assert_eq!(rec.blob_length, 11);
-    assert_eq!(rec.stored_size, 11);
+    assert_eq!((rec.length, rec.stored_length), (11, 11));
     assert_eq!(rec.content_hash, res.content_hash);
+    assert_eq!(rec.content_kind().unwrap(), mimisbrunnr_meta::ContentKind::Extent);
 }
 
 #[test]
@@ -1668,7 +1668,7 @@ fn migrated_indices_persist_across_commit_drop_open() {
 }
 
 // ----------------------------------------------------------------------
-// Per-region object table / location table / backpointer table
+// Per-region object table / backpointer table
 // ----------------------------------------------------------------------
 
 #[test]
@@ -1685,7 +1685,6 @@ fn fresh_pool_open_before_first_commit_sees_empty_r1b3_tables() {
     }
     let de = DiskEngine::open(&cfg_path).unwrap();
     assert_eq!(de.engine.object_table.len(), 0);
-    assert_eq!(de.engine.location_table.len(), 0);
     assert_eq!(de.engine.backpointer_table.len(), 0);
     assert_eq!(de.engine.bucket_alloc.len(), 0);
     assert_eq!(de.engine.freespace_lru.len(), 0);
@@ -1705,48 +1704,130 @@ fn r1b3_object_table_persists_across_commit_drop_open() {
 
     let pre_objects = de.engine.object_table.len();
     assert_eq!(pre_objects, 2);
+    let records: Vec<_> = [oid1, oid2].map(|oid| *de.engine.object_table.get(oid.to_u64()).unwrap()).into();
     de.checkpoint().unwrap();
     drop(de);
 
     let de2 = DiskEngine::open(&cfg_path).unwrap();
     assert_eq!(de2.engine.object_table.len(), pre_objects);
-    let r1 = de2.engine.object_table.get(oid1.to_u64()).expect("oid1 missing");
-    assert_eq!(r1.id, oid1.to_u64());
-    let r2 = de2.engine.object_table.get(oid2.to_u64()).expect("oid2 missing");
-    assert_eq!(r2.id, oid2.to_u64());
+    for (oid, record) in [oid1, oid2].into_iter().zip(records) {
+        assert_eq!(de2.engine.object_table.get(oid.to_u64()), Some(&record));
+    }
 }
 
 #[test]
-fn r1b3_location_table_persists_across_commit_drop_open() {
-    use mimisbrunnr_meta::{ObjectLocation, ReplicaRef};
+fn tagging_leaves_the_record_untouched_while_the_forward_entry_times_the_change() {
+    let tmp = TempDir::new().unwrap();
+    let (cfg, cfg_path) = small_pool(&tmp);
+    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let oid = de.create_object(SYNC).unwrap();
+    de.checkpoint().unwrap();
+    let record = *de.engine.object_table.get(oid.to_u64()).unwrap();
+    assert!(!de.engine.object_table.is_dirty());
+
+    for index in 0..20 {
+        let tag = de.engine.register_tag(&format!("tag-{index}"));
+        de.add_tag(oid, tag, SYNC).unwrap();
+    }
+    for index in 0..5 {
+        let key = de.engine.register_tag(&format!("key-{index}"));
+        de.set_attr(oid, key, Value::Int(index), SYNC).unwrap();
+    }
+    assert!(!de.engine.object_table.is_dirty(), "the record leaf is not dirtied by tagging");
+    assert_eq!(de.engine.object_table.get(oid.to_u64()), Some(&record));
+    assert!(de.engine.forward_index.entry(oid).unwrap().modified_ns > record.modified_ns);
+    de.checkpoint().unwrap();
+    drop(de);
+
+    let de = DiskEngine::open(&cfg_path).unwrap();
+    assert_eq!(de.engine.object_table.get(oid.to_u64()), Some(&record));
+    assert_eq!(de.engine.assertions_of(oid).len(), 25);
+}
+
+#[test]
+fn forty_bytes_are_stored_inline_and_forty_one_move_out_of_the_record() {
+    use mimisbrunnr_meta::ContentKind;
+    let tmp = TempDir::new().unwrap();
+    let (cfg, cfg_path) = small_pool(&tmp);
+    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let oid = de.create_object(SYNC).unwrap();
+    let small = [0x42u8; 40];
+    de.write_blob(oid, &small, SYNC).unwrap();
+    let kind = |de: &DiskEngine| de.engine.object_table.get(oid.to_u64()).unwrap().content_kind().unwrap();
+    assert_eq!(kind(&de), ContentKind::Inline);
+    assert!(de.blobs.is_empty() && de.engine.backpointer_table.is_empty(), "no blob space, no backpointer");
+    assert_eq!(de.read_blob(oid).unwrap().as_deref(), Some(&small[..]));
+    drop(de); // journaled only: replay puts the bytes back in the record
+
+    let mut de = DiskEngine::open(&cfg_path).unwrap();
+    assert_eq!(kind(&de), ContentKind::Inline);
+    assert_eq!(de.read_blob(oid).unwrap().as_deref(), Some(&small[..]));
+    let larger = [0x43u8; 41];
+    de.write_blob(oid, &larger, SYNC).unwrap();
+    assert_eq!(kind(&de), ContentKind::Extent);
+    assert_eq!(de.read_blob(oid).unwrap().as_deref(), Some(&larger[..]));
+    de.checkpoint().unwrap();
+    drop(de);
+
+    let de = DiskEngine::open(&cfg_path).unwrap();
+    assert_eq!(kind(&de), ContentKind::Extent);
+    assert_eq!(de.read_blob(oid).unwrap().as_deref(), Some(&larger[..]));
+}
+
+const ENCRYPTING: &str = r#"
+[module]
+id = "secrets"
+version = "1.0.0"
+name = "Secrets"
+
+[[tags]]
+name = "secret"
+kind = "label"
+storage = { encryption = "xts" }
+"#;
+
+/// In memory only: a tag record cannot persist an encryption policy yet (TODO(ENCRYPTION6)),
+/// so the disk engine's write and tag paths are exercised end to end there.
+#[test]
+fn an_encrypting_policy_keeps_content_out_of_the_record_and_moves_inline_content_out() {
+    use mimisbrunnr_meta::ContentKind;
+    let mut e = Engine::new(1);
+    e.install_ontology_module(OntologyModule::from_toml(ENCRYPTING).unwrap()).unwrap();
+    let secret = e.resolve_tag_name("secret").unwrap();
+    let oid = e.create_object();
+    let content = [0x30u8; 30];
+    e.write_inline(oid, &content).unwrap();
+    assert!(!e.policy_encrypts(oid));
+    assert_eq!(e.move_out_if_encrypted(oid), None, "no policy, nothing moves");
+
+    e.add_tag(oid, secret).unwrap();
+    assert!(e.policy_encrypts(oid), "the tag's policy sets an encryption mode");
+    assert_eq!(e.move_out_if_encrypted(oid).as_deref(), Some(&content[..]));
+    let record = e.object_table.get(oid.to_u64()).unwrap();
+    assert_eq!((record.content_kind().unwrap(), record.length), (ContentKind::Extent, 30));
+    assert_eq!(e.move_out_if_encrypted(oid), None, "moved once");
+}
+
+#[test]
+fn an_extent_locator_persists_across_checkpoint_drop_open() {
+    use mimisbrunnr_meta::{ExtentLocator, ReplicaRef};
 
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
     let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
     let oid = de.create_object(SYNC).unwrap();
 
-    // Inject a location directly (engine doesn't drive blob-zone allocation
-    // yet — that's ENGINE5). The persistence round-trip is what we care about.
-    let r = ReplicaRef {
-        disk_id: 0,
-        sector_offset: 5,
-        bucket_no: 42,
-    };
-    let loc = ObjectLocation::new(0x4000, &[r]).unwrap();
-    de.engine.location_table.insert(oid.to_u64(), loc);
+    // Inject a locator directly (no blob allocation yet, BLOB1); the round-trip is what counts.
+    let replica = ReplicaRef { disk_id: 0, sector_offset: 5, bucket_no: 42 };
+    let extent = ExtentLocator { replicas: [replica, ReplicaRef::default(), ReplicaRef::default(), ReplicaRef::default()], generations: [3, 0, 0, 0] };
+    de.engine.object_table.get_mut(oid.to_u64()).unwrap().set_extent(&extent, 1, 0x4000, 0x4000, [9; 32]);
     de.checkpoint().unwrap();
     drop(de);
 
     let de2 = DiskEngine::open(&cfg_path).unwrap();
-    assert_eq!(de2.engine.location_table.len(), 1);
-    let got = de2
-        .engine
-        .location_table
-        .get(oid.to_u64())
-        .expect("location missing after round-trip");
-    assert_eq!(got.header.replica_count, 1);
-    assert_eq!(got.header.extent_length, 0x4000);
-    assert_eq!(got.active_replicas()[0].bucket_no, 42);
+    let record = de2.engine.object_table.get(oid.to_u64()).expect("record missing after round-trip");
+    assert_eq!((record.replica_count, record.length), (1, 0x4000));
+    assert_eq!(record.extent(), Some(extent));
 }
 
 #[test]
@@ -1793,7 +1874,7 @@ fn all_ten_migrated_structures_round_trip_together() {
     use mimisbrunnr_meta::{BackpointerKey, BackpointerValue, OwnerKind};
 
     // ChunkIndex + KvIndex + ForwardIndex + TagIndex + RangeIndex +
-    // ObjectTable + LocationTable + Ontology + Subscriptions +
+    // ObjectTable + Ontology + Subscriptions +
     // BackpointerTable — commit, drop, re-open; each must survive.
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
@@ -1860,9 +1941,6 @@ fn all_ten_migrated_structures_round_trip_together() {
     // Ontology + Subscriptions: both seeded above; resolve_tag_name above
     // already confirmed ontology, and the subscription count must be 1.
     assert_eq!(de2.engine.subscriptions.subscriptions.len(), 1);
-    // LocationTable: empty in this test (no manual insert) — confirms
-    // that an empty dedicated region round-trips correctly.
-    assert_eq!(de2.engine.location_table.len(), 0);
 }
 
 // ----------------------------------------------------------------------
@@ -1964,7 +2042,7 @@ fn all_twelve_migrated_structures_round_trip_together() {
     use mimisbrunnr_storage::{BucketAllocEntry, BucketKind};
 
     // ChunkIndex + KvIndex + ForwardIndex + TagIndex + RangeIndex +
-    // ObjectTable + LocationTable + Ontology + Subscriptions +
+    // ObjectTable + Ontology + Subscriptions +
     // BackpointerTable + BucketAllocTable + FreespaceLru — commit,
     // drop, re-open; each must survive.
     let tmp = TempDir::new().unwrap();
@@ -2053,7 +2131,6 @@ fn rootpointer_slots_populated_post_create() {
     assert!(!r.postings_root.is_null(), "postings_root");
     assert!(!r.term_table_root.is_null(), "term_table_root");
     assert!(!r.object_table_root.is_null(), "object_table_root");
-    assert!(!r.location_table_root.is_null(), "location_table_root");
     assert!(!r.ontology_root.is_null(), "ontology_root");
     assert!(!r.subscriptions_root.is_null(), "subscriptions_root");
     assert!(!r.backpointer_root.is_null(), "backpointer_root");
@@ -2130,6 +2207,7 @@ fn object_table_on_disk_is_a_region_of_records() {
     let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
     let oid = de.create_object(SYNC).unwrap();
     de.checkpoint().unwrap();
+    let written = *de.engine.object_table.get(oid.to_u64()).unwrap();
 
     let object_table_root = de.superblock.active_root_pointer().object_table_root;
     let offset = object_table_root.byte_offset(de.superblock.bucket_size_log2);
@@ -2145,8 +2223,7 @@ fn object_table_on_disk_is_a_region_of_records() {
         .lookup(&dev, &ObjectTableKey::current(oid.to_u64()))
         .unwrap()
         .expect("the record is stored under its oid");
-    let record: ObjectRecord = *bytemuck::from_bytes(value.as_bytes());
-    assert_eq!(record.id, oid.to_u64());
+    assert_eq!(ObjectRecord::decode(value.as_bytes()).unwrap(), written);
 }
 
 fn small_pool_disk_path(tmp: &TempDir) -> std::path::PathBuf {

@@ -479,7 +479,7 @@ mod tests {
 
         let (_dir, dev) = fresh_device();
         let mut objects = crate::ObjectTable::new();
-        objects.insert(crate::ObjectRecord::new(1));
+        objects.insert(1, crate::ObjectRecord::new());
         objects.flush_to_region(&dev, 0).unwrap();
         assert!(matches!(
             BackpointerTable::load_from_region(&dev, 0),

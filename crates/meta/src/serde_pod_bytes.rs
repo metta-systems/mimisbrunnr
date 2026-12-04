@@ -1,7 +1,7 @@
 //! Serde helper for fixed-size POD byte images used by the CBOR sorted-run
 //! CBOR persistence path.
 //!
-//! `ObjectRecord` (128 B), `ObjectLocation` (48 B), and `BackpointerKey` /
+//! `ObjectRecord` (128 B) and `BackpointerKey` /
 //! `BackpointerValue` (8 / 24 B) are `#[repr(C)]` `Pod` types whose on-disk layout is spec-pinned by METADATA-DESIGN§1/METADATA-DESIGN§2. We
 //! serialise their byte image (via `bytemuck::bytes_of`) rather than
 //! field-by-field — the CBOR wire form then carries the exact POD bytes

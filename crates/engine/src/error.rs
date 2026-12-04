@@ -62,6 +62,10 @@ pub enum EngineError {
     #[error("{oid} does not carry collection term {term_id:#x}")]
     NotInCollection { oid: ObjectId, term_id: u64 },
 
+    /// Content larger than a record's locator cannot be stored inline.
+    #[error("{0} bytes do not fit inline in a record")]
+    InlineTooLarge(usize),
+
     /// Order slots exist only in ordered and ranked collections.
     #[error("term {term_id:#x} is not an ordered or ranked collection")]
     NotSequenced { term_id: u64 },

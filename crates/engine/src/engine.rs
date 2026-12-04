@@ -1,6 +1,6 @@
 //! [`Engine`] — central in-memory state holder (SPECIFICATION-DESIGN§15).
 //!
-//! Owns every in-memory mirror (object table, location table, all five
+//! Owns every in-memory mirror (object table, all five
 //! indices, ontology state, subscriptions, path contexts, oplog) plus the
 //! HLC clock and the transform pipeline configuration. Mutations land in the
 //! mirrors first; the durable WAL append happens at the [`crate::DiskEngine`]
@@ -8,7 +8,7 @@
 
 use mimisbrunnr_index::{ChunkIndex, ForwardIndex, SequenceIndex, TermIndex};
 use mimisbrunnr_meta::{
-    BackpointerTable, LocationTable, OBJECT_RECORD_SIZE, ObjectRecord, ObjectTable,
+    BackpointerTable, ExtentLocator, OBJECT_RECORD_SIZE, ObjectRecord, ObjectTable,
 };
 use mimisbrunnr_ontology::{ClosureTables, InstallResult, OntologyModule, OntologyState};
 use mimisbrunnr_query::QueryExecutor;
@@ -18,6 +18,16 @@ use mimisbrunnr_types::{
     Assertion, ChangeInterest, NodeId, ObjectId, ObjectState, Query, SubscriptionId,
     TagId, TagOrigin, TagSemantics, Value, ValueType,
 };
+
+/// The record of an object created, live, at `created_ns`, with no content yet.
+fn live_record(created_ns: i64) -> ObjectRecord {
+    let mut record = ObjectRecord::new();
+    record.set_state(ObjectState::Active);
+    record.created_ns = created_ns;
+    record.modified_ns = created_ns;
+    record.state_ns = created_ns;
+    record
+}
 
 /// The value type `value` is of.
 fn value_type_of(value: &Value) -> ValueType {
@@ -50,7 +60,6 @@ pub struct BlobWriteResult {
 /// In-memory engine state.
 pub struct Engine {
     pub object_table: ObjectTable,
-    pub location_table: LocationTable,
     /// Backpointer table — METADATA-DESIGN§2.2. Snapshot-agnostic. The engine
     /// doesn't drive backpointer mutations yet (ENGINE5), but
     /// the field is present so the empty table round-trips through
@@ -114,7 +123,6 @@ impl Engine {
     pub fn new(node_id: NodeId) -> Self {
         Self {
             object_table: ObjectTable::new(),
-            location_table: LocationTable::new(),
             backpointer_table: BackpointerTable::new(),
             bucket_alloc: BucketAllocTable::new(),
             freespace_lru: FreespaceLru::new(),
@@ -153,11 +161,7 @@ impl Engine {
         let oid = ObjectId::from_parts(self.node_id, local);
 
         let ts = self.clock.now();
-        let mut rec = ObjectRecord::new(oid.to_u64());
-        rec.set_state(ObjectState::Active);
-        rec.created_ns = ts.physical_ns;
-        rec.modified_ns = ts.physical_ns;
-        self.object_table.insert(rec);
+        self.object_table.insert(oid.to_u64(), live_record(ts.physical_ns));
 
         // Engine-level oplog. LSN 0 — DiskEngine overwrites with the WAL LSN
         // when persisted.
@@ -180,12 +184,11 @@ impl Engine {
             .ok_or(EngineError::ObjectNotFound(oid))?;
         let ts = self.clock.now();
         rec.set_state(ObjectState::Tombstoned);
-        rec.modified_ns = ts.physical_ns;
+        rec.state_ns = ts.physical_ns;
 
         // Drop from indices.
         self.remove_postings(oid);
         let _ = self.forward_index.remove_object(oid);
-        self.location_table.remove(raw);
 
         self.oplog
             .record(OpKind::DeleteObject { oid }, 0, ts);
@@ -421,15 +424,11 @@ impl Engine {
             return Err(EngineError::ObjectNotFound(oid));
         }
         let ts = self.clock.now();
-        let added = self.apply_add_tag(oid, tag, ts.physical_ns);
+        // The record is untouched: the forward entry times assertion changes.
+        self.apply_add_tag(oid, tag, ts.physical_ns);
         // Watch hook only for the direct tag: implied tags follow from it.
         self.subscriptions
             .on_tag_added(oid, tag, 0, ts.physical_ns);
-
-        if added && let Some(rec) = self.object_table.get_mut(raw) {
-            rec.tag_count = rec.tag_count.saturating_add(1);
-            rec.modified_ns = ts.physical_ns;
-        }
 
         self.oplog.record(OpKind::AddTag { oid, tag }, 0, ts);
         Ok(())
@@ -443,12 +442,7 @@ impl Engine {
             return Err(EngineError::ObjectNotFound(oid));
         }
         let ts = self.clock.now();
-        if self.apply_remove_tag(oid, tag, ts.physical_ns)
-            && let Some(rec) = self.object_table.get_mut(raw)
-        {
-            rec.tag_count = rec.tag_count.saturating_sub(1);
-            rec.modified_ns = ts.physical_ns;
-        }
+        self.apply_remove_tag(oid, tag, ts.physical_ns);
 
         self.subscriptions
             .on_tag_removed(oid, tag, 0, ts.physical_ns);
@@ -476,14 +470,8 @@ impl Engine {
         }
         let ts = self.clock.now();
         let term_id = self.terms.intern(key, &value)?;
-        let added = self.apply_add_term(oid, term_id, ts.physical_ns)?;
-        let replaced = self.replace_single_value(oid, key, term_id, ts.physical_ns);
-        if (added || replaced > 0)
-            && let Some(rec) = self.object_table.get_mut(raw)
-        {
-            rec.attr_count = rec.attr_count.saturating_add(u16::from(added)).saturating_sub(replaced);
-            rec.modified_ns = ts.physical_ns;
-        }
+        self.apply_add_term(oid, term_id, ts.physical_ns)?;
+        self.replace_single_value(oid, key, term_id, ts.physical_ns);
 
         self.subscriptions
             .on_content_changed(oid, 0, ts.physical_ns);
@@ -502,12 +490,7 @@ impl Engine {
         if self.terms.term(term_id).is_none() {
             return Err(mimisbrunnr_index::IndexError::UnknownTerm(term_id).into());
         }
-        if self.apply_remove_term(oid, term_id, ts.physical_ns)
-            && let Some(rec) = self.object_table.get_mut(raw)
-        {
-            rec.attr_count = rec.attr_count.saturating_sub(1);
-            rec.modified_ns = ts.physical_ns;
-        }
+        self.apply_remove_term(oid, term_id, ts.physical_ns);
 
         self.subscriptions
             .on_content_changed(oid, 0, ts.physical_ns);
@@ -528,12 +511,7 @@ impl Engine {
         }
         let ts = self.clock.now();
         let term_id = self.terms.intern_relation(predicate, target);
-        if self.apply_add_term(oid, term_id, ts.physical_ns)?
-            && let Some(rec) = self.object_table.get_mut(raw)
-        {
-            rec.relation_count = rec.relation_count.saturating_add(1);
-            rec.modified_ns = ts.physical_ns;
-        }
+        self.apply_add_term(oid, term_id, ts.physical_ns)?;
         self.oplog.record(
             OpKind::AddRelation {
                 oid,
@@ -558,15 +536,8 @@ impl Engine {
             return Err(EngineError::ObjectNotFound(oid));
         }
         let ts = self.clock.now();
-        let removed = self
-            .terms
-            .relation_term_id(predicate, target)
-            .is_some_and(|term_id| self.apply_remove_term(oid, term_id, ts.physical_ns));
-        if removed
-            && let Some(rec) = self.object_table.get_mut(raw)
-        {
-            rec.relation_count = rec.relation_count.saturating_sub(1);
-            rec.modified_ns = ts.physical_ns;
+        if let Some(term_id) = self.terms.relation_term_id(predicate, target) {
+            self.apply_remove_term(oid, term_id, ts.physical_ns);
         }
         self.oplog.record(
             OpKind::RemoveRelation {
@@ -594,9 +565,9 @@ impl Engine {
         let ts = self.clock.now();
         let result: TransformResult = self.transform.apply(plaintext)?;
         if let Some(rec) = self.object_table.get_mut(raw) {
-            rec.content_hash = result.content_hash;
-            rec.blob_length = result.original_size;
-            rec.stored_size = result.stored_size;
+            // TODO(BLOB1): the written extent's replicas; the bytes sit in the legacy
+            // blob map until then.
+            rec.set_extent(&ExtentLocator::default(), 0, result.original_size, result.stored_size, result.content_hash);
             rec.modified_ns = ts.physical_ns;
         }
         self.subscriptions
@@ -616,6 +587,51 @@ impl Engine {
             stored_size: result.stored_size,
             data: result.data,
         })
+    }
+
+    /// Store `content` (at most [`mimisbrunnr_meta::LOCATOR_SIZE`] bytes) in `oid`'s record (METADATA-DESIGN§1.2
+    /// `Inline`); returns its content hash. The caller checks the object's policy sets no
+    /// encryption ([`Self::policy_encrypts`]).
+    pub fn write_inline(&mut self, oid: ObjectId, content: &[u8]) -> Result<[u8; 32], EngineError> {
+        let ts = self.clock.now();
+        let content_hash = mimisbrunnr_transform::ContentHasher::new().hash(content);
+        self.apply_write_inline(oid, content, content_hash, ts.physical_ns)?;
+        self.subscriptions.on_content_changed(oid, 0, ts.physical_ns);
+        self.oplog.record(OpKind::WriteInline { oid, content_hash, data: content.to_vec() }, 0, ts);
+        Ok(content_hash)
+    }
+
+    fn apply_write_inline(&mut self, oid: ObjectId, content: &[u8], content_hash: [u8; 32], modified_ns: i64) -> Result<(), EngineError> {
+        let record = self.object_table.get_mut(oid.to_u64()).ok_or(EngineError::ObjectNotFound(oid))?;
+        if !record.set_inline(content, content_hash) {
+            return Err(EngineError::InlineTooLarge(content.len()));
+        }
+        record.modified_ns = modified_ns;
+        Ok(())
+    }
+
+    /// Whether `oid`'s resolved storage policy sets an encryption mode of its own
+    /// (SPECIFICATION-DESIGN§3.5), which keeps its content out of the record.
+    pub fn policy_encrypts(&self, oid: ObjectId) -> bool {
+        let direct: Vec<TagId> = self.forward_index.direct_tags(oid).into_iter().collect();
+        let policy = self.ontology.resolve_policy(&direct, &mimisbrunnr_types::StoragePolicy::default());
+        policy.encryption.is_some_and(|mode| mode != mimisbrunnr_types::EncryptionMode::None)
+    }
+
+    /// Take an `Inline` object's content out of its record once its policy encrypts it
+    /// (METADATA-DESIGN§1.2), leaving it located elsewhere with the same length and hash;
+    /// `None` when the content is not inline or the policy sets no encryption.
+    pub fn move_out_if_encrypted(&mut self, oid: ObjectId) -> Option<Vec<u8>> {
+        if !self.policy_encrypts(oid) {
+            return None;
+        }
+        let record = self.object_table.get(oid.to_u64())?;
+        let content = record.inline_content()?.to_vec();
+        let (length, content_hash) = (record.length, record.content_hash);
+        let record = self.object_table.get_mut(oid.to_u64())?;
+        // TODO(BLOB1): a real extent or packed slot, encrypted as the policy says (ENCRYPTION5).
+        record.set_extent(&ExtentLocator::default(), 0, length, length, content_hash);
+        Some(content)
     }
 
     /// The index changes not yet flushed are journaled at or before `lsn`.
@@ -771,11 +787,7 @@ impl Engine {
     ) -> Result<(), EngineError> {
         let raw = oid.to_u64();
         if self.object_table.get(raw).is_none() {
-            let mut rec = ObjectRecord::new(raw);
-            rec.set_state(ObjectState::Active);
-            rec.created_ns = created_ns;
-            rec.modified_ns = created_ns;
-            self.object_table.insert(rec);
+            self.object_table.insert(raw, live_record(created_ns));
         }
         let local = oid.local_seq();
         if local >= self.next_oid_local {
@@ -805,14 +817,19 @@ impl Engine {
         oid: ObjectId,
         _lsn: u64,
     ) -> Result<(), EngineError> {
-        let raw = oid.to_u64();
-        if let Some(rec) = self.object_table.get_mut(raw) {
+        if let Some(rec) = self.object_table.get_mut(oid.to_u64()) {
             rec.set_state(ObjectState::Tombstoned);
         }
         self.remove_postings(oid);
         self.forward_index.remove_object(oid);
-        self.location_table.remove(raw);
         Ok(())
+    }
+
+    /// A record for `oid` when replay names an object its checkpoint does not hold.
+    fn ensure_record(&mut self, oid: ObjectId) {
+        if self.object_table.get(oid.to_u64()).is_none() {
+            self.object_table.insert(oid.to_u64(), live_record(0));
+        }
     }
 
     pub(crate) fn replay_add_tag(
@@ -821,11 +838,7 @@ impl Engine {
         tag: TagId,
         _lsn: u64,
     ) -> Result<(), EngineError> {
-        if self.object_table.get(oid.to_u64()).is_none() {
-            let mut rec = ObjectRecord::new(oid.to_u64());
-            rec.set_state(ObjectState::Active);
-            self.object_table.insert(rec);
-        }
+        self.ensure_record(oid);
         // shortcut: replay does not carry entry timestamps here, so a replayed
         // change leaves `modified_ns` at 0 until the next live change.
         self.apply_add_tag(oid, tag, 0);
@@ -852,11 +865,7 @@ impl Engine {
         value: Value,
         _lsn: u64,
     ) -> Result<(), EngineError> {
-        if self.object_table.get(oid.to_u64()).is_none() {
-            let mut rec = ObjectRecord::new(oid.to_u64());
-            rec.set_state(ObjectState::Active);
-            self.object_table.insert(rec);
-        }
+        self.ensure_record(oid);
         // Replay interns in LSN order from the checkpoint's counter, so the
         // value gets the `TermId` it had (INDEX-DESIGN§1.2).
         let term_id = self.terms.intern(key, &value)?;
@@ -885,11 +894,7 @@ impl Engine {
         target: ObjectId,
         _lsn: u64,
     ) -> Result<(), EngineError> {
-        if self.object_table.get(oid.to_u64()).is_none() {
-            let mut rec = ObjectRecord::new(oid.to_u64());
-            rec.set_state(ObjectState::Active);
-            self.object_table.insert(rec);
-        }
+        self.ensure_record(oid);
         let term_id = self.terms.intern_relation(predicate, target);
         self.apply_add_term(oid, term_id, 0)?;
         Ok(())
@@ -915,17 +920,17 @@ impl Engine {
         size: u64,
         _lsn: u64,
     ) -> Result<(), EngineError> {
-        if self.object_table.get(oid.to_u64()).is_none() {
-            let mut rec = ObjectRecord::new(oid.to_u64());
-            rec.set_state(ObjectState::Active);
-            self.object_table.insert(rec);
-        }
+        self.ensure_record(oid);
         if let Some(rec) = self.object_table.get_mut(oid.to_u64()) {
-            rec.content_hash = content_hash;
-            rec.blob_length = size;
-            rec.stored_size = size;
+            // TODO(BLOB1): the journaled extent's replicas.
+            rec.set_extent(&ExtentLocator::default(), 0, size, size, content_hash);
         }
         Ok(())
+    }
+
+    pub(crate) fn replay_write_inline(&mut self, oid: ObjectId, content: &[u8], content_hash: [u8; 32]) -> Result<(), EngineError> {
+        self.ensure_record(oid);
+        self.apply_write_inline(oid, content, content_hash, 0)
     }
 
     // ----------------------------------------------------------------------

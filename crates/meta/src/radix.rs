@@ -1,10 +1,9 @@
-//! Radix-tree address translation for the Object / Location tables
+//! Radix-tree address translation for the object table
 //! (METADATA-DESIGN§1 "Address translation").
 //!
 //! Logical layout:
 //!
-//! - Each leaf holds [`LEAF_RECORDS`] `ObjectRecord`s (or [`LEAF_RECORDS_LOCATION`]
-//!   `ObjectLocation`s in the location table).
+//! - Each leaf holds [`LEAF_RECORDS`] `ObjectRecord`s.
 //! - Each inner node holds [`INNER_FANOUT`] child pointers.
 //! - The tree's *root level* equals the count of inner levels above the leaf;
 //!   `MAX_LEVELS = 3` bounds this and covers the full 48-bit local-id space.
@@ -21,9 +20,6 @@ pub const MAX_LEVELS: usize = 3;
 
 /// `ObjectRecord` slots per leaf node (METADATA-DESIGN§1 "Node capacities").
 pub const LEAF_RECORDS: usize = 2044;
-
-/// `ObjectLocation` slots per location-table leaf node (METADATA-DESIGN§2.1).
-pub const LEAF_RECORDS_LOCATION: usize = 5440;
 
 /// Child-pointer slots per inner node (METADATA-DESIGN§1 "Node capacities").
 pub const INNER_FANOUT: usize = 16380;
@@ -60,9 +56,7 @@ impl RadixPath {
 /// `root_level` inner levels above the leaf (`root_level == 0` means the
 /// tree is leaf-only).
 ///
-/// Uses [`LEAF_RECORDS`] (2044) as the leaf-fanout — i.e. this is the
-/// **object table** translation. The location table leaf-fanout (5440) is
-/// different; reuse [`oid_to_radix_path_with_leaf_fanout`] for that.
+/// Uses [`LEAF_RECORDS`] (2044) as the leaf-fanout.
 ///
 /// Returns `Err(MetaError::OidOutOfRange)` if `oid_local` exceeds the
 /// tree's addressable range or `root_level > MAX_LEVELS`.
@@ -70,17 +64,8 @@ pub fn oid_to_radix_path(oid_local: u64, root_level: u8) -> Result<RadixPath, Me
     oid_to_radix_path_with_leaf_fanout(oid_local, root_level, LEAF_RECORDS as u64)
 }
 
-/// Variant of [`oid_to_radix_path`] for the location table. See
-/// [`LEAF_RECORDS_LOCATION`].
-pub fn oid_to_radix_path_location(
-    oid_local: u64,
-    root_level: u8,
-) -> Result<RadixPath, MetaError> {
-    oid_to_radix_path_with_leaf_fanout(oid_local, root_level, LEAF_RECORDS_LOCATION as u64)
-}
-
 /// Generic version: caller supplies the leaf fanout. Inner fanout is fixed
-/// at [`INNER_FANOUT`] in both the object and location table designs.
+/// at [`INNER_FANOUT`].
 pub fn oid_to_radix_path_with_leaf_fanout(
     oid_local: u64,
     root_level: u8,
@@ -120,11 +105,6 @@ pub fn oid_to_radix_path_with_leaf_fanout(
 /// Inverse of [`oid_to_radix_path`]: rebuild the local id from a path.
 pub fn radix_path_to_oid(path: &RadixPath, root_level: u8) -> u64 {
     radix_path_to_oid_with_leaf_fanout(path, root_level, LEAF_RECORDS as u64)
-}
-
-/// Inverse of [`oid_to_radix_path_location`].
-pub fn radix_path_to_oid_location(path: &RadixPath, root_level: u8) -> u64 {
-    radix_path_to_oid_with_leaf_fanout(path, root_level, LEAF_RECORDS_LOCATION as u64)
 }
 
 /// Generic inverse for caller-supplied leaf fanout.
@@ -190,26 +170,6 @@ mod tests {
             let p = oid_to_radix_path(oid, lvl).unwrap();
             let back = radix_path_to_oid(&p, lvl);
             assert_eq!(back, oid, "round-trip failed for oid={} lvl={}", oid, lvl);
-        }
-    }
-
-    #[test]
-    fn round_trip_location_table_samples() {
-        let cases: &[(u64, u8)] = &[
-            (0, 0),
-            (5439, 0),
-            (5440, 1),
-            (5440 * (INNER_FANOUT as u64), 2),
-            (1_000_000_000_000, 3),
-        ];
-        for (oid, lvl) in cases.iter().copied() {
-            let p = oid_to_radix_path_location(oid, lvl).unwrap();
-            let back = radix_path_to_oid_location(&p, lvl);
-            assert_eq!(
-                back, oid,
-                "location round-trip failed for oid={} lvl={}",
-                oid, lvl
-            );
         }
     }
 

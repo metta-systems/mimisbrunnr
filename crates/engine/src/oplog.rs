@@ -56,6 +56,12 @@ pub enum OpKind {
         content_hash: [u8; 32],
         size: u64,
     },
+    /// Content of at most 40 bytes, held in the object's record.
+    WriteInline {
+        oid: ObjectId,
+        content_hash: [u8; 32],
+        data: Vec<u8>,
+    },
 }
 
 /// One entry in the in-memory oplog.

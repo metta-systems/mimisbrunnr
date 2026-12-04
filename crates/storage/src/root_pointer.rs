@@ -68,8 +68,8 @@ pub struct RootPointer {
     // 23 logical/data btree roots and the term counter (16 B each = 384 B). Offsets [16..400].
     pub object_table_root: BlockRef,            // [16..32]
     pub object_history_root: BlockRef,          // [32..48]
-    pub location_table_root: BlockRef,          // [48..64]
-    pub location_history_root: BlockRef,        // [64..80]
+    /// Zero. TODO(ENGINE12): the root list replaces this struct.
+    pub _unused: [BlockRef; 2],                 // [48..80]
     pub forward_index_root: BlockRef,           // [80..96]
     pub postings_root: BlockRef,                // [96..112]
     pub term_dictionary_root: BlockRef,         // [112..128]

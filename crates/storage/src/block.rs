@@ -116,7 +116,6 @@ pub enum BlockKind {
     PoolStateRoot = 2,
     SequencePage = 4,
     RankedPage = 5,
-    OverflowRecord = 8,
 }
 
 impl BlockKind {
@@ -129,7 +128,6 @@ impl BlockKind {
             2 => Self::PoolStateRoot,
             4 => Self::SequencePage,
             5 => Self::RankedPage,
-            8 => Self::OverflowRecord,
             other => return Err(StorageError::InvalidBlockKind(other)),
         })
     }
@@ -139,9 +137,6 @@ impl BlockKind {
 
 /// The tree a region belongs to, carried in its preamble's `kind`.
 /// **Discriminants 0–26 are pinned by FORMAT-DESIGN§1.3.**
-///
-/// The kinds from `0x8000` up are not in the format: their trees are
-/// replaced by the spec's own, and each kind goes with its tree.
 #[repr(u16)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BtreeKind {
@@ -180,8 +175,6 @@ pub enum BtreeKind {
     ReconcileWork = 24,
     ReconcilePending = 25,
     ReconcileScan = 26,
-    /// TODO(METADATA7): goes with the location table.
-    LocationTable = 0x8000,
 }
 
 impl BtreeKind {
@@ -215,7 +208,6 @@ impl BtreeKind {
             24 => Self::ReconcileWork,
             25 => Self::ReconcilePending,
             26 => Self::ReconcileScan,
-            0x8000 => Self::LocationTable,
             other => return Err(StorageError::InvalidBtreeKind(other)),
         })
     }
@@ -237,22 +229,22 @@ mod tests {
 
     #[test]
     fn block_kind_round_trips() {
-        for raw in [0u16, 1, 2, 4, 5, 8] {
+        for raw in [0u16, 1, 2, 4, 5] {
             let k = BlockKind::from_u16(raw).unwrap();
             assert_eq!(k as u16, raw);
         }
         assert!(BlockKind::from_u16(3).is_err());
-        assert!(BlockKind::from_u16(9).is_err());
+        assert!(BlockKind::from_u16(8).is_err());
     }
 
     #[test]
     fn btree_kind_round_trips() {
-        for raw in (0u16..=26).chain([0x8000]) {
+        for raw in 0u16..=26 {
             let k = BtreeKind::from_u16(raw).unwrap();
             assert_eq!(k as u16, raw);
         }
         assert!(BtreeKind::from_u16(27).is_err());
-        assert!(BtreeKind::from_u16(0x8001).is_err());
+        assert!(BtreeKind::from_u16(0x8000).is_err());
     }
 
     #[test]

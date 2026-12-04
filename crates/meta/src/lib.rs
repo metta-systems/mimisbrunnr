@@ -3,10 +3,9 @@
 //! Implements (*structs and helpers only*; live tree machinery is
 //! a later phase):
 //!
-//! - METADATA-DESIGN§1 — `ObjectRecord` (128 B), overflow record header, radix-tree
-//!   address translation. The COW radix tree itself is deferred.
-//! - METADATA-DESIGN§2.1 — `ObjectLocation`, `LocationHeader`, `ReplicaRef`, plus
-//!   variable-length parse / serialise helpers for the radix leaf encoder.
+//! - METADATA-DESIGN§1.1, §1.2 — `ObjectRecord` (128 B) with its `ContentKind` and
+//!   locators (`ExtentLocator`, `ChunksLocator`, `RemoteLocator`, inline content),
+//!   `ReplicaRef`; radix-tree address translation. The COW radix tree itself is deferred.
 //! - METADATA-DESIGN§2.2 — `BackpointerKey` (location and owner), `BackpointerValue`,
 //!   `OwnerKind` (with pinned discriminants), and the `BackpointerTable` persisted
 //!   through the packed-key codec, with `owners_of` / `range_in_bucket` /
@@ -14,11 +13,9 @@
 //!
 //! Not yet implemented:
 //!
-//! - The live COW radix tree for the object & location tables (METADATA-DESIGN§1 + METADATA-DESIGN§2.1):
+//! - The live COW radix tree for the object table (METADATA-DESIGN§1):
 //!   COW write path, journal-reclaim integration, leaf occupancy bitmap,
 //!   merging of pending mutations past `last_persisted_lsn` — TODO(METADATA1).
-//! - Content locator in `ObjectRecord` replacing `ObjectLocation`, the location
-//!   table and `OverflowRecord` — TODO(METADATA7).
 //! - WAL integration: positional updates (METADATA1), `BackpointerInsert/Remove`
 //!   (ENGINE5), `ReconcileMove` projection (RECONCILE2).
 
@@ -26,10 +23,7 @@
 
 mod backpointer;
 mod error;
-mod location;
-mod location_table;
 mod object_table;
-mod overflow;
 mod radix;
 mod record;
 pub(crate) mod serde_pod_bytes;
@@ -40,21 +34,13 @@ pub use {
         BackpointerKey, BackpointerTable, BackpointerValue, OwnerKind,
     },
     error::MetaError,
-    location::{
-        LOCATION_FLAG_CHUNKED, LOCATION_FLAG_REMOTE_ONLY, LOCATION_HEADER_SIZE,
-        LocationHeader, MAX_INLINE_REPLICAS, OBJECT_LOCATION_SIZE, ObjectLocation, ReplicaRef,
-    },
-    location_table::{LOCATION_TABLE_REGION_SIZE, LocationTable, LocationTableKey},
     object_table::{OBJECT_TABLE_REGION_SIZE, ObjectTable, ObjectTableKey},
-    overflow::{
-        OVERFLOW_ATTR_FLAG_SPILL, OVERFLOW_HEADER_SIZE, OVERFLOW_RECORD_SIZE, OverflowHeader,
-    },
     radix::{
-        INNER_FANOUT, LEAF_RECORDS, LEAF_RECORDS_LOCATION, MAX_LEVELS, RadixPath,
-        oid_to_radix_path, oid_to_radix_path_location, oid_to_radix_path_with_leaf_fanout,
-        radix_path_to_oid, radix_path_to_oid_location, radix_path_to_oid_with_leaf_fanout,
+        INNER_FANOUT, LEAF_RECORDS, MAX_LEVELS, RadixPath, oid_to_radix_path,
+        oid_to_radix_path_with_leaf_fanout, radix_path_to_oid, radix_path_to_oid_with_leaf_fanout,
     },
     record::{
-        OBJECT_FLAG_CHUNKED, OBJECT_FLAG_HAS_OVERFLOW, OBJECT_RECORD_SIZE, ObjectRecord,
+        ChunksLocator, ContentKind, ExtentLocator, LOCATOR_SIZE, OBJECT_RECORD_SIZE, ObjectRecord,
+        RECORD_FLAG_HASH_TWEAK, RECORD_VERSION, RemoteLocator, ReplicaRef,
     },
 };

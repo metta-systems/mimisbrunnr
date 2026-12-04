@@ -180,9 +180,9 @@ pub struct ObjectSnapshot {
     pub oid: ObjectId,
     pub state: ObjectState,
     pub compression: CompressionState,
-    pub blob_length: u64,
-    pub stored_size: u64,
-    pub generation: u32,
+    pub length: u64,
+    pub stored_length: u64,
+    pub content_kind: Result<mimisbrunnr::meta::ContentKind, String>,
     pub direct_tags: Vec<u32>,
     pub materialized_tags: Vec<u32>,
     pub attrs: Vec<(String, String)>,
@@ -325,8 +325,6 @@ fn root_pointer_view(rp: &RootPointer) -> RootPointerView {
     let roots = vec![
         ("object_table_root", fmt(&rp.object_table_root)),
         ("object_history_root", fmt(&rp.object_history_root)),
-        ("location_table_root", fmt(&rp.location_table_root)),
-        ("location_history_root", fmt(&rp.location_history_root)),
         ("forward_index_root", fmt(&rp.forward_index_root)),
         ("postings_root", fmt(&rp.postings_root)),
         ("term_dictionary_root", fmt(&rp.term_dictionary_root)),
@@ -435,9 +433,9 @@ fn collect_objects(engine: &DiskEngine) -> Vec<ObjectSnapshot> {
             oid,
             state,
             compression,
-            blob_length: rec.blob_length,
-            stored_size: rec.stored_size,
-            generation: rec.generation,
+            length: rec.length,
+            stored_length: rec.stored_length,
+            content_kind: rec.content_kind().map_err(|error| error.to_string()),
             direct_tags,
             materialized_tags,
             attrs,
@@ -512,6 +510,9 @@ fn opkind_summary(op: &OpKind) -> String {
         ),
         OpKind::WriteBlob { oid, size, .. } => {
             format!("WriteBlob(#{}, {} B)", oid.local_seq(), size)
+        }
+        OpKind::WriteInline { oid, data, .. } => {
+            format!("WriteInline(#{}, {} B)", oid.local_seq(), data.len())
         }
         OpKind::SetOrder { oid, term_id, order } => {
             format!("SetOrder(#{}, term={term_id:#x}, order={order})", oid.local_seq())
@@ -1076,7 +1077,7 @@ impl AnalyzerApp {
                                 "#{:>5}  state={:?}  blob={}  tags={}",
                                 o.oid.local_seq(),
                                 o.state,
-                                format_bytes(o.blob_length),
+                                format_bytes(o.length),
                                 o.direct_tags.len()
                             ))
                             .monospace()
@@ -1105,9 +1106,9 @@ impl AnalyzerApp {
                             draw_kv(ui, "oid", format!("{}", o.oid));
                             draw_kv(ui, "state", format!("{:?}", o.state));
                             draw_kv(ui, "compression", format!("{:?}", o.compression));
-                            draw_kv(ui, "generation", o.generation.to_string());
-                            draw_kv(ui, "blob_length", format_bytes(o.blob_length));
-                            draw_kv(ui, "stored_size", format_bytes(o.stored_size));
+                            draw_kv(ui, "content", format!("{:?}", o.content_kind));
+                            draw_kv(ui, "length", format_bytes(o.length));
+                            draw_kv(ui, "stored_length", format_bytes(o.stored_length));
                             ui.add_space(4.0);
                             ui.strong("Direct tags");
                             for t in &o.direct_tags {
