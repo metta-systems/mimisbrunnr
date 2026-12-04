@@ -10,9 +10,7 @@
 //! - `WHERE attr = lit` → `Query::HasAttr { key, op: Eq, value }`.
 //! - `<, <=, >, >=, !=` → `CmpOp::{Lt, Le, Gt, Ge, Ne}`.
 //! - `WHERE name LIKE 'foo%'` → `HasAttr { key, op: Prefix, value: Text("foo") }`.
-//! - `WHERE name LIKE '%foo'` → `HasAttr { key, op: Contains, value: Text("foo") }`.
-//!   The executor surfaces `Contains` as `UnsupportedCmpOp` today; that's its
-//!   responsibility, not the planner's.
+//! - `WHERE name LIKE '%foo'` or `'%foo%'` → `HasAttr { key, op: Contains, value: Text("foo") }`.
 //! - `AND` / `OR` / `NOT` → `Query::And` / `Or` / `Not`. AND/OR are flattened.
 //! - `isa('X')` (function-style) → `Query::IsA(resolve_tag(X))`.
 //! - `related('pred', N)` → `Query::Related { predicate, target: ObjectId::from_u64(N) }`.
@@ -550,12 +548,7 @@ fn plan_like(
     let (op, needle) = match (has_lead, has_trail) {
         (false, true) => (CmpOp::Prefix, &pattern[..pattern.len() - 1]),
         (true, false) => (CmpOp::Contains, &pattern[1..]),
-        (true, true) => {
-            // `'%foo%'` is also a contains pattern conceptually, but the
-            // prompt explicitly lists only the two forms — flag as
-            // unsupported so the surface stays small and predictable.
-            return Err(SqlError::UnsupportedPattern(pattern.into()));
-        }
+        (true, true) => (CmpOp::Contains, middle),
         (false, false) => {
             // No wildcards at all → equality, which is fine but not LIKE
             // semantics; route to Eq so the planner stays principled.
@@ -908,6 +901,13 @@ mod tests {
                 value: Value::Text("lock".into())
             }
         );
+    }
+
+    #[test]
+    fn like_with_both_wildcards_is_contains() {
+        let ont = ontology_with(&["name"]);
+        let p = plan("SELECT * FROM objects WHERE name LIKE '%lock%'", &ont).unwrap();
+        assert_eq!(p.query, Query::HasAttr { key: ont.names["name"], op: CmpOp::Contains, value: Value::Text("lock".into()) });
     }
 
     #[test]

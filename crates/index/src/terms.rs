@@ -572,6 +572,79 @@ impl TermIndex {
         candidates
     }
 
+    /// The postings of `key`'s values containing `needle` (INDEX-DESIGN§4.2 `Contains`):
+    /// candidates from the n-gram postings when the key has them and `needle` is at least a
+    /// gram long, otherwise every value of the key, each confirmed against its full text.
+    /// On a hierarchical key a confirmed node gives its whole subtree; a `needle` spanning
+    /// separators matches by the split rule ([`Self::path_contains_postings`]).
+    pub fn contains_postings(&self, key: TagId, needle: &str) -> Vec<&RoaringTreemap> {
+        if let Some(&separator) = self.hierarchies.get(&key)
+            && needle.contains(separator)
+        {
+            return self.path_contains_postings(key, separator, needle);
+        }
+        let matching = self.terms_containing(key, needle);
+        if self.hierarchies.contains_key(&key) {
+            matching.into_iter().flat_map(|node| self.subtree_postings(node)).collect()
+        } else {
+            matching.into_iter().filter_map(|term_id| self.term_objects(term_id)).collect()
+        }
+    }
+
+    /// The attribute terms of `key` whose text — a node's component — contains `needle`.
+    fn terms_containing(&self, key: TagId, needle: &str) -> Vec<u64> {
+        let contains = |term_id: &u64| {
+            self.table
+                .get(term_id)
+                .is_some_and(|term| term.key == key && matches!(term.dictionary_value(), Value::Text(text) if text.contains(needle)))
+        };
+        match self.gram_candidates(key, needle) {
+            Some(candidates) => candidates.iter().filter(contains).collect(),
+            None => self.key_terms(key).filter(contains).collect(),
+        }
+    }
+
+    /// Every attribute term of `key`, every node of a hierarchical one.
+    fn key_terms(&self, key: TagId) -> impl Iterator<Item = u64> + '_ {
+        let start = DictKey::attr(key, 0, NormalisedValue([0; 16]), 0);
+        let end = DictKey::attr(key, u64::MAX, NormalisedValue([0xFF; 16]), u64::MAX);
+        self.dictionary.range(start..=end).map(|(dict_key, _)| dict_key.term_id)
+    }
+
+    /// `Contains` of a pattern spanning separators on a hierarchical key: split on the
+    /// separator, the interior parts must equal whole components, the first part must end
+    /// a component and the last start one, matched by walking parent links up from the
+    /// last part's candidates (INDEX-DESIGN§4.2). Each match gives its subtree.
+    pub fn path_contains_postings(&self, key: TagId, separator: char, needle: &str) -> Vec<&RoaringTreemap> {
+        let parts: Vec<&str> = needle.split(separator).collect();
+        let (first, rest) = parts.split_first().expect("split yields at least one part");
+        let (last, interior) = rest.split_last().expect("the needle holds a separator");
+        let component = |node: u64| match self.table.get(&node).map(AttrTerm::dictionary_value) {
+            Some(Value::Text(text)) => Some(text.as_str()),
+            _ => None,
+        };
+        let matches_upward = |leaf: u64| -> bool {
+            let mut node = self.table.get(&leaf).map_or(0, AttrTerm::parent);
+            for part in interior.iter().rev() {
+                if node == 0 || component(node) != Some(*part) {
+                    return false;
+                }
+                node = self.table.get(&node).map_or(0, AttrTerm::parent);
+            }
+            node != 0 && component(node).is_some_and(|text| text.ends_with(first))
+        };
+        let last_candidates: Vec<u64> = if last.is_empty() {
+            self.key_terms(key).collect()
+        } else {
+            self.terms_containing(key, last)
+        };
+        last_candidates
+            .into_iter()
+            .filter(|node| component(*node).is_some_and(|text| text.starts_with(last)) && matches_upward(*node))
+            .flat_map(|node| self.subtree_postings(node))
+            .collect()
+    }
+
     /// The roll-up term of hierarchy node `node`, if it has one.
     pub fn rollup_of(&self, node: u64) -> Option<u64> {
         self.rollups.get(&node).copied()

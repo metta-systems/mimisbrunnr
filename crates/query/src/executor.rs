@@ -189,8 +189,10 @@ impl<'a> QueryExecutor<'a> {
                 Value::Text(prefix) => Plan::Postings(self.terms.prefix_postings(key, prefix)),
                 _ => Plan::Postings(Vec::new()),
             },
-            // TODO(QUERY1): a substring index or a scan of the key's dictionary entries.
-            CmpOp::Contains => return Err(QueryError::UnsupportedCmpOp { op: "Contains" }),
+            CmpOp::Contains => match value {
+                Value::Text(needle) => Plan::Postings(self.terms.contains_postings(key, needle)),
+                _ => Plan::Postings(Vec::new()),
+            },
         })
     }
 
@@ -517,15 +519,29 @@ mod tests {
     }
 
     #[test]
-    fn contains_returns_unsupported() {
-        let f = Fixture::new();
-        let q = Query::HasAttr {
-            key: t(1),
-            op: CmpOp::Contains,
-            value: Value::Text("foo".into()),
-        };
-        let err = f.exec().evaluate(&q).unwrap_err();
-        assert!(matches!(err, QueryError::UnsupportedCmpOp { op: "Contains" }));
+    fn contains_matches_a_full_scan_with_and_without_n_grams() {
+        let names = [
+            "aphex twin",
+            "twin peaks soundtrack, a text well past fourteen bytes",
+            "boards of canada",
+            "tw",
+            "twinned",
+            "",
+        ];
+        let patterns = ["twin", "tw", "t", "", "fourteen bytes", "canada", "zzz", "a", "n p", "aphex twin!"];
+        for ngram in [0u8, 3] {
+            let mut f = Fixture::new();
+            f.tag.0.set_key_options(&std::collections::BTreeMap::from([(t(1), mimisbrunnr_types::KeyOptions { ngram, ..Default::default() })]));
+            for (local, name) in names.iter().enumerate() {
+                f.set(t(1), Value::Text((*name).into()), local as u64 + 1);
+            }
+            for pattern in patterns {
+                let expected: Vec<u32> =
+                    names.iter().enumerate().filter(|(_, name)| name.contains(pattern)).map(|(local, _)| local as u32 + 1).collect();
+                let query = Query::HasAttr { key: t(1), op: CmpOp::Contains, value: Value::Text(pattern.into()) };
+                assert_eq!(bm_to_vec(&f.exec().evaluate(&query).unwrap()), expected, "ngram {ngram}, `{pattern}`");
+            }
+        }
     }
 
     #[test]
