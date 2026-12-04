@@ -20,16 +20,6 @@ A storage policy (chunking, deduplication, compression, encryption; SPECIFICATIO
 
 Affects SPECIFICATION-DESIGN§3.5 and its sibling-tag case, [ONTOLOGY-D5](#ontology-d5--storage-policy-priority) (precedence of policy sources) and the single-valued keys of `TagRecord` (ONTOLOGY-DESIGN§1).
 
-## ONTOLOGY-D12 — Bucket labels
-
-ONTOLOGY-DESIGN§1 fixes the granularity codes but not the value `bucket(v)` writes to `out_key`, and its example `size → size-class = 1-10MiB` is no power-of-two class. The code writes, for a timestamp, the UTC label `2026`, `2026-11`, `2026-W45` (ISO week), `2026-11-03`, `2026-11-03T14` into a text key, and for an integer the lowest value of its class (`5 000 000` at `pow2-20` → `4 194 304`) into an integer key. Options:
-
-- (a) **As coded.** Calendar labels in UTC; integer classes as their lower bound, so `size-class` sorts and ranges as a number and `ValueImplies` matches `size-class = 4194304`.
-- (b) **Text labels for integer classes too** (`4MiB-8MiB`): readable in listings and `ValueImplies` sources, but the out key is text and ranges over classes compare as strings.
-- (c) **(a) with a pool time zone** for calendar labels instead of UTC: months follow local midnight; changing the zone rebuckets every object.
-
-Affects ONTOLOGY-DESIGN§1 (granularity codes), [ONTOLOGY17](ontology-implementation-plan.md) (`size-class` over the `size` record field) and the INDEX-DESIGN§2.4 `B(D)` definition.
-
 ## Future work
 
 - `extensible` tags: whether other modules may add rules under a tag (SPECIFICATION-DESIGN§4.1).

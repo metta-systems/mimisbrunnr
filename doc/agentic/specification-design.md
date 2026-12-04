@@ -135,7 +135,7 @@ of `Eq`, `Ne`, `Lt`, `Le`, `Gt`, `Ge`, `Prefix`, `Contains`, `Under` over hierar
   keys", INDEX-DESIGN§2.4).
 - **Record fields** (`size`, `created`, `modified`, `changed`) are not attributes: SQL exposes
   them as columns filtered after the indexed part of a query, and ontology `Bucket` rules take
-  them as inputs, so `created-month = 2026-11` or `size-class = 1-10MiB` are derived, indexed
+  them as inputs, so `created-month = 2026-11` or `size-class = 4194304` are derived, indexed
   terms (ONTOLOGY-DESIGN "Rules and constraints").
 - **Stored and compiled forms.** A query that is persisted — a subscription, a placement rule —
   names tags by `TagUid` so it survives renames and travels between nodes (QUERY-DESIGN§1.2). Before evaluation it

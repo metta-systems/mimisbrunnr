@@ -76,10 +76,10 @@ Its `TagId` is allocated locally from 1 upward and never reused: the counter is 
 |---|---|---|
 | `Implies { from, to }` | `to` — a tag, or an attribute value `Attr(key, value)` — for every object carrying tag `from` | `flac → audio → media`; `test → kind = test` |
 | `ValueImplies { key, value, to }` | `to` — a tag or an attribute value — for every object with `Attr(key, value)` | `mime = audio/flac → flac`; `extension = rs → language = rust` |
-| `Bucket { key, out_key, granularity }` | `Attr(out_key, bucket(value))`, where `key` is an attribute key or a record field | `created → created-year = 2026`, `created-month = 2026-11`; `size → size-class = 1-10MiB` |
+| `Bucket { key, out_key, granularity }` | `Attr(out_key, bucket(value))`, where `key` is an attribute key or a record field | `created → created-year = 2026`, `created-month = 2026-11`; `size → size-class = 4194304` (the 4–8 MiB class) |
 
 - Rules form a DAG over tags (an install that would close a cycle through `Implies` and `ValueImplies` fails).
-- **Derivation runs in one fixed order, in a single pass:** direct attributes and record fields → `Bucket` → `ValueImplies` → `Implies` (transitive). A `ValueImplies` may match a bucket's output (`size-class = huge → large-file`); a `Bucket` takes only a direct attribute key or a record field, so a bucket of a bucket is written from the source key (`created → created-quarter`, not `created-month → created-quarter`). The single pass keeps the cost of one write bounded and rule removal local.
+- **Derivation runs in one fixed order, in a single pass:** direct attributes and record fields → `Bucket` → `ValueImplies` → `Implies` (transitive). A `ValueImplies` may match a bucket's output (`size-class = 1073741824 → large-file`); a `Bucket` takes only a direct attribute key or a record field, so a bucket of a bucket is written from the source key (`created → created-quarter`, not `created-month → created-quarter`). The single pass keeps the cost of one write bounded and rule removal local.
 - **Attribute values a rule produces are terminal.** An `Implies` or `ValueImplies` whose `to` is an attribute value derives that value and nothing further: no rule reads a derived attribute value as its input, so derivation never loops. A rule on that value matches objects that assert it directly. A rule may not derive a value of a single-valued key: it could contradict the value set directly, and installing one fails.
 - An object's **derived terms** are the closure of its direct terms under the rules (INDEX-DESIGN§2.4); they appear in postings and never in forward entries.
 - **Modelling rule for formats and categories.** Format facts come from rules over attributes (`mime`, `extension` → `flac` → `audio`); categories (`music`, `work`, `favorite`) are asserted directly by users and applications, or implied from other categories. `mp3` files are all `audio`; whether one is `music` is an assertion, not a derivation.
@@ -480,7 +480,11 @@ installs: it names every tag by `TagUid`, which installing maps to that pool's `
   counters are the `Tag` and `Rule` id counters in the root list head (ENGINE-DESIGN§1.2), so
   removing a record, snapshot cleanup or deleting a rollback branch never lowers them.
 - **Granularity codes** for `Bucket`: 0 year, 1 month, 2 week, 3 day, 4 hour for timestamps;
-  for integers, `16 + k` means power-of-two classes of width 2ᵏ.
+  for integers, `16 + k` means power-of-two classes of width 2ᵏ. `bucket(v)` of a timestamp is
+  the text label of its UTC year (`2026`), month (`2026-11`), ISO week (`2026-W45`), day
+  (`2026-11-03`) or hour (`2026-11-03T14`), written to a text `out_key`; of an integer, the
+  lowest value of its class (`5 000 000` at `16 + 20` → `4 194 304`), written to an integer
+  `out_key`. Any other pairing of input type, granularity and output type fails install.
 - **Mount.** Every record is loaded; the engine builds the name maps (canonical names, aliases,
   qualified names), the uid ↔ `TagId` maps and the closure tables (INDEX-DESIGN§2.4). The tree is
   a few MiB even at 100 000 tags.
