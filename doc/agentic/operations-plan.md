@@ -38,7 +38,7 @@ Independent of each other unless an order is given.
 
 ### 3. Live tree machinery
 
-1. [ENGINE13](engine-implementation-plan.md) — step-driven engine.
+1. [ENGINE13](engine-implementation-plan.md) — step-driven engine, after RECONCILE2.
 
 ### 4. Copy-on-write allocation
 

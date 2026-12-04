@@ -25,7 +25,7 @@ Design: [engine-design.md](engine-design.md) · Decisions: [engine-decisions.md]
 
 ## Embedding
 
-- [ ] **ENGINE13 — Step-driven engine.** Background work — commits, checkpoints (`DiskEngine::due` / `run_due`), node flushes apart from checkpoints (pinned nodes ranked by `(lsn_max − lsn_min) × count`, the top fraction flushed in the aggressive band, JOURNAL-DESIGN§1.4, with the per-node checkpoint triggers of JOURNAL-DESIGN§1.5 replacing the whole-tree ones in `crates/engine/src/cadence.rs`) and reconcile ([RECONCILE2](reconcile-implementation-plan.md)) — runs in `step` calls bounded by a caller-supplied budget, with a non-blocking query of what is due; the engine creates no thread, and a `std`-gated helper drives it on the host. Acceptance: a test drives the engine with `step` alone through writes, a checkpoint and a copy-GC pass; no thread is spawned with the helper disabled.
+- [ ] **ENGINE13 — Step-driven engine.** Background work — commits, checkpoints (`DiskEngine::due` / `run_due`), node flushes apart from checkpoints (pinned nodes ranked by `(lsn_max − lsn_min) × count`, the top fraction flushed in the aggressive band, JOURNAL-DESIGN§1.4, with the per-node checkpoint triggers of JOURNAL-DESIGN§1.5 replacing the whole-tree ones in `crates/engine/src/cadence.rs`) and reconcile ([RECONCILE2](reconcile-implementation-plan.md)) — runs in `step` calls bounded by a caller-supplied budget, with a non-blocking query of what is due; the engine creates no thread, and a `std`-gated helper drives it on the host. Prerequisite: [RECONCILE2](reconcile-implementation-plan.md). Acceptance: a test drives the engine with `step` alone through writes, a checkpoint and a copy-GC pass; no thread is spawned with the helper disabled.
 
 ## Device target
 

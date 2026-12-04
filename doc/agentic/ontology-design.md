@@ -173,6 +173,7 @@ An upgrade diffs the installed module's compiled form against the new one (SPECI
 | Remove a tag no object carries | Applied. |
 | Remove a tag that objects carry | Blocked; the report lists the tag and its object count. Proceeds only with `--force`. |
 | Change a tag's kind, value type or collection flavour | Blocked; the report carries a migration plan. Proceeds only with `--force`. |
+| Change a key's `hierarchy` separator or `ngram` length | Blocked like a kind change: the key's trie or gram postings are rebuilt only with `--force`. Turning a key `single` is applied once no object holds several of its values. |
 | Rename a tag | A rename is a new tag; the module declares the old name as an alias to keep it resolvable. |
 
 ### Removal and scrub policies
