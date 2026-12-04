@@ -33,7 +33,7 @@ mod parser;
 
 pub use {
     error::QueryError,
-    executor::QueryExecutor,
+    executor::{Direction, QueryExecutor},
     explain::explain,
     facets::{FacetGroup, FacetedExplorer},
     parser::{QueryParser, to_sexpr},

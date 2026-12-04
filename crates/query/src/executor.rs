@@ -29,6 +29,15 @@ use {
 
 use crate::error::QueryError;
 
+/// Which way [`QueryExecutor::follow`] crosses an edge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    /// From subjects to their targets.
+    Forward,
+    /// From targets to the subjects pointing at them.
+    Reverse,
+}
+
 /// A query compiled for window-by-window evaluation.
 enum Plan<'a> {
     /// The union of these postings.
@@ -102,7 +111,7 @@ pub struct QueryExecutor<'a> {
     /// Term dictionary and postings — tag terms serve `HasTag`, `IsA` and the
     /// universe; attribute terms serve `HasAttr`.
     pub terms: &'a TermIndex,
-    /// Forward index — used by `Related` and `Ne` scans.
+    /// Forward index — used by forward `follow` and `Ne` scans.
     pub forward_index: &'a ForwardIndex,
     /// Ontology state — used by `IsA` to find the tags implying a tag.
     pub ontology: &'a OntologyState,
@@ -140,7 +149,10 @@ impl<'a> QueryExecutor<'a> {
         Ok(match query {
             Query::HasTag(tag) => Plan::Postings(self.terms.tag_objects(*tag).into_iter().collect()),
             Query::HasAttr { key, op, value } => self.compile_attr(*key, *op, value)?,
-            Query::Related { predicate, target } => Plan::Owned(self.related(*predicate, *target)),
+            // The subjects with an edge to `target`: the relation term's postings.
+            Query::Related { predicate, target } => Plan::Postings(
+                self.terms.relation_term_id(*predicate, *target).and_then(|term_id| self.terms.term_objects(term_id)).into_iter().collect(),
+            ),
             Query::And(queries) => Plan::And(queries.iter().map(|query| self.compile(query)).collect::<Result<_, _>>()?),
             Query::Or(queries) => Plan::Or(queries.iter().map(|query| self.compile(query)).collect::<Result<_, _>>()?),
             Query::Not(inner) => Plan::Not { universe: Box::new(self.universe()), inner: Box::new(self.compile(inner)?) },
@@ -231,15 +243,30 @@ impl<'a> QueryExecutor<'a> {
 
     /// Objects with relation term `(predicate, target)`, from forward entries.
     /// TODO(QUERY4): through the relation term's postings.
-    fn related(&self, predicate: TagId, target: ObjectId) -> RoaringTreemap {
-        let Some(term_id) = self.terms.relation_term_id(predicate, target) else {
-            return RoaringTreemap::new();
-        };
-        self.forward_index
-            .iter()
-            .filter(|(_, entry)| entry.terms.contains(&term_id))
-            .map(|(oid, _)| oid.to_u64())
-            .collect()
+    /// Follow `predicate` edges from every object of `from` (QUERY-DESIGN "Post-operations",
+    /// relation traversal): `Forward` gives their targets, read from their forward entries;
+    /// `Reverse` gives the subjects with an edge to any of them, from the relation terms'
+    /// postings.
+    pub fn follow(&self, from: &RoaringTreemap, predicate: TagId, direction: Direction) -> RoaringTreemap {
+        let mut reached = RoaringTreemap::new();
+        for raw in from {
+            let oid = ObjectId::from_u64(raw);
+            match direction {
+                Direction::Forward => {
+                    let Some(entry) = self.forward_index.entry(oid) else { continue };
+                    reached.extend(entry.terms.iter().filter_map(|term_id| match self.terms.relation(*term_id) {
+                        Some((edge, target)) if edge == predicate => Some(target.to_u64()),
+                        _ => None,
+                    }));
+                }
+                Direction::Reverse => {
+                    if let Some(subjects) = self.terms.relation_term_id(predicate, oid).and_then(|term_id| self.terms.term_objects(term_id)) {
+                        reached |= subjects;
+                    }
+                }
+            }
+        }
+        reached
     }
 
     /// Objects asserting any value of `key`, from forward entries.
@@ -519,18 +546,37 @@ mod tests {
     }
 
     #[test]
-    fn related_linear_scan() {
+    fn related_reads_the_relation_terms_postings_not_forward_entries() {
         let mut f = Fixture::new();
         let pred = t(7);
         let target = oid(900);
         f.relate(1, pred, target);
         f.relate(2, pred, oid(901)); // different target
-        let q = Query::Related {
-            predicate: pred,
-            target,
-        };
-        let r = f.exec().evaluate(&q).unwrap();
-        assert_eq!(bm_to_vec(&r), vec![1]);
+        f.relate(3, t(8), target); // different predicate
+        // An edge known only to the postings: no forward entry is read.
+        let term_id = f.tag.0.intern_relation(pred, target);
+        f.tag.0.add_posting(term_id, oid(4)).unwrap();
+        let q = Query::Related { predicate: pred, target };
+        assert_eq!(bm_to_vec(&f.exec().evaluate(&q).unwrap()), vec![1, 4]);
+        assert!(f.exec().evaluate(&Query::Related { predicate: pred, target: oid(5) }).unwrap().is_empty());
+    }
+
+    #[test]
+    fn follow_crosses_edges_in_both_directions() {
+        let mut f = Fixture::new();
+        let (derived_from, links) = (t(7), t(8));
+        // 1 and 2 are derived from 10; 2 also from 11; 3 links to 10.
+        f.relate(1, derived_from, oid(10));
+        f.relate(2, derived_from, oid(10));
+        f.relate(2, derived_from, oid(11));
+        f.relate(3, links, oid(10));
+        let exec = f.exec();
+        let set = |locals: &[u64]| locals.iter().map(|local| oid(*local).to_u64()).collect::<RoaringTreemap>();
+        assert_eq!(exec.follow(&set(&[2]), derived_from, Direction::Forward), set(&[10, 11]));
+        assert_eq!(exec.follow(&set(&[1, 3]), derived_from, Direction::Forward), set(&[10]), "3's edge has another predicate");
+        assert_eq!(exec.follow(&set(&[10]), derived_from, Direction::Reverse), set(&[1, 2]));
+        assert_eq!(exec.follow(&set(&[10, 11]), links, Direction::Reverse), set(&[3]));
+        assert!(exec.follow(&set(&[99]), derived_from, Direction::Forward).is_empty());
     }
 
     #[test]
