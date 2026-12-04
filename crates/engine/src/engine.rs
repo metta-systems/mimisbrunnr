@@ -10,7 +10,9 @@ use mimisbrunnr_index::{ChunkIndex, ForwardIndex, SequenceIndex, TermIndex};
 use mimisbrunnr_meta::{
     BackpointerTable, ExtentLocator, OBJECT_RECORD_SIZE, ObjectRecord, ObjectTable,
 };
-use mimisbrunnr_ontology::{ClosureTables, CompiledModule, DEFAULT_INSTALLER, InstallResult, OntologyModule, OntologyState};
+use mimisbrunnr_ontology::{
+    ClosureTables, CompiledModule, DEFAULT_INSTALLER, Derived, InstallResult, OntologyModule, OntologyState, ValueRule,
+};
 use mimisbrunnr_query::QueryExecutor;
 use mimisbrunnr_storage::{BucketAllocTable, FreespaceLru, JournalPin};
 use mimisbrunnr_transform::{TransformPipeline, TransformResult};
@@ -92,6 +94,10 @@ pub struct Engine {
     /// Closure tables of the ontology's rules (INDEX-DESIGN§2.4); derived,
     /// rebuilt at mount and when the rules change.
     pub closures: ClosureTables,
+    /// The `rules_epoch` the closure tables were built at.
+    closures_epoch: u64,
+    /// How many times the closure tables were built.
+    pub closure_builds: u64,
     pub subscriptions: SubscriptionEngine,
     pub unix_paths: PathProjection,
     pub oplog: OpLog,
@@ -132,6 +138,8 @@ impl Engine {
             chunk_index: ChunkIndex::new(),
             ontology: OntologyState::new(),
             closures: ClosureTables::default(),
+            closures_epoch: 0,
+            closure_builds: 0,
             subscriptions: SubscriptionEngine::new(),
             unix_paths: PathProjection::new(),
             oplog: OpLog::new(DEFAULT_OPLOG_CAPACITY),
@@ -201,70 +209,136 @@ impl Engine {
     // Direct terms and the postings they imply (INDEX-DESIGN§2.4).
     // ----------------------------------------------------------------------
 
-    /// The tags `oid` has: its direct tags and everything they imply.
-    fn tag_closure(&self, oid: ObjectId) -> Result<std::collections::BTreeSet<TagId>, EngineError> {
-        Ok(self.closures.closure(self.forward_index.direct_tags(oid)?))
+    /// What the rules derive for `oid` from its direct tags and values (INDEX-DESIGN§2.4):
+    /// every tag it has, and the attribute values it has by derivation only.
+    fn derived_of(&self, oid: ObjectId) -> Result<Derived, EngineError> {
+        let Some(entry) = self.forward_index.entry(oid)? else {
+            return Ok(Derived::default());
+        };
+        if !self.closures.has_value_rules() {
+            return Ok(Derived { tags: self.closures.closure(entry.tags.iter().copied()), values: Vec::new() });
+        }
+        let mut direct = Vec::new();
+        for term_id in &entry.terms {
+            direct.extend(self.terms.term(*term_id)?);
+        }
+        let mut derived = self.closures.derive(entry.tags.iter().copied(), &direct);
+        derived.values.retain(|value| !direct.contains(value));
+        Ok(derived)
     }
 
-    /// Add direct tag `tag` and post the tags it newly brings. Returns
-    /// whether it was new.
+    /// The term ids `oid` holds: its direct terms and the values it has by derivation.
+    fn held_terms(&self, oid: ObjectId) -> Result<Vec<u64>, EngineError> {
+        let mut held: Vec<u64> = self.forward_index.entry(oid)?.map(|entry| entry.terms.iter().copied().collect()).unwrap_or_default();
+        for (key, value) in self.derived_of(oid)?.values {
+            held.extend(self.terms.term_id_of(key, &value)?);
+        }
+        Ok(held)
+    }
+
+    /// Post `oid` under term `term_id` and the roll-ups above it, derived terms too
+    /// (INDEX-DESIGN§2.4).
+    fn post_term(&mut self, oid: ObjectId, term_id: u64) -> Result<(), EngineError> {
+        self.terms.add_posting(term_id, oid)?;
+        for rollup in self.terms.rollups_covering(term_id)? {
+            self.terms.add_rollup_posting(&rollup, oid)?;
+        }
+        Ok(())
+    }
+
+    /// Unpost `oid` from term `term_id` and the roll-ups above it no term of `held` lies
+    /// under.
+    fn unpost_term(&mut self, oid: ObjectId, term_id: u64, held: &[u64]) -> Result<(), EngineError> {
+        self.terms.remove_posting(term_id, oid)?;
+        let mut kept = std::collections::BTreeSet::new();
+        for other in held {
+            kept.extend(self.terms.rollups_covering(*other)?);
+        }
+        for rollup in self.terms.rollups_covering(term_id)? {
+            if !kept.contains(&rollup) {
+                self.terms.remove_rollup_posting(&rollup, oid)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Post what `oid` derives now and unpost what it derived as `before` and no longer
+    /// holds.
+    fn repost(&mut self, oid: ObjectId, before: Derived) -> Result<(), EngineError> {
+        let after = self.derived_of(oid)?;
+        for tag in after.tags.difference(&before.tags) {
+            self.terms.add_tag_member(*tag, oid)?;
+        }
+        for tag in before.tags.difference(&after.tags) {
+            self.terms.remove_tag_member(*tag, oid)?;
+        }
+        for (key, value) in &after.values {
+            if !before.values.iter().any(|(old_key, old)| old_key == key && old == value) {
+                let term_id = self.terms.intern(*key, value)?;
+                self.post_term(oid, term_id)?;
+            }
+        }
+        let mut lost = Vec::new();
+        for (key, value) in &before.values {
+            if !after.values.iter().any(|(new_key, new)| new_key == key && new == value) {
+                lost.extend(self.terms.term_id_of(*key, value)?);
+            }
+        }
+        if !lost.is_empty() {
+            let held = self.held_terms(oid)?;
+            for term_id in lost.into_iter().filter(|term_id| !held.contains(term_id)) {
+                self.unpost_term(oid, term_id, &held)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Add direct tag `tag` and post what it newly derives. Returns whether it was new.
     fn apply_add_tag(&mut self, oid: ObjectId, tag: TagId, modified_ns: i64) -> Result<bool, EngineError> {
-        let before = self.tag_closure(oid)?;
+        let before = self.derived_of(oid)?;
         if !self.forward_index.add_tag(oid, tag, modified_ns)? {
             return Ok(false);
         }
-        let gained: Vec<TagId> = self.tag_closure(oid)?.difference(&before).copied().collect();
-        for gained_tag in gained {
-            self.terms.add_tag_member(gained_tag, oid)?;
-        }
+        self.repost(oid, before)?;
         Ok(true)
     }
 
-    /// Remove direct tag `tag` and unpost the tags no remaining direct tag
-    /// implies. Returns whether it was direct.
+    /// Remove direct tag `tag` and unpost what nothing the object keeps derives. Returns
+    /// whether it was direct.
     fn apply_remove_tag(&mut self, oid: ObjectId, tag: TagId, modified_ns: i64) -> Result<bool, EngineError> {
-        let before = self.tag_closure(oid)?;
+        let before = self.derived_of(oid)?;
         if !self.forward_index.remove_tag(oid, tag, modified_ns)? {
             return Ok(false);
         }
         self.leave_collection(oid, u64::from(tag.raw()))?;
-        let lost: Vec<TagId> = before.difference(&self.tag_closure(oid)?).copied().collect();
-        for lost_tag in lost {
-            self.terms.remove_tag_member(lost_tag, oid)?;
-        }
+        self.repost(oid, before)?;
         Ok(true)
     }
 
-    /// Add direct attribute or relation term `term_id` and its posting.
+    /// Add direct attribute or relation term `term_id`, its posting and what it newly
+    /// derives.
     fn apply_add_term(&mut self, oid: ObjectId, term_id: u64, modified_ns: i64) -> Result<bool, EngineError> {
+        let before = self.derived_of(oid)?;
         if !self.forward_index.add_term(oid, term_id, modified_ns)? {
             return Ok(false);
         }
-        self.terms.add_posting(term_id, oid)?;
-        // The roll-ups above a hierarchy node are derived terms (INDEX-DESIGN§2.4).
-        for rollup in self.terms.rollups_covering(term_id)? {
-            self.terms.add_rollup_posting(&rollup, oid)?;
-        }
+        self.post_term(oid, term_id)?;
+        self.repost(oid, before)?;
         Ok(true)
     }
 
-    /// Remove direct attribute or relation term `term_id` and its posting.
+    /// Remove direct attribute or relation term `term_id`, its posting unless the rules
+    /// still derive it, and what nothing the object keeps derives.
     fn apply_remove_term(&mut self, oid: ObjectId, term_id: u64, modified_ns: i64) -> Result<bool, EngineError> {
+        let before = self.derived_of(oid)?;
         let removed = self.forward_index.remove_term(oid, term_id, modified_ns)?;
         if removed {
-            self.terms.remove_posting(term_id, oid)?;
             self.leave_collection(oid, term_id)?;
-            // A roll-up stays while another of the object's terms lies under it.
-            let mut kept = std::collections::BTreeSet::new();
-            let others: Vec<u64> = self.forward_index.entry(oid)?.map(|entry| entry.terms.iter().copied().collect()).unwrap_or_default();
-            for other in others {
-                kept.extend(self.terms.rollups_covering(other)?);
+            let held = self.held_terms(oid)?;
+            if !held.contains(&term_id) {
+                self.unpost_term(oid, term_id, &held)?;
             }
-            for rollup in self.terms.rollups_covering(term_id)? {
-                if !kept.contains(&rollup) {
-                    self.terms.remove_rollup_posting(&rollup, oid)?;
-                }
-            }
+            self.repost(oid, before)?;
         }
         Ok(removed)
     }
@@ -391,8 +465,8 @@ impl Engine {
         for (term_id, order) in orders {
             self.sequences.remove(term_id, order, oid)?;
         }
-        let tags = self.tag_closure(oid)?;
-        let terms: Vec<u64> = self.forward_index.entry(oid)?.map(|entry| entry.terms.iter().copied().collect()).unwrap_or_default();
+        let tags = self.derived_of(oid)?.tags;
+        let terms = self.held_terms(oid)?;
         for tag in tags {
             self.terms.remove_tag_member(tag, oid)?;
         }
@@ -405,21 +479,75 @@ impl Engine {
         Ok(())
     }
 
-    /// Rebuild the closure tables from the ontology's rules.
+    /// Rebuild the closure tables from the ontology's rules, and give the term index the
+    /// keys' options.
     pub fn refresh_closures(&mut self) {
-        self.closures = ClosureTables::build(&self.ontology.dag);
+        self.build_closures();
+        self.refresh_key_options();
+    }
+
+    fn build_closures(&mut self) {
+        self.closures = ClosureTables::build_with(&self.ontology.dag, &self.ontology.value_rules);
+        self.closures_epoch = self.ontology.rules_epoch;
+        self.closure_builds += 1;
+    }
+
+    fn refresh_key_options(&mut self) {
         let key_options = self.ontology.tags.iter().map(|(tag, def)| (*tag, def.key_options)).collect();
         self.terms.set_key_options(&key_options);
     }
 
     /// Settle replayed ontology records and, when that rebuilt the ontology,
-    /// what depends on it.
+    /// what depends on it: the postings of replayed rules are reworked as their
+    /// install did.
     pub(crate) fn settle_ontology(&mut self) -> Result<(), EngineError> {
-        let epoch = self.ontology.rules_epoch;
+        let (epoch, previous) = (self.ontology.rules_epoch, self.rules_in_force());
         self.ontology.settle()?;
         if self.ontology.rules_epoch != epoch {
-            self.refresh_closures();
-            self.subscriptions.refresh_ontology_links(&self.ontology);
+            self.follow_rules(previous)?;
+        }
+        Ok(())
+    }
+
+    /// The rules in force: every implication and every rule over attribute values.
+    fn rules_in_force(&self) -> (std::collections::BTreeSet<(TagId, TagId)>, Vec<ValueRule>) {
+        let implications =
+            self.ontology.installed_modules.values().flat_map(|module| module.installed_implications.iter().copied()).collect();
+        (implications, self.ontology.value_rules.clone())
+    }
+
+    /// Follow an install or upgrade: when the rules changed since `previous`, rebuild the
+    /// closure tables and post, in this commit, what the new rules derive for the objects
+    /// holding their inputs (INDEX-DESIGN§2.4).
+    fn follow_rules(&mut self, previous: (std::collections::BTreeSet<(TagId, TagId)>, Vec<ValueRule>)) -> Result<(), EngineError> {
+        self.refresh_key_options();
+        self.subscriptions.refresh_ontology_links(&self.ontology);
+        if self.ontology.rules_epoch == self.closures_epoch {
+            return Ok(());
+        }
+        let (implications, value_rules) = self.rules_in_force();
+        let mut affected = RoaringTreemap::new();
+        for (from, _) in implications.difference(&previous.0) {
+            affected |= self.terms.tag_members(*from)?;
+        }
+        for rule in value_rules.iter().filter(|rule| !previous.1.contains(rule)) {
+            affected |= match rule {
+                ValueRule::ImpliesValue { from, .. } => self.terms.tag_members(*from)?,
+                ValueRule::ValueImplies { key, value, .. } => self.terms.lookup(*key, value)?,
+                ValueRule::Bucket { key, .. } => {
+                    self.terms.range(*key, std::ops::Bound::Unbounded, std::ops::Bound::Unbounded)?
+                }
+            };
+        }
+        // TODO(ONTOLOGY7): withdraw what removed rules alone derived.
+        let mut before = Vec::with_capacity(affected.len() as usize);
+        for raw in &affected {
+            let oid = ObjectId::from_u64(raw);
+            before.push((oid, self.derived_of(oid)?));
+        }
+        self.build_closures();
+        for (oid, derived) in before {
+            self.repost(oid, derived)?;
         }
         Ok(())
     }
@@ -430,8 +558,9 @@ impl Engine {
         let Some(entry) = self.forward_index.entry(oid)? else {
             return Ok(Vec::new());
         };
-        let mut assertions: Vec<(Assertion, TagOrigin)> = self
-            .tag_closure(oid)?
+        let derived = self.derived_of(oid)?;
+        let mut assertions: Vec<(Assertion, TagOrigin)> = derived
+            .tags
             .into_iter()
             .map(|tag| {
                 let origin = if entry.tags.contains(&tag) { TagOrigin::Direct } else { TagOrigin::Materialized };
@@ -445,6 +574,7 @@ impl Engine {
                 assertions.push((Assertion::Relation { predicate, target }, TagOrigin::Direct));
             }
         }
+        assertions.extend(derived.values.into_iter().map(|(key, value)| (Assertion::Attr { key, value }, TagOrigin::Materialized)));
         Ok(assertions)
     }
 
@@ -755,11 +885,9 @@ impl Engine {
     pub fn install_compiled_module(&mut self, compiled: CompiledModule, installer: &str) -> Result<InstallResult, EngineError> {
         self.check_keys_turning_single(&compiled)?;
         let carried = self.carried_removals(&compiled)?;
+        let previous = self.rules_in_force();
         let res = self.ontology.install_compiled_carrying(compiled, installer, &carried)?;
-        // TODO(ONTOLOGY6): rebuild only when `rules_epoch` advances, and post
-        // the derived terms of new rules for objects already tagged.
-        self.refresh_closures();
-        self.subscriptions.refresh_ontology_links(&self.ontology);
+        self.follow_rules(previous)?;
         Ok(res)
     }
 
@@ -770,9 +898,9 @@ impl Engine {
         let compiled = module.compile()?;
         self.check_keys_turning_single(&compiled)?;
         let carried = self.carried_removals(&compiled)?;
+        let previous = self.rules_in_force();
         let res = self.ontology.upgrade_compiled(compiled, mimisbrunnr_ontology::DEFAULT_INSTALLER, &carried)?;
-        self.refresh_closures();
-        self.subscriptions.refresh_ontology_links(&self.ontology);
+        self.follow_rules(previous)?;
         Ok(res)
     }
 

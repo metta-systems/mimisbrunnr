@@ -383,6 +383,7 @@ mod tests {
                 .map(|(a, b)| (a.to_string(), (*b).into()))
                 .collect(),
             relations: vec![],
+            value_rules: vec![],
         };
         state.install(module).unwrap();
     }

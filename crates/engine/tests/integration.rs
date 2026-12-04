@@ -141,6 +141,7 @@ fn install_car_vehicle(engine: &mut Engine) -> (TagId, TagId) {
         tags: vec![label("vehicle"), label("car")],
         implications: vec![("car".into(), "vehicle".into())],
         relations: vec![],
+        value_rules: vec![],
     };
     engine.install_ontology_module(module).unwrap();
     let car = engine.resolve_tag_name("car").unwrap();
@@ -239,6 +240,7 @@ fn remove_tag_keeps_materialised_when_another_direct_implies_it() {
         tags: vec![label("vehicle"), label("car"), label("truck")],
         implications: vec![("car".into(), "vehicle".into()), ("truck".into(), "vehicle".into())],
         relations: vec![],
+        value_rules: vec![],
     };
     e.install_ontology_module(module).unwrap();
     let car = e.resolve_tag_name("car").unwrap();
@@ -677,6 +679,7 @@ fn tag_ids_never_reused_after_reopen() {
             tags: vec![label("boat")],
             implications: vec![],
             relations: vec![],
+            value_rules: vec![],
         })
         .unwrap();
     let boat = de.engine.resolve_tag_name("boat").unwrap();
@@ -700,6 +703,7 @@ fn a_crash_after_an_install_and_before_the_checkpoint_replays_records_and_postin
         tags: vec![label("vehicle"), label("car")],
         implications: vec![("car".into(), "vehicle".into())],
         relations: vec![],
+        value_rules: vec![],
     }, SYNC)
     .unwrap();
     let (car, vehicle) = (de.engine.resolve_tag_name("car").unwrap(), de.engine.resolve_tag_name("vehicle").unwrap());
@@ -2486,4 +2490,180 @@ fn postings_stay_on_disk_after_mount_and_a_bounded_cache_answers_as_an_unbounded
     assert_eq!(bounded.engine.query_full(&query).unwrap(), expected);
     let stats = bounded.primary_device.stats();
     assert!(stats.resident_blocks <= 4 && stats.evictions > 0, "{stats:?}");
+}
+
+// ----------------------------------------------------------------------
+// Rules over attribute values (INDEX-DESIGN§2.4)
+// ----------------------------------------------------------------------
+
+const MEDIA_V1: &str = r#"
+[module]
+id = "media"
+version = "1.0.0"
+name = "Media"
+
+[[tags]]
+name = "flac"
+
+[[tags]]
+name = "audio"
+
+[[tags]]
+name = "source-file"
+
+[[tags]]
+name = "language"
+kind = "attribute"
+
+[[tags]]
+name = "origin"
+kind = "attribute"
+
+[[tags]]
+name = "mime"
+kind = "attribute"
+
+[[tags]]
+name = "released"
+kind = "attribute"
+value_type = "timestamp"
+
+[[tags]]
+name = "released-month"
+kind = "attribute"
+"#;
+
+const MEDIA_RULES: &str = r#"
+[[rules]]
+kind = "implies"
+from = "flac"
+to = "audio"
+
+[[rules]]
+kind = "value-implies"
+key = "language"
+value = "rust"
+to = { key = "origin", value = "source" }
+
+[[rules]]
+kind = "value-implies"
+key = "origin"
+value = "source"
+to = "source-file"
+
+[[rules]]
+kind = "value-implies"
+key = "mime"
+value = "audio/flac"
+to = "flac"
+
+[[rules]]
+kind = "bucket"
+key = "released"
+out_key = "released-month"
+granularity = "month"
+"#;
+
+fn media_v2() -> String {
+    format!("{}{MEDIA_RULES}", MEDIA_V1.replace("version = \"1.0.0\"", "version = \"2.0.0\""))
+}
+
+/// An engine with the media module and its rules, and the ids of `names`.
+fn media_engine<const N: usize>(names: [&str; N]) -> (Engine, [TagId; N]) {
+    let mut engine = Engine::new(1);
+    engine.install_ontology_module(parse(&media_v2()).unwrap()).unwrap();
+    let ids = names.map(|name| engine.resolve_tag_name(name).unwrap());
+    (engine, ids)
+}
+
+#[test]
+fn a_new_implication_is_posted_for_objects_already_tagged_in_its_install_and_after_reopen() {
+    let tmp = TempDir::new().unwrap();
+    let (cfg, cfg_path) = small_pool(&tmp);
+    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let builds = de.engine.closure_builds;
+    de.install_ontology_module(parse(MEDIA_V1).unwrap(), SYNC).unwrap();
+    assert_eq!(de.engine.closure_builds, builds, "no rules changed: the closure tables stand");
+    let (flac, audio) = (de.engine.resolve_tag_name("flac").unwrap(), de.engine.resolve_tag_name("audio").unwrap());
+    let objects: Vec<ObjectId> = (0..3).map(|_| de.create_object(SYNC).unwrap()).collect();
+    for oid in &objects {
+        de.add_tag(*oid, flac, SYNC).unwrap();
+    }
+    de.checkpoint().unwrap();
+    assert_eq!(de.engine.closure_builds, builds);
+    de.upgrade_ontology_module(parse(&media_v2()).unwrap(), SYNC).unwrap();
+    assert_eq!(de.engine.closure_builds, builds + 1, "the rules changed once");
+    let audio_members = |engine: &Engine| engine.query(&Query::HasTag(audio)).unwrap().len();
+    assert_eq!(audio_members(&de.engine), 3);
+    drop(de);
+
+    // The upgrade is journaled only: replay reworks the postings as the install did.
+    let mut de = DiskEngine::open(&cfg_path).unwrap();
+    assert_eq!(audio_members(&de.engine), 3);
+    for oid in &objects {
+        assert_eq!(de.engine.forward_index.tags_of(*oid), [flac], "forward entries keep direct terms only");
+    }
+    de.checkpoint().unwrap();
+    drop(de);
+    let de = DiskEngine::open(&cfg_path).unwrap();
+    assert_eq!(audio_members(&de.engine), 3);
+}
+
+#[test]
+fn a_derived_value_matches_without_a_forward_entry_change_and_value_rules_read_only_direct_values() {
+    let (mut engine, [language, origin, source_file]) = media_engine(["language", "origin", "source-file"]);
+    let (rust, source) = (Value::Text("rust".into()), Value::Text("source".into()));
+    let rust_file = engine.create_object();
+    engine.set_attr(rust_file, language, rust.clone()).unwrap();
+    let declared = engine.create_object();
+    engine.set_attr(declared, origin, source.clone()).unwrap();
+
+    let sources = engine.terms.values_for(origin, &source);
+    assert_eq!(sources.iter().collect::<Vec<_>>(), [rust_file.to_u64(), declared.to_u64()]);
+    let rust_term = engine.terms.id_of(language, &rust).unwrap();
+    assert_eq!(engine.forward_index.entry_of(rust_file).unwrap().terms.iter().copied().collect::<Vec<_>>(), [rust_term]);
+    assert!(engine.assertions(rust_file).contains(&(Assertion::Attr { key: origin, value: source.clone() }, TagOrigin::Materialized)));
+    // A derived value is terminal: `origin = source → source-file` reads direct values only.
+    assert!(!engine.terms.has(source_file, rust_file));
+    assert!(engine.terms.has(source_file, declared));
+
+    // Asserting a derived value directly and taking it back leaves it derived.
+    engine.set_attr(rust_file, origin, source.clone()).unwrap();
+    assert!(engine.terms.has(source_file, rust_file));
+    let origin_term = engine.terms.id_of(origin, &source).unwrap();
+    engine.remove_attr(rust_file, origin_term).unwrap();
+    assert!(engine.terms.values_for(origin, &source).contains(rust_file.to_u64()));
+    assert!(!engine.terms.has(source_file, rust_file));
+    // Taking the input away withdraws the derived value.
+    engine.remove_attr(rust_file, rust_term).unwrap();
+    assert!(!engine.terms.values_for(origin, &source).contains(rust_file.to_u64()));
+}
+
+#[test]
+fn a_value_implied_tag_brings_its_implications_and_leaves_with_the_value() {
+    let (mut engine, [mime, flac, audio]) = media_engine(["mime", "flac", "audio"]);
+    let oid = engine.create_object();
+    assert!(!engine.terms.has(audio, oid));
+    let flac_mime = Value::Text("audio/flac".into());
+    engine.set_attr(oid, mime, flac_mime.clone()).unwrap();
+    assert!(engine.terms.has(flac, oid) && engine.terms.has(audio, oid));
+    assert!(engine.forward_index.tags_of(oid).is_empty());
+    engine.remove_attr(oid, engine.terms.id_of(mime, &flac_mime).unwrap()).unwrap();
+    assert!(!engine.terms.has(flac, oid) && !engine.terms.has(audio, oid));
+}
+
+#[test]
+fn a_monthly_bucket_finds_the_month_and_moves_with_the_timestamp() {
+    let (mut engine, [released, released_month]) = media_engine(["released", "released-month"]);
+    const NANOS_PER_DAY: i64 = 86_400_000_000_000;
+    // 2026-11-03 and 2026-12-01.
+    let (november, december) = (Value::Timestamp(20_760 * NANOS_PER_DAY), Value::Timestamp(20_788 * NANOS_PER_DAY));
+    let oid = engine.create_object();
+    engine.set_attr(oid, released, november.clone()).unwrap();
+    let month = |engine: &Engine, label: &str| engine.terms.values_for(released_month, &Value::Text(label.into()));
+    assert!(month(&engine, "2026-11").contains(oid.to_u64()));
+    engine.remove_attr(oid, engine.terms.id_of(released, &november).unwrap()).unwrap();
+    engine.set_attr(oid, released, december).unwrap();
+    assert!(!month(&engine, "2026-11").contains(oid.to_u64()));
+    assert!(month(&engine, "2026-12").contains(oid.to_u64()));
 }

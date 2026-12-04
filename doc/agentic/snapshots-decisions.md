@@ -17,7 +17,7 @@ To decide:
 
 A head switch (SNAPSHOTS-DESIGN§1.8) is refused under the same condition and falls under the same choice.
 
-Affects [ONTOLOGY6](ontology-implementation-plan.md), the retention policy (SNAPSHOTS-DESIGN§1.7) and CLUSTER-D7.
+Affects [ONTOLOGY22](ontology-implementation-plan.md), the retention policy (SNAPSHOTS-DESIGN§1.7) and CLUSTER-D7.
 
 ## Future work
 

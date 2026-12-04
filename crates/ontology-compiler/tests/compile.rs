@@ -87,14 +87,112 @@ fn long_grams_rules_deriving_single_values_and_unknown_sections_fail() {
         let source = format!(
             "{FLAVOURS}\n[[tags]]\nname = \"rebuilt\"\n\n[[rules]]\nkind = \"implies\"\nfrom = \"rebuilt\"\nto = {{ key = \"{key}\", value = \"{value}\" }}\n"
         );
-        OntologyState::new().install_compiled(compile(&source).unwrap(), "test").unwrap_err()
+        OntologyState::new().install_compiled(compile(&source).unwrap(), "test")
     };
     assert!(matches!(
-        deriving("build-state", "stale"),
+        deriving("build-state", "stale").unwrap_err(),
         OntologyError::RuleDerivesSingleValue { from, key } if from == "rebuilt" && key == "build-state"
     ));
-    assert!(matches!(deriving("playlist", "workout"), OntologyError::Unsupported(_)), "TODO(ONTOLOGY6)");
+    deriving("playlist", "workout").expect("a rule derives a value of a multi-valued key");
     assert!(state.tags.is_empty() && state.installed_modules.is_empty());
+}
+
+const RELEASES: &str = r#"
+[module]
+id = "releases"
+version = "1.0.0"
+name = "Releases"
+
+[[tags]]
+name = "released"
+kind = "attribute"
+value_type = "timestamp"
+
+[[tags]]
+name = "released-month"
+kind = "attribute"
+value_type = "text"
+
+[[tags]]
+name = "size"
+kind = "attribute"
+value_type = "int"
+
+[[tags]]
+name = "size-class"
+kind = "attribute"
+value_type = "int"
+
+[[tags]]
+name = "mime"
+kind = "attribute"
+value_type = "text"
+
+[[tags]]
+name = "flac"
+
+[[rules]]
+kind = "bucket"
+key = "released"
+out_key = "released-month"
+granularity = "month"
+
+[[rules]]
+kind = "bucket"
+key = "size"
+out_key = "size-class"
+granularity = "pow2-20"
+
+[[rules]]
+kind = "value-implies"
+key = "mime"
+value = "audio/flac"
+to = "flac"
+"#;
+
+#[test]
+fn value_implies_and_bucket_rules_compile_install_and_round_trip_through_the_region() {
+    use mimisbrunnr_ontology::{Derives, GRANULARITY_MONTH, GRANULARITY_POW2_BASE, ValueRule};
+    use mimisbrunnr_types::Value;
+
+    let dir = TempDir::new().unwrap();
+    let device = device(&dir);
+    let mut state = OntologyState::new();
+    state.install_compiled(compile(RELEASES).unwrap(), "test").unwrap();
+    let id = |name: &str| state.names[name];
+    assert_eq!(state.value_rules, [
+        ValueRule::Bucket { key: id("released"), out_key: id("released-month"), granularity: GRANULARITY_MONTH },
+        ValueRule::Bucket { key: id("size"), out_key: id("size-class"), granularity: GRANULARITY_POW2_BASE + 20 },
+        ValueRule::ValueImplies { key: id("mime"), value: Value::Text("audio/flac".into()), to: Derives::Tag(id("flac")) },
+    ]);
+    state.flush_to_region(&device, 0).unwrap();
+    let back = OntologyState::load_from_region(&device, 0).unwrap();
+    let same_rules = |rules: &[ValueRule]| rules.len() == state.value_rules.len() && rules.iter().all(|rule| state.value_rules.contains(rule));
+    assert!(same_rules(&back.value_rules), "{:?}", back.value_rules);
+    assert!(same_rules(&back.installed_modules["releases"].installed_value_rules));
+
+    let bucket_of_bucket = RELEASES.replace("key = \"size\"\n", "key = \"released-month\"\n");
+    assert!(matches!(
+        OntologyState::new().install_compiled(compile(&bucket_of_bucket).unwrap(), "test").unwrap_err(),
+        OntologyError::BadBucket { .. }
+    ), "a text key is no bucket input");
+    let calendar_of_integer = RELEASES.replace("granularity = \"pow2-20\"", "granularity = \"year\"");
+    assert!(matches!(
+        OntologyState::new().install_compiled(compile(&calendar_of_integer).unwrap(), "test").unwrap_err(),
+        OntologyError::BadBucket { .. }
+    ), "an integer key has no calendar bucket");
+    let chained = format!("{RELEASES}\n[[rules]]\nkind = \"bucket\"\nkey = \"size-class\"\nout_key = \"size\"\ngranularity = \"pow2-4\"\n");
+    let err = OntologyState::new().install_compiled(compile(&chained).unwrap(), "test").unwrap_err();
+    assert!(matches!(err, OntologyError::BucketOfBucket(_)), "{err:?}");
+    assert!(matches!(
+        compile(&RELEASES.replace("\"pow2-20\"", "\"fortnight\"")),
+        Err(OntologyError::ModuleParse(message)) if message.contains("fortnight")
+    ));
+    let mistyped = RELEASES.replace("key = \"mime\"\nvalue = \"audio/flac\"", "key = \"size\"\nvalue = \"big\"");
+    assert!(matches!(
+        OntologyState::new().install_compiled(compile(&mistyped).unwrap(), "test").unwrap_err(),
+        OntologyError::RuleInput { .. }
+    ));
 }
 
 #[test]

@@ -547,6 +547,7 @@ mod tests {
             ],
             implications: vec![],
             relations: vec![],
+            value_rules: vec![],
         };
         state.install(module).unwrap();
 

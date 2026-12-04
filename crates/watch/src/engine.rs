@@ -1096,6 +1096,7 @@ mod tests {
             tags: vec![label("vehicle"), label("car")],
             implications: vec![("car".into(), "vehicle".into())],
             relations: vec![],
+            value_rules: vec![],
         };
         state.install(module).unwrap();
         let vehicle = state.names["vehicle"];

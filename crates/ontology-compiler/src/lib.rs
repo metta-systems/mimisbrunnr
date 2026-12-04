@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use mimisbrunnr_ontology::{CompiledModule, OntologyError, OntologyModule, RuleTarget};
+use mimisbrunnr_ontology::{CompiledModule, OntologyError, OntologyModule, RuleTarget, ValueRuleSource};
 use mimisbrunnr_types::{
     ChunkParams, ChunkingAlgo, Collection, CompressionAlgo, EncryptionMode, KeyOptions, StoragePolicy, TagDefinition, TagId,
     TagRelation, TagSemantics, ValueType,
@@ -66,6 +66,32 @@ struct SourceRule {
     from: Option<String>,
     /// A tag name, or `{ key = "…", value = "…" }`.
     to: Option<RuleTarget>,
+    /// The key a `value-implies` or `bucket` rule reads.
+    key: Option<String>,
+    /// The value a `value-implies` rule matches.
+    value: Option<String>,
+    /// The key a `bucket` rule writes.
+    out_key: Option<String>,
+    /// `year`, `month`, `week`, `day`, `hour`, or `pow2-<k>` for integer classes of width 2ᵏ.
+    granularity: Option<String>,
+}
+
+/// The granularity code of a `bucket` rule's source name (ONTOLOGY-DESIGN§1).
+fn granularity_code(name: &str) -> Result<u64, OntologyError> {
+    use mimisbrunnr_ontology::{
+        GRANULARITY_DAY, GRANULARITY_HOUR, GRANULARITY_MONTH, GRANULARITY_POW2_BASE, GRANULARITY_WEEK, GRANULARITY_YEAR,
+    };
+    Ok(match name {
+        "year" => GRANULARITY_YEAR,
+        "month" => GRANULARITY_MONTH,
+        "week" => GRANULARITY_WEEK,
+        "day" => GRANULARITY_DAY,
+        "hour" => GRANULARITY_HOUR,
+        other => match other.strip_prefix("pow2-").and_then(|bits| bits.parse::<u64>().ok()) {
+            Some(bits) if bits < 63 => GRANULARITY_POW2_BASE + bits,
+            _ => return Err(OntologyError::ModuleParse(format!("unknown bucket granularity `{other}`"))),
+        },
+    })
 }
 
 /// A constraint; its fields depend on its kind, checked when the kind is.
@@ -144,13 +170,23 @@ fn parse_source(source: &str) -> Result<Parsed, OntologyError> {
         });
     }
     let mut implications = Vec::new();
+    let mut value_rules = Vec::new();
     let missing = |kind: &str, field: &str| OntologyError::ModuleParse(format!("`{kind}` needs `{field}`"));
     for rule in parsed.rules {
         match rule.kind.as_str() {
             "implies" => implications
                 .push((rule.from.ok_or_else(|| missing("implies", "from"))?, rule.to.ok_or_else(|| missing("implies", "to"))?)),
-            // TODO(ONTOLOGY6): value-implies and bucket rules.
-            other => return Err(OntologyError::ModuleParse(format!("rule kind `{other}` is not supported yet"))),
+            "value-implies" => value_rules.push(ValueRuleSource::ValueImplies {
+                key: rule.key.ok_or_else(|| missing("value-implies", "key"))?,
+                value: rule.value.ok_or_else(|| missing("value-implies", "value"))?,
+                to: rule.to.ok_or_else(|| missing("value-implies", "to"))?,
+            }),
+            "bucket" => value_rules.push(ValueRuleSource::Bucket {
+                key: rule.key.ok_or_else(|| missing("bucket", "key"))?,
+                out_key: rule.out_key.ok_or_else(|| missing("bucket", "out_key"))?,
+                granularity: granularity_code(&rule.granularity.ok_or_else(|| missing("bucket", "granularity"))?)?,
+            }),
+            other => return Err(OntologyError::ModuleParse(format!("unknown rule kind `{other}`"))),
         }
     }
     for constraint in parsed.constraints {
@@ -171,6 +207,7 @@ fn parse_source(source: &str) -> Result<Parsed, OntologyError> {
             tags,
             implications,
             relations,
+            value_rules,
         },
         requires: parsed.requires.into_iter().collect(),
         core: parsed.module.core,

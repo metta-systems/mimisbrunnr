@@ -130,6 +130,15 @@ value_type = "text"
 collection = "ordered"
 
 [[tags]]
+name = "released"
+kind = "attribute"
+value_type = "timestamp"
+
+[[tags]]
+name = "released-month"
+kind = "attribute"
+
+[[tags]]
 name = "flac"                                # kind defaults to "label"
 aliases = ["free-lossless-audio"]
 
@@ -143,6 +152,12 @@ kind = "value-implies"
 key = "systems.metta.core:mime"
 value = "audio/flac"
 to = "flac"
+
+[[rules]]
+kind = "bucket"
+key = "released"
+out_key = "released-month"
+granularity = "month"                        # year, month, week, day, hour; pow2-<k> for integers
 
 [[constraints]]
 kind = "requires"

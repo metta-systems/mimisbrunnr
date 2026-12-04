@@ -104,6 +104,7 @@ mod tests {
             tags: vec![label("flac"), label("audio")],
             implications: vec![("flac".into(), "audio".into())],
             relations: Vec::new(),
+            value_rules: Vec::new(),
         };
         let compiled = module.compile().unwrap();
         let bytes = compiled.encode().unwrap();

@@ -30,6 +30,18 @@ pub struct OntologyModule {
     /// (`Requires` / `Alias`). `ImpliedBy` belongs in `implications`.
     #[serde(default)]
     pub relations: Vec<(String, TagRelation, String)>,
+    /// `ValueImplies` and `Bucket` rules by name.
+    #[serde(default)]
+    pub value_rules: Vec<ValueRuleSource>,
+}
+
+/// A rule over attribute values, by name; values as their source text, parsed as the key's
+/// type at install.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ValueRuleSource {
+    ValueImplies { key: String, value: String, to: RuleTarget },
+    /// `granularity` is a code of ONTOLOGY-DESIGN§1.
+    Bucket { key: String, out_key: String, granularity: u64 },
 }
 
 /// What a rule derives, by name: a tag, or an attribute value `Attr(key, value)`
@@ -119,6 +131,23 @@ impl OntologyModule {
                 RuleTarget::Value { key, value } => Target::Value(resolve(key)?, Value::Text(value.clone())),
             };
             rules.push(RuleRecord { params: RuleParams::Implies { from: resolve(from)?, to }, provenance: Vec::new(), state: 0 });
+        }
+        let target = |target: &RuleTarget| -> Result<Target<Uid>, OntologyError> {
+            Ok(match target {
+                RuleTarget::Tag(name) => Target::Tag(resolve(name)?),
+                RuleTarget::Value { key, value } => Target::Value(resolve(key)?, Value::Text(value.clone())),
+            })
+        };
+        for rule in &self.value_rules {
+            let params = match rule {
+                ValueRuleSource::ValueImplies { key, value, to } => {
+                    RuleParams::ValueImplies { key: resolve(key)?, value: Value::Text(value.clone()), to: target(to)? }
+                }
+                ValueRuleSource::Bucket { key, out_key, granularity } => {
+                    RuleParams::Bucket { key: resolve(key)?, out_key: resolve(out_key)?, granularity: *granularity }
+                }
+            };
+            rules.push(RuleRecord { params, provenance: Vec::new(), state: 0 });
         }
         for (from, kind, to) in &self.relations {
             match kind {

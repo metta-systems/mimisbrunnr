@@ -863,6 +863,7 @@ mod tests {
             tags: names.iter().map(|n| label(n)).collect(),
             implications: vec![],
             relations: vec![],
+            value_rules: vec![],
         };
         state.install(module).unwrap();
         state

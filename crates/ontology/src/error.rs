@@ -124,6 +124,19 @@ pub enum OntologyError {
     #[error("rule from `{from}` derives a value of single-valued key `{key}`")]
     RuleDerivesSingleValue { from: String, key: String },
 
+    /// A `Bucket` reads a key another `Bucket` writes: a bucket of a bucket is written
+    /// from the source key (ONTOLOGY-DESIGN "Rules and constraints").
+    #[error("key `{0}` is both a bucket's input and another bucket's output")]
+    BucketOfBucket(String),
+
+    /// A `Bucket` whose input, output or granularity do not fit together.
+    #[error("bucket rule on `{key}`: {reason}")]
+    BadBucket { key: String, reason: &'static str },
+
+    /// A rule's input value is not on an attribute key, or does not parse as its type.
+    #[error("`{value}` is not a value rules can read on `{key}`")]
+    RuleInput { key: String, value: String },
+
     /// A rule's attribute value does not parse as its key's value type.
     #[error("`{value}` is not a value of key `{key}`'s type")]
     RuleValueType { key: String, value: String },

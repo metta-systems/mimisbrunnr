@@ -20,13 +20,18 @@ mod materializer;
 mod module;
 pub mod records;
 mod state;
+mod value_rules;
 
-pub use closure::ClosureTables;
+pub use closure::{ClosureTables, Derived};
 pub use compiled::{COMPILED_MODULE_VERSION, CompiledModule};
 pub use error::{BlockedChange, OntologyError, StorageAxis};
 pub use implication_dag::ImplicationDag;
 pub use materializer::Materializer;
-pub use module::{InstallResult, OntologyModule, RuleTarget};
+pub use module::{InstallResult, OntologyModule, RuleTarget, ValueRuleSource};
+pub use value_rules::{
+    Derives, GRANULARITY_DAY, GRANULARITY_HOUR, GRANULARITY_MONTH, GRANULARITY_POW2_BASE, GRANULARITY_WEEK,
+    GRANULARITY_YEAR, ValueRule, bucket,
+};
 pub use state::{DEFAULT_INSTALLER, LOCAL_MODULE_ID, ModuleRecord, OntologyState, RecordChange, module_tag_uid, module_uid};
 
 // Re-export the logical types so downstream callers can use the engine

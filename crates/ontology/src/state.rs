@@ -25,6 +25,7 @@ use crate::{
     error::{BlockedChange, OntologyError, StorageAxis},
     implication_dag::ImplicationDag,
     materializer::Materializer,
+    value_rules::{Derives, GRANULARITY_HOUR, GRANULARITY_POW2_BASE, ValueRule},
     module::{InstallResult, OntologyModule},
     records::{
         self, CompressionRecord, OntologyKey, RECORD_KIND_MODULE, RECORD_KIND_RULE, RECORD_KIND_TAG,
@@ -71,13 +72,17 @@ pub struct ModuleRecord {
     pub installed_implications: Vec<(TagId, TagId)>,
     /// `Requires` relations this module added at install time.
     pub installed_relations: Vec<(TagId, TagRelation, TagId)>,
+    /// Rules over attribute values this module declares.
+    pub installed_value_rules: Vec<ValueRule>,
 }
 
 /// Identity of a rule record, independent of its rule id.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum RuleIdentity {
     Implies(TagId, TagId),
     Requires(TagId, TagId),
+    /// A rule over attribute values, by its record params' encoding.
+    Value(Vec<u8>),
 }
 
 /// Live ontology registry. Owns the [`ImplicationDag`], the tag tables, the
@@ -92,6 +97,8 @@ pub struct OntologyState {
     /// `Requires` relations (SPECIFICATION-DESIGN§3.2). `ImpliedBy` relations are folded
     /// into `dag` and `TagDefinition.implies` rather than stored here.
     pub relations: Vec<(TagId, TagRelation, TagId)>,
+    /// Rules over attribute values: `Implies` into a value, `ValueImplies`, `Bucket`.
+    pub value_rules: Vec<ValueRule>,
     pub installed_modules: HashMap<ModuleId, ModuleRecord>,
     /// The uid of every tag.
     pub uids: HashMap<TagId, TagUid>,
@@ -114,8 +121,9 @@ pub struct OntologyState {
     journaled: BTreeMap<(u8, u64, u64), Vec<u8>>,
     /// Journal records applied by replay since the state was last rebuilt.
     replay_pending: bool,
-    /// Advances whenever a rule or constraint record changes; derived state
-    /// keyed on the rules is rebuilt only then (ONTOLOGY-DESIGN§1, "Updates").
+    /// Advances whenever the rules or constraints change (an install or removal that
+    /// carries rules, a replay); derived state keyed on the rules is rebuilt only then
+    /// (ONTOLOGY-DESIGN§1, "Updates").
     pub rules_epoch: u64,
 }
 
@@ -239,9 +247,9 @@ impl OntologyState {
         Ok(())
     }
 
-    /// Steps 1–5 of ONTOLOGY-DESIGN "Install" for a module not installed.
-    // TODO(ONTOLOGY6): post the derived terms of new rules. TODO(ONTOLOGY12): report objects
-    // violating new constraints.
+    /// Steps 1–5 of ONTOLOGY-DESIGN "Install" for a module not installed; the engine posts
+    /// what the new rules derive.
+    // TODO(ONTOLOGY12): report objects violating new constraints.
     fn install_records(&mut self, compiled: &CompiledModule, installers: Vec<String>) -> Result<InstallResult, OntologyError> {
         let module = &compiled.module;
         let module_id = module.id.clone();
@@ -297,6 +305,7 @@ impl OntologyState {
         let tag_of = |state: &Self, uid: &Uid| state.tags_by_uid.get(&TagUid(*uid)).copied().ok_or(OntologyError::UnknownTagUid(*uid));
         let mut module_implications: Vec<(TagId, TagId)> = Vec::new();
         let mut module_relations: Vec<(TagId, TagRelation, TagId)> = Vec::new();
+        let mut module_value_rules: Vec<ValueRule> = Vec::new();
         for rule in &compiled.rules {
             match &rule.params {
                 RuleParams::Implies { from, to: Target::Tag(to) } => {
@@ -312,7 +321,24 @@ impl OntologyState {
                 }
                 RuleParams::Implies { from, to: Target::Value(key, value) } => {
                     let (from, key) = (tag_of(self, from)?, tag_of(self, key)?);
-                    return Err(self.value_rule_error(from, key, value));
+                    let value = self.derived_value(from, key, value)?;
+                    module_value_rules.push(ValueRule::ImpliesValue { from, key, value });
+                }
+                RuleParams::ValueImplies { key, value, to } => {
+                    let key = tag_of(self, key)?;
+                    let value = self.input_value(key, value)?;
+                    let to = match to {
+                        Target::Tag(tag) => Derives::Tag(tag_of(self, tag)?),
+                        Target::Value(out_key, out_value) => {
+                            let out_key = tag_of(self, out_key)?;
+                            Derives::Value(out_key, self.derived_value(key, out_key, out_value)?)
+                        }
+                    };
+                    module_value_rules.push(ValueRule::ValueImplies { key, value, to });
+                }
+                RuleParams::Bucket { key, out_key, granularity } => {
+                    let (key, out_key) = (tag_of(self, key)?, tag_of(self, out_key)?);
+                    module_value_rules.push(self.bucket_rule(key, out_key, *granularity)?);
                 }
                 RuleParams::Requires { tag: Target::Tag(tag), needs: Target::Tag(needs) } => {
                     let edge = (tag_of(self, tag)?, TagRelation::Requires, tag_of(self, needs)?);
@@ -321,9 +347,24 @@ impl OntologyState {
                     }
                     module_relations.push(edge);
                 }
-                // TODO(ONTOLOGY6): ValueImplies and Bucket; TODO(ONTOLOGY12): Requires on
-                // attribute values; TODO(ONTOLOGY21): RelationTarget.
+                // TODO(ONTOLOGY12): Requires on attribute values; TODO(ONTOLOGY21): RelationTarget.
                 _ => return Err(OntologyError::Unsupported("rule kind or value target")),
+            }
+        }
+        for rule in &module_value_rules {
+            if !self.value_rules.contains(rule) {
+                self.value_rules.push(rule.clone());
+            }
+        }
+        if !compiled.rules.is_empty() {
+            self.rules_epoch += 1;
+        }
+        // A `Bucket` reads only direct values: no key is both a bucket's input and another's output.
+        for rule in &self.value_rules {
+            if let ValueRule::Bucket { key, .. } = rule
+                && self.value_rules.iter().any(|other| matches!(other, ValueRule::Bucket { out_key, .. } if out_key == key))
+            {
+                return Err(OntologyError::BucketOfBucket(self.qualified_name(*key)));
             }
         }
 
@@ -344,6 +385,7 @@ impl OntologyState {
             installed_tags: module_tags,
             installed_implications: module_implications,
             installed_relations: module_relations,
+            installed_value_rules: module_value_rules,
         });
         self.rebuild_names();
 
@@ -507,6 +549,24 @@ impl OntologyState {
                 self.relations.retain(|e| e != edge);
             }
         }
+        self.drop_unshared_value_rules(record);
+        self.advance_epoch_if_rules(record);
+    }
+
+    /// Advance `rules_epoch` when `record`, a module leaving, carried rules.
+    fn advance_epoch_if_rules(&mut self, record: &ModuleRecord) {
+        if !record.installed_implications.is_empty() || !record.installed_relations.is_empty() || !record.installed_value_rules.is_empty() {
+            self.rules_epoch += 1;
+        }
+    }
+
+    /// Drop the rules over attribute values of `record` that no installed module's record
+    /// also holds.
+    // TODO(ONTOLOGY7): withdraw the terms they alone derived.
+    fn drop_unshared_value_rules(&mut self, record: &ModuleRecord) {
+        let shared: Vec<ValueRule> =
+            self.installed_modules.values().flat_map(|other| other.installed_value_rules.iter().cloned()).collect();
+        self.value_rules.retain(|rule| !record.installed_value_rules.contains(rule) || shared.contains(rule));
     }
 
     /// Take `tag` out of the ontology: its definition, uid, aliases and rules.
@@ -517,6 +577,7 @@ impl OntologyState {
         }
         self.aliases.retain(|_, target| *target != tag);
         self.relations.retain(|(from, _, to)| *from != tag && *to != tag);
+        self.value_rules.retain(|rule| !rule_mentions(rule, tag));
         self.dag.remove_tag(tag);
         self.rebuild_names();
     }
@@ -578,6 +639,8 @@ impl OntologyState {
                 self.relations.retain(|e| e != edge);
             }
         }
+        self.drop_unshared_value_rules(&record);
+        self.advance_epoch_if_rules(&record);
 
         let mut removed = 0usize;
         for &tag in &record.installed_tags {
@@ -589,6 +652,7 @@ impl OntologyState {
                 self.tags_by_uid.remove(&uid);
             }
             self.aliases.retain(|_, target| *target != tag);
+            self.value_rules.retain(|rule| !rule_mentions(rule, tag));
             self.dag.remove_tag(tag);
             removed += 1;
         }
@@ -612,25 +676,58 @@ impl OntologyState {
         }
     }
 
-    /// Why a rule from `from` deriving `Attr(key, value)` cannot install: the key is
-    /// single-valued, the value is not of its type, or such rules are not built yet.
-    fn value_rule_error(&self, from: TagId, key: TagId, value: &Value) -> OntologyError {
-        let (from, def) = (self.qualified_name(from), &self.tags[&key]);
-        let (key, value) = (self.qualified_name(key), value.as_text().unwrap_or_default().to_owned());
-        if def.key_options.single {
-            return OntologyError::RuleDerivesSingleValue { from, key };
+    /// `value` as a value of attribute key `key`: a source text parsed as the key's type, or
+    /// a value of that type already; `None` when it is neither or `key` is a label.
+    fn typed_value(&self, key: TagId, value: &Value) -> Option<Value> {
+        let TagSemantics::Attribute { value_type } = self.tags.get(&key)?.semantics else { return None };
+        match (value_type, value) {
+            (ValueType::Text, Value::Text(_))
+            | (ValueType::Int, Value::Int(_))
+            | (ValueType::Float, Value::Float(_))
+            | (ValueType::Timestamp, Value::Timestamp(_))
+            | (ValueType::Blob, Value::Blob(_)) => Some(value.clone()),
+            (ValueType::Int, Value::Text(text)) => text.parse().ok().map(Value::Int),
+            (ValueType::Timestamp, Value::Text(text)) => text.parse().ok().map(Value::Timestamp),
+            (ValueType::Float, Value::Text(text)) => text.parse().ok().map(Value::Float),
+            (ValueType::Blob, Value::Text(text)) => Some(Value::Blob(text.as_bytes().to_vec())),
+            _ => None,
         }
-        let parses = match def.semantics {
-            TagSemantics::Attribute { value_type: ValueType::Int | ValueType::Timestamp } => value.parse::<i64>().is_ok(),
-            TagSemantics::Attribute { value_type: ValueType::Float } => value.parse::<f64>().is_ok(),
-            TagSemantics::Attribute { value_type: ValueType::Text | ValueType::Blob } => true,
-            TagSemantics::Label => false,
+    }
+
+    /// The value a rule from `from` derives on `key`: not of a single-valued key (it could
+    /// contradict the value set directly), and of the key's type.
+    fn derived_value(&self, from: TagId, key: TagId, value: &Value) -> Result<Value, OntologyError> {
+        let (from_name, key_name) = (self.qualified_name(from), self.qualified_name(key));
+        if self.tags.get(&key).is_some_and(|def| def.key_options.single) {
+            return Err(OntologyError::RuleDerivesSingleValue { from: from_name, key: key_name });
+        }
+        self.typed_value(key, value).ok_or_else(|| OntologyError::RuleValueType { key: key_name, value: value.to_string() })
+    }
+
+    /// The value a `ValueImplies` reads on `key`, of the key's type.
+    fn input_value(&self, key: TagId, value: &Value) -> Result<Value, OntologyError> {
+        self.typed_value(key, value).ok_or_else(|| OntologyError::RuleInput { key: self.qualified_name(key), value: value.to_string() })
+    }
+
+    /// A `Bucket` from `key` to `out_key`: a timestamp key by calendar unit into a text key,
+    /// or an integer key by power-of-two class into an integer key; the output key not single.
+    fn bucket_rule(&self, key: TagId, out_key: TagId, granularity: u64) -> Result<ValueRule, OntologyError> {
+        let bad = |reason| OntologyError::BadBucket { key: self.qualified_name(key), reason };
+        let value_type = |tag: TagId| match self.tags.get(&tag).map(|def| &def.semantics) {
+            Some(TagSemantics::Attribute { value_type }) => Some(*value_type),
+            _ => None,
         };
-        if !parses {
-            return OntologyError::RuleValueType { key, value };
+        match (value_type(key), value_type(out_key)) {
+            (Some(ValueType::Timestamp), Some(ValueType::Text)) if granularity <= GRANULARITY_HOUR => {}
+            (Some(ValueType::Int), Some(ValueType::Int))
+                if (GRANULARITY_POW2_BASE..GRANULARITY_POW2_BASE + 63).contains(&granularity) => {}
+            (Some(ValueType::Timestamp | ValueType::Int), Some(_)) => return Err(bad("granularity or output type does not fit the input")),
+            _ => return Err(bad("input and output must be timestamp or integer attribute keys")),
         }
-        // TODO(ONTOLOGY6): rules deriving attribute values.
-        OntologyError::Unsupported("a rule deriving an attribute value")
+        if self.tags.get(&out_key).is_some_and(|def| def.key_options.single) {
+            return Err(OntologyError::RuleDerivesSingleValue { from: self.qualified_name(key), key: self.qualified_name(out_key) });
+        }
+        Ok(ValueRule::Bucket { key, out_key, granularity })
     }
 
     /// One name per tag for listings: its bare name when that resolves to
@@ -891,6 +988,7 @@ impl OntologyState {
                 installed_tags: Vec::new(),
                 installed_implications: Vec::new(),
                 installed_relations: Vec::new(),
+                installed_value_rules: Vec::new(),
             })
             .installed_tags
             .push(id);
@@ -950,8 +1048,7 @@ impl OntologyState {
     }
 
     /// The record puts and deletes since the last call (or load), to journal
-    /// as `OntologyPut` / `OntologyDelete`; advances `rules_epoch` when a
-    /// rule record is among them.
+    /// as `OntologyPut` / `OntologyDelete`.
     pub fn take_record_changes(&mut self) -> Result<Vec<RecordChange>, OntologyError> {
         let records: BTreeMap<(u8, u64, u64), Vec<u8>> =
             self.encoded_records()?.into_iter().map(|(key, bytes)| (key.identity(), bytes)).collect();
@@ -963,9 +1060,6 @@ impl OntologyState {
         changes.extend(
             self.journaled.keys().filter(|identity| !records.contains_key(*identity)).map(|identity| (*identity, None)),
         );
-        if changes.iter().any(|((record_kind, _, _), _)| *record_kind == RECORD_KIND_RULE) {
-            self.rules_epoch += 1;
-        }
         self.journaled = records;
         Ok(changes)
     }
@@ -1064,6 +1158,13 @@ impl OntologyState {
             let params = RuleParams::Requires { tag: Target::Tag(tag.raw()), needs: Target::Tag(needs.raw()) };
             rules.insert(RuleIdentity::Requires(tag, needs), (params, provenance));
         }
+        for rule in &self.value_rules {
+            let provenance =
+                modules.iter().filter(|(module, _)| module.installed_value_rules.contains(rule)).map(|(_, uid)| *uid).collect();
+            let params = value_rule_params(rule);
+            let identity = RuleIdentity::Value(RuleRecord { params: params.clone(), provenance: Vec::new(), state: 0 }.encode()?);
+            rules.insert(identity, (params, provenance));
+        }
         self.rule_ids.retain(|identity, _| rules.contains_key(identity));
         // TODO(ENGINE7): rule ids from the `Rule` id counter, never reused.
         let mut next_rule_id = self.rule_ids.values().max().map_or(1, |highest| highest + 1);
@@ -1112,6 +1213,7 @@ impl OntologyState {
                 installed_tags: Vec::new(),
                 installed_implications: Vec::new(),
                 installed_relations: Vec::new(),
+                installed_value_rules: Vec::new(),
             });
         }
         for (&(_, tag_id, _), bytes) in records.range((RECORD_KIND_TAG, 0, 0)..(RECORD_KIND_RULE, 0, 0)) {
@@ -1133,27 +1235,33 @@ impl OntologyState {
 
         for (&(_, rule_id, _), bytes) in records.range((RECORD_KIND_RULE, 0, 0)..(RECORD_KIND_MODULE, 0, 0)) {
             let record = RuleRecord::decode(bytes)?;
-            let identity = match record.params {
+            let mut value_rule = None;
+            let identity = match &record.params {
                 RuleParams::Implies { from, to: Target::Tag(to) } => {
-                    let (from, to) = (TagId::new(from), TagId::new(to));
+                    let (from, to) = (TagId::new(*from), TagId::new(*to));
                     state.dag.add_implication(from, to)?;
                     state.tags.get_mut(&from).ok_or(OntologyError::TagNotFound(from))?.implies.push(to);
                     RuleIdentity::Implies(from, to)
                 }
                 RuleParams::Requires { tag: Target::Tag(tag), needs: Target::Tag(needs) } => {
-                    state.relations.push((TagId::new(tag), TagRelation::Requires, TagId::new(needs)));
-                    RuleIdentity::Requires(TagId::new(tag), TagId::new(needs))
+                    state.relations.push((TagId::new(*tag), TagRelation::Requires, TagId::new(*needs)));
+                    RuleIdentity::Requires(TagId::new(*tag), TagId::new(*needs))
                 }
-                _ => return Err(OntologyError::Unsupported("rule kind or value target")),
+                params => {
+                    let rule = value_rule_of(params)?;
+                    state.value_rules.push(rule.clone());
+                    value_rule = Some(rule);
+                    RuleIdentity::Value(RuleRecord { params: params.clone(), provenance: Vec::new(), state: 0 }.encode()?)
+                }
             };
             for uid in &record.provenance {
                 let module_id = module_ids.get(uid).ok_or(OntologyError::UnknownModuleUid(*uid))?;
                 let module = state.installed_modules.get_mut(module_id).expect("loaded above");
-                match identity {
-                    RuleIdentity::Implies(from, to) => module.installed_implications.push((from, to)),
-                    RuleIdentity::Requires(tag, needs) => {
-                        module.installed_relations.push((tag, TagRelation::Requires, needs))
-                    }
+                match (&identity, &value_rule) {
+                    (RuleIdentity::Implies(from, to), _) => module.installed_implications.push((*from, *to)),
+                    (RuleIdentity::Requires(tag, needs), _) => module.installed_relations.push((*tag, TagRelation::Requires, *needs)),
+                    (RuleIdentity::Value(_), Some(rule)) => module.installed_value_rules.push(rule.clone()),
+                    (RuleIdentity::Value(_), None) => {}
                 }
             }
             state.rule_ids.insert(identity, rule_id);
@@ -1164,6 +1272,50 @@ impl OntologyState {
         state.rebuild_names();
         Ok(state)
     }
+}
+
+/// Whether `rule` reads or derives `tag`.
+fn rule_mentions(rule: &ValueRule, tag: TagId) -> bool {
+    match rule {
+        ValueRule::ImpliesValue { from, key, .. } => *from == tag || *key == tag,
+        ValueRule::ValueImplies { key, to: Derives::Tag(to), .. } => *key == tag || *to == tag,
+        ValueRule::ValueImplies { key, to: Derives::Value(out_key, _), .. } => *key == tag || *out_key == tag,
+        ValueRule::Bucket { key, out_key, .. } => *key == tag || *out_key == tag,
+    }
+}
+
+/// The record params of a rule over attribute values.
+fn value_rule_params(rule: &ValueRule) -> RuleParams {
+    let target = |derives: &Derives| match derives {
+        Derives::Tag(tag) => Target::Tag(tag.raw()),
+        Derives::Value(key, value) => Target::Value(key.raw(), value.clone()),
+    };
+    match rule {
+        ValueRule::ImpliesValue { from, key, value } => RuleParams::Implies { from: from.raw(), to: Target::Value(key.raw(), value.clone()) },
+        ValueRule::ValueImplies { key, value, to } => RuleParams::ValueImplies { key: key.raw(), value: value.clone(), to: target(to) },
+        ValueRule::Bucket { key, out_key, granularity } => {
+            RuleParams::Bucket { key: key.raw(), out_key: out_key.raw(), granularity: *granularity }
+        }
+    }
+}
+
+/// The rule over attribute values a rule record holds.
+fn value_rule_of(params: &RuleParams) -> Result<ValueRule, OntologyError> {
+    let derives = |target: &Target| match target {
+        Target::Tag(tag) => Derives::Tag(TagId::new(*tag)),
+        Target::Value(key, value) => Derives::Value(TagId::new(*key), value.clone()),
+    };
+    Ok(match params {
+        RuleParams::Implies { from, to: Target::Value(key, value) } => {
+            ValueRule::ImpliesValue { from: TagId::new(*from), key: TagId::new(*key), value: value.clone() }
+        }
+        RuleParams::ValueImplies { key, value, to } => ValueRule::ValueImplies { key: TagId::new(*key), value: value.clone(), to: derives(to) },
+        RuleParams::Bucket { key, out_key, granularity } => {
+            ValueRule::Bucket { key: TagId::new(*key), out_key: TagId::new(*out_key), granularity: *granularity }
+        }
+        // TODO(ONTOLOGY12): Requires on attribute values; TODO(ONTOLOGY21): RelationTarget.
+        _ => return Err(OntologyError::Unsupported("rule kind or value target")),
+    })
 }
 
 /// `TagRecord.flags` bit 3 on an attribute key: single-valued.
@@ -1358,6 +1510,7 @@ mod tests {
                 .map(|(a, b)| (a.to_string(), (*b).into()))
                 .collect(),
             relations: Vec::new(),
+            value_rules: Vec::new(),
         }
     }
 
@@ -1380,6 +1533,7 @@ mod tests {
                 .iter()
                 .map(|(a, k, b)| (a.to_string(), *k, b.to_string()))
                 .collect(),
+            value_rules: Vec::new(),
         }
     }
 
@@ -1648,6 +1802,7 @@ mod tests {
             tags: vec![label("a"), label("b")],
             implications: vec![("b".into(), "a".into())],
             relations: Vec::new(),
+            value_rules: Vec::new(),
         };
         let res = state.upgrade(upgrade).unwrap();
         assert_eq!(res.tags_registered, 1); // only `b` is new
@@ -2064,6 +2219,7 @@ mod tests {
             installed_tags: vec![],
             installed_implications: vec![],
             installed_relations: vec![(a, TagRelation::Requires, b)],
+            installed_value_rules: vec![],
         };
         state.installed_modules.insert("B".into(), b_record);
 
