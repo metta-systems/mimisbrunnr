@@ -648,11 +648,16 @@ checksums still turn lost writes into a shorter journal, never corrupt state.
 **Checkpoints** are invoked when:
 
 1. Btree topology changes (root split / merge / new tree depth).
-2. Enough has been flushed that committing a root meaningfully advances the trim point.
-   Default: whichever comes first — **30 s** of mutation activity, or **256 MiB** of flushed
-   tree bytes since the last checkpoint.
-3. Journal fill reaches the aggressive band (JOURNAL-DESIGN§1.4).
-4. A snapshot is created, so its `RootPointer` materialises a coherent state.
+2. Enough has changed that committing a root meaningfully advances the trim point. The
+   thresholds depend on the flush policy (JOURNAL-DESIGN§1.4):
+   - **Whole-tree checkpoints** (every dirty node written at each `Checkpoint`): whichever
+     comes first — **30 s** of mutation activity, **8 MiB** of entries journaled since the last
+     checkpoint, or journal fill in the background band. A background flush under this policy
+     is a checkpoint.
+   - **Per-node flushing** (pinned nodes flushed apart from checkpoints): whichever comes
+     first — **30 s** of mutation activity, **256 MiB** of flushed tree bytes since the last
+     checkpoint, or journal fill in the aggressive band.
+3. A snapshot is created, so its `RootPointer` materialises a coherent state.
 
 A checkpoint flushes the dirty trees, then commits a jset containing a `Checkpoint` entry with
 the new root list (ENGINE-DESIGN§1.2). It writes nothing else: the superblock's checkpoint hint is
