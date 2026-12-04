@@ -23,11 +23,11 @@
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 
-use mimisbrunnr_index::RoaringTreemap;
+use mimisbrunnr_index::{LiveTree, RoaringTreemap};
 use mimisbrunnr_ontology::OntologyState;
 use mimisbrunnr_storage::{
-    BlockDevice, BtreeKind, StorageError,
-    region::{FieldKind, Region, RegionKey, RegionParams, RunEntry},
+    BlockDevice, BtreeKind, JournalPin, StorageError,
+    region::{FieldKind, Region, RegionKey, RegionParams},
 };
 use mimisbrunnr_types::{
     ChangeInterest, HybridTimestamp, NodeId, ObjectId, Query, SubscriptionId, SubscriptionState,
@@ -99,6 +99,13 @@ pub struct SubscriptionEngine {
     pub tag_to_subs: HashMap<TagId, Vec<SubscriptionId>>,
     pub pending_events: HashMap<SubscriptionId, VecDeque<WatchEvent>>,
     pub next_id: SubscriptionId,
+    /// The subscriptions tree's long-lived node and the records changed since its flush.
+    tree: LiveTree<SubscriptionsKey>,
+}
+
+/// The tree key of subscription `id`'s record.
+fn record_key(id: SubscriptionId) -> SubscriptionsKey {
+    SubscriptionsKey { id, snapshot: 0 }
 }
 
 impl SubscriptionEngine {
@@ -139,6 +146,7 @@ impl SubscriptionEngine {
         );
         self.subscriptions.insert(id, sub);
         self.pending_events.insert(id, VecDeque::new());
+        self.tree.touch(record_key(id));
         id
     }
 
@@ -158,6 +166,7 @@ impl SubscriptionEngine {
             }
         }
         self.pending_events.remove(&id);
+        self.tree.touch(record_key(id));
         Ok(())
     }
 
@@ -165,6 +174,7 @@ impl SubscriptionEngine {
     pub fn pause(&mut self, id: SubscriptionId) {
         if let Some(sub) = self.subscriptions.get_mut(&id) {
             sub.state = SubscriptionState::Dormant;
+            self.tree.touch(record_key(id));
         }
     }
 
@@ -173,6 +183,7 @@ impl SubscriptionEngine {
     pub fn resume(&mut self, id: SubscriptionId) {
         if let Some(sub) = self.subscriptions.get_mut(&id) {
             sub.state = SubscriptionState::Active;
+            self.tree.touch(record_key(id));
         }
     }
 
@@ -193,6 +204,7 @@ impl SubscriptionEngine {
             .get_mut(&id)
             .ok_or(WatchError::UnknownSubscription(id))?;
         sub.cursor = lsn;
+        self.tree.touch(record_key(id));
         Ok(())
     }
 
@@ -247,7 +259,7 @@ impl SubscriptionEngine {
         // the object into the matching set. For arbitrary boolean queries,
         // the engine layer is expected to call `set_membership` directly.
         // TODO(SUBSCRIPTION3): full query re-evaluation in this hook.
-        if !was_member {
+        let emitted = if !was_member {
             sub.cached_result.insert(key);
             emit(
                 sub,
@@ -255,7 +267,7 @@ impl SubscriptionEngine {
                 lsn,
                 ChangeInterest::ENTERED,
                 WatchEvent::Entered { oid, timestamp },
-            );
+            )
         } else {
             emit(
                 sub,
@@ -263,7 +275,10 @@ impl SubscriptionEngine {
                 lsn,
                 ChangeInterest::TAG_ADDED,
                 WatchEvent::TagAdded { oid, tag, timestamp },
-            );
+            )
+        };
+        if !was_member || emitted {
+            self.tree.touch(record_key(sid));
         }
     }
 
@@ -311,6 +326,7 @@ impl SubscriptionEngine {
                 apply_retention(sub, queue);
                 sub.cursor = lsn;
             }
+            self.tree.touch(record_key(sid));
         }
     }
 
@@ -328,13 +344,15 @@ impl SubscriptionEngine {
             if !sub.is_active() {
                 continue;
             }
-            emit(
+            if emit(
                 sub,
                 self.pending_events.entry(sid).or_default(),
                 lsn,
                 ChangeInterest::CREATED,
                 WatchEvent::Created { oid, timestamp },
-            );
+            ) {
+                self.tree.touch(record_key(sid));
+            }
         }
     }
 
@@ -361,6 +379,7 @@ impl SubscriptionEngine {
                     ChangeInterest::DELETED,
                     WatchEvent::Deleted { oid, timestamp },
                 );
+                self.tree.touch(record_key(sid));
             }
         }
     }
@@ -378,14 +397,16 @@ impl SubscriptionEngine {
             if !sub.is_active() {
                 continue;
             }
-            if sub.cached_result.contains(key) {
-                emit(
+            if sub.cached_result.contains(key)
+                && emit(
                     sub,
                     self.pending_events.entry(sid).or_default(),
                     lsn,
                     ChangeInterest::CONTENT_CHANGED,
                     WatchEvent::ContentChanged { oid, timestamp },
-                );
+                )
+            {
+                self.tree.touch(record_key(sid));
             }
         }
     }
@@ -403,6 +424,7 @@ impl SubscriptionEngine {
             .get_mut(&id)
             .ok_or(WatchError::UnknownSubscription(id))?;
         sub.cached_result = new_members;
+        self.tree.touch(record_key(id));
         Ok(())
     }
 
@@ -441,31 +463,40 @@ impl SubscriptionEngine {
         Self::from_records(records)
     }
 
-    /// Write the in-memory state to a fresh 256 KiB [`Region`] of
-    /// [`BtreeKind::Subscriptions`] at byte `offset` on `device`. One entry
-    /// per subscription, keyed by [`SubscriptionsKey`] `(SubscriptionId,
-    /// snapshot)`, the value the CBOR byte image of its [`PersistedSub`].
+    /// Persist the subscriptions to the 256 KiB [`Region`] of
+    /// [`BtreeKind::Subscriptions`] at byte `offset` on `device`: one entry per
+    /// subscription, keyed by [`SubscriptionsKey`] `(SubscriptionId, snapshot)`,
+    /// the value the CBOR byte image of its [`PersistedSub`]. The region stays
+    /// open across flushes; each appends one run of the records changed since
+    /// the last, a removed subscription as a whiteout. Returns the entries written.
     pub fn flush_to_region<D: BlockDevice>(
-        &self,
+        &mut self,
         device: &D,
         offset: u64,
-    ) -> Result<(), WatchError> {
-        // `snapshot_records` is sorted by id and every key carries
-        // snapshot 0, so the keys are strictly ascending.
-        let mut encoded: Vec<(SubscriptionsKey, Vec<u8>)> = Vec::new();
-        for record in self.snapshot_records()? {
-            let mut record_bytes = Vec::new();
-            ciborium::ser::into_writer(&record, &mut record_bytes)
-                .map_err(|e| WatchError::CborEncode(e.to_string()))?;
-            encoded.push((SubscriptionsKey { id: record.id, snapshot: 0 }, record_bytes));
-        }
-        let entries: Vec<(SubscriptionsKey, RunEntry<'_>)> = encoded
-            .iter()
-            .map(|(key, record_bytes)| (*key, RunEntry::Value(record_bytes)))
-            .collect();
-        let mut region = Region::create_in_place(device, offset, region_params(), &[])?;
-        region.append_entries(device, 0, &entries)?;
-        Ok(())
+    ) -> Result<usize, WatchError> {
+        let subscriptions = &self.subscriptions;
+        let current = |key: &SubscriptionsKey| subscriptions.get(&key.id).map(encode_record).transpose();
+        let all = || {
+            let mut ids: Vec<SubscriptionId> = subscriptions.keys().copied().collect();
+            ids.sort_unstable();
+            ids.into_iter().map(|id| Ok((record_key(id), encode_record(&subscriptions[&id])?))).collect()
+        };
+        self.tree.flush(device, offset, region_params(), current, all)
+    }
+
+    /// The subscription changes not yet flushed are journaled at or before `lsn`.
+    pub fn note_journaled(&mut self, lsn: u64) {
+        self.tree.note(lsn);
+    }
+
+    /// The journal pin over the subscription changes not yet flushed.
+    pub fn pin(&self) -> &JournalPin {
+        self.tree.pin()
+    }
+
+    /// The subscriptions tree's region, once read or written.
+    pub fn region(&self) -> Option<&Region> {
+        self.tree.region()
     }
 
     /// Read the in-memory state from the 256 KiB region at byte
@@ -487,31 +518,15 @@ impl SubscriptionEngine {
                 .map_err(|e| WatchError::CborDecode(e.to_string()))?;
             records.push(record);
         }
-        Self::from_records(records)
+        let mut engine = Self::from_records(records)?;
+        engine.tree = LiveTree::opened(region);
+        Ok(engine)
     }
 
-    /// Build the sorted list of per-subscription records. Each record
-    /// is CBOR-serialised on flush; sorting is by id (deterministic
-    /// on-disk order, irrespective of `HashMap` iteration).
+    /// Build the sorted list of per-subscription records; sorting is by id
+    /// (deterministic order, irrespective of `HashMap` iteration).
     fn snapshot_records(&self) -> Result<Vec<PersistedSub>, WatchError> {
-        let mut subs: Vec<PersistedSub> = Vec::with_capacity(self.subscriptions.len());
-        for sub in self.subscriptions.values() {
-            let mut bitmap_bytes = Vec::with_capacity(sub.cached_result.serialized_size());
-            sub.cached_result
-                .serialize_into(&mut bitmap_bytes)
-                .map_err(|e| WatchError::Bitmap(e.to_string()))?;
-            subs.push(PersistedSub {
-                id: sub.id,
-                name: sub.name.clone(),
-                query: sub.query.clone(),
-                interest: sub.interest,
-                cursor: sub.cursor,
-                state: sub.state,
-                retention: sub.retention,
-                debounce_ms: sub.debounce_ms,
-                cached_result: bitmap_bytes,
-            });
-        }
+        let mut subs = self.subscriptions.values().map(persisted).collect::<Result<Vec<_>, _>>()?;
         subs.sort_by_key(|s| s.id);
         Ok(subs)
     }
@@ -557,19 +572,44 @@ impl SubscriptionEngine {
 
 /// Push `event` onto `queue` if `interest` includes `kind`. Applies the
 /// subscription's retention policy and bumps the cursor.
+/// The on-disk record of `sub`.
+fn persisted(sub: &Subscription) -> Result<PersistedSub, WatchError> {
+    let mut bitmap_bytes = Vec::with_capacity(sub.cached_result.serialized_size());
+    sub.cached_result.serialize_into(&mut bitmap_bytes).map_err(|e| WatchError::Bitmap(e.to_string()))?;
+    Ok(PersistedSub {
+        id: sub.id,
+        name: sub.name.clone(),
+        query: sub.query.clone(),
+        interest: sub.interest,
+        cursor: sub.cursor,
+        state: sub.state,
+        retention: sub.retention,
+        debounce_ms: sub.debounce_ms,
+        cached_result: bitmap_bytes,
+    })
+}
+
+/// The CBOR value bytes of `sub`'s record.
+fn encode_record(sub: &Subscription) -> Result<Vec<u8>, WatchError> {
+    let mut record_bytes = Vec::new();
+    ciborium::ser::into_writer(&persisted(sub)?, &mut record_bytes).map_err(|e| WatchError::CborEncode(e.to_string()))?;
+    Ok(record_bytes)
+}
+
 fn emit(
     sub: &mut Subscription,
     queue: &mut VecDeque<WatchEvent>,
     lsn: u64,
     kind: ChangeInterest,
     event: WatchEvent,
-) {
+) -> bool {
     if !sub.interest.contains(kind) {
-        return;
+        return false;
     }
     queue.push_back(event);
     apply_retention(sub, queue);
     sub.cursor = lsn;
+    true
 }
 
 fn apply_retention(sub: &Subscription, queue: &mut VecDeque<WatchEvent>) {
@@ -1080,7 +1120,7 @@ mod tests {
 
     // ----- B+ tree region round-trip (native path) -----
 
-    use mimisbrunnr_storage::FileBlockDevice;
+    use mimisbrunnr_storage::{FileBlockDevice, region::RunEntry};
     use tempfile::TempDir;
 
     fn fresh_device() -> (TempDir, FileBlockDevice) {
@@ -1088,6 +1128,33 @@ mod tests {
         let path = dir.path().join("subscriptions.bin");
         let dev = FileBlockDevice::open(&path, 1 << 20).unwrap();
         (dir, dev)
+    }
+
+    #[test]
+    fn mutating_one_of_a_thousand_subscriptions_appends_a_one_entry_run() {
+        let (_dir, dev) = fresh_device();
+        let mut e = fresh();
+        let ids: Vec<SubscriptionId> = (0..1000u32)
+            .map(|index| {
+                let query = Query::HasTag(t(index % 7 + 1));
+                e.register(format!("sub-{index}"), query, ChangeInterest::ALL, Retention::Unlimited, RoaringTreemap::new(), 0)
+            })
+            .collect();
+        assert_eq!(e.flush_to_region(&dev, 0).unwrap(), 1000);
+        let runs = e.region().unwrap().run_count();
+        assert_eq!(e.flush_to_region(&dev, 0).unwrap(), 0, "nothing changed, nothing written");
+
+        e.pause(ids[500]);
+        assert_eq!(e.flush_to_region(&dev, 0).unwrap(), 1, "only the paused subscription's record");
+        assert_eq!(e.region().unwrap().run_count(), runs + 1);
+        e.unregister(ids[7]).unwrap();
+        assert_eq!(e.flush_to_region(&dev, 0).unwrap(), 1, "a whiteout for the removed one");
+
+        let back = SubscriptionEngine::load_from_region(&dev, 0).unwrap();
+        assert_eq!(back.subscriptions.len(), 999);
+        assert!(!back.subscriptions.contains_key(&ids[7]));
+        assert_eq!(back.subscriptions[&ids[500]].state, SubscriptionState::Dormant);
+        assert!(ids.iter().filter(|id| ![ids[7], ids[500]].contains(id)).all(|id| back.subscriptions[id].state == SubscriptionState::Active));
     }
 
     #[test]

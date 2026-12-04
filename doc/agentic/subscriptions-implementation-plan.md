@@ -6,7 +6,6 @@ Design: [subscriptions-design.md](subscriptions-design.md) · Decisions: [subscr
 
 - [ ] **SUBSCRIPTION7 — Positional, versioned `SubscriptionRecord`; ids from the id counter.** The record as SUBSCRIPTIONS-DESIGN§1 pins it (array, schema version first, the stored query form of QUERY-DESIGN§1.2 through `Query::encode_stored`, `cursor_ns`), keyed by id alone with no snapshot field; `Query`'s derived `Serialize` goes, no record using it any longer; ids from the `Subscription` id counter (ENGINE-DESIGN§1.2), replacing the `next_id` derived at boot. Prerequisite: [ENGINE7](engine-implementation-plan.md). Acceptance: a record round-trips through reopen; a newer version fails with a defined `WatchError`; a record missing a trailing field reads with its documented default; removing the newest subscription and reopening gives the next subscription a larger id.
 - [ ] **SUBSCRIPTION1 — Membership containers.** The inline `cached_result: Vec<u8>` gives way to the `SubscriptionMembers` tree of posting containers keyed `(id, high)` (SUBSCRIPTIONS-DESIGN§1). Acceptance: a subscription over 100 000 objects round-trips its membership; an ack touching one window rewrites one container; a snapshot rollback leaves membership and cursor unchanged.
-- [ ] **SUBSCRIPTION2 — Per-subscription copy-on-write.** The subscriptions tree keeps a long-lived `LoadedNode` as the index trees do; mutating one subscription appends a one-entry run. Acceptance: 1 000 subscriptions, mutate one, only that entry's bytes change on disk.
 
 ## Live behaviour
 

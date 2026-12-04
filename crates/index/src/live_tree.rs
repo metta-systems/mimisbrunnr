@@ -10,7 +10,7 @@ use mimisbrunnr_storage::{
 };
 
 /// A tree kept as one region, its node long-lived.
-pub(crate) struct LiveTree<K> {
+pub struct LiveTree<K> {
     /// `None` until the region is first read or written.
     node: Option<LoadedNode<K>>,
     dirty: BTreeSet<K>,
@@ -52,34 +52,34 @@ impl<K> std::fmt::Debug for LiveTree<K> {
 
 impl<K: RegionKey + Clone> LiveTree<K> {
     /// The tree over the region at `offset`, read at mount.
-    pub(crate) fn opened(region: Region) -> Self {
+    pub fn opened(region: Region) -> Self {
         Self { node: Some(LoadedNode::over(region)), ..Self::default() }
     }
 
     /// `key` changed in memory.
-    pub(crate) fn touch(&mut self, key: K) {
+    pub fn touch(&mut self, key: K) {
         self.dirty.insert(key);
     }
 
     /// The changes since the last flush are journaled at or before `lsn`.
-    pub(crate) fn note(&mut self, lsn: u64) {
+    pub fn note(&mut self, lsn: u64) {
         if !self.dirty.is_empty() {
             self.pin.record(lsn);
         }
     }
 
     /// The keys changed since the last flush.
-    pub(crate) fn dirty(&self) -> &BTreeSet<K> {
+    pub fn dirty(&self) -> &BTreeSet<K> {
         &self.dirty
     }
 
     /// The pin over the changes not yet flushed.
-    pub(crate) fn pin(&self) -> &JournalPin {
+    pub fn pin(&self) -> &JournalPin {
         &self.pin
     }
 
     /// The node's region, once read or written.
-    pub(crate) fn region(&self) -> Option<&Region> {
+    pub fn region(&self) -> Option<&Region> {
         self.node.as_ref().map(LoadedNode::region)
     }
 
@@ -87,7 +87,7 @@ impl<K: RegionKey + Clone> LiveTree<K> {
     /// one run in the region at `offset`. A tree not yet read or written, or a
     /// run that does not fit, writes `all()` as the region's only run
     /// instead. Returns the entries written.
-    pub(crate) fn flush<D: BlockDevice, E: From<StorageError>>(
+    pub fn flush<D: BlockDevice, E: From<StorageError>>(
         &mut self,
         device: &D,
         offset: u64,

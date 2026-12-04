@@ -46,7 +46,6 @@ The term dictionary, postings and forward index replace every index structure, s
 
 1. [ENGINE14](engine-implementation-plan.md) — block cache and reads through nodes (after ENGINE-D4).
 2. [ENGINE13](engine-implementation-plan.md) — step-driven engine.
-3. [SUBSCRIPTION2](subscriptions-implementation-plan.md) — per-subscription COW check.
 
 ### 4. Copy-on-write allocation
 

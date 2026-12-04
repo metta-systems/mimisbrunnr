@@ -640,12 +640,13 @@ impl Engine {
         self.forward_index.note_journaled(lsn);
         self.sequences.note_journaled(lsn);
         self.chunk_index.note_journaled(lsn);
+        self.subscriptions.note_journaled(lsn);
     }
 
-    /// The journal pins of the index trees' unflushed changes.
+    /// The journal pins of the index and subscriptions trees' unflushed changes.
     pub fn journal_pins(&self) -> Vec<&JournalPin> {
         let mut pins = self.terms.pins().to_vec();
-        pins.extend([self.forward_index.pin(), self.sequences.pin(), self.chunk_index.pin()]);
+        pins.extend([self.forward_index.pin(), self.sequences.pin(), self.chunk_index.pin(), self.subscriptions.pin()]);
         pins
     }
 
