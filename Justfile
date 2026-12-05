@@ -38,6 +38,12 @@ test:
 clippy:
     cargo clippy --workspace --all-targets
 
+# ── Benchmarks ───────────────────────────────────────────────────────
+
+# Measure rule-change rework (ONTOLOGY18) on a fresh pool of `objects` in the empty directory `dir`, on device `device`
+bench-rework dir objects="1000000" device="unknown":
+    cargo run --release -p populate --bin rework-bench -- --dir "{{dir}}" --objects {{objects}} --device {{device}}
+
 # ── Pool Management (brunnr) ─────────────────────────────────────────
 
 # Create a fresh pool with three file-backed disks (hot/warm/cold)
