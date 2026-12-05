@@ -399,6 +399,8 @@ fn semantics_label(s: &TagSemantics) -> String {
         TagSemantics::Label => "label".into(),
         TagSemantics::Attribute { value_type } => format!("attr({value_type:?})"),
         TagSemantics::Predicate(_) => "predicate".into(),
+        TagSemantics::RecordField(field) => format!("record-field({})", field.name()),
+        TagSemantics::System(_) => "system".into(),
     }
 }
 
@@ -1327,9 +1329,10 @@ mod tests {
         let snap = build_snapshot(&engine).unwrap();
         assert_eq!(snap.total_objects, 2);
         assert!(snap.total_tags >= 1);
-        // The tag with most members (demo) sorts first.
-        assert_eq!(snap.tags[0].name, "demo");
-        assert_eq!(snap.tags[0].object_count, 2);
+        // `demo` and the system label `_object` hold both objects.
+        let demo = snap.tags.iter().find(|tag| tag.name == "demo").unwrap();
+        assert_eq!(demo.object_count, 2);
+        assert_eq!(snap.tags.iter().find(|tag| tag.name == "_object").unwrap().object_count, 2);
         assert_eq!(snap.objects.len(), 2);
         // Oplog should record both creations + both tag adds (some entries
         // may be evicted but for two ops this is fine).

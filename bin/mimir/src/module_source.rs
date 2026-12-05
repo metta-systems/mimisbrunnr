@@ -160,6 +160,9 @@ pub fn export_source(ontology: &OntologyState, module_id: &str) -> Result<String
             TagSemantics::Attribute { value_type } => {
                 let _ = writeln!(source, "kind = \"attribute\"\nvalue_type = {}", quoted(value_type_name(*value_type)));
             }
+            TagSemantics::RecordField(_) | TagSemantics::System(_) => {
+                return Err(CommandError::BadArg(format!("module {module_id} declares engine-built tags no source can hold")));
+            }
             TagSemantics::Predicate(options) => {
                 source.push_str("kind = \"predicate\"\n");
                 if let Some(inverse) = &options.inverse {

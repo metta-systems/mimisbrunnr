@@ -124,6 +124,14 @@ pub enum OntologyError {
     #[error("rule from `{from}` derives a value of single-valued key `{key}`")]
     RuleDerivesSingleValue { from: String, key: String },
 
+    /// Record fields and system labels belong to the engine-built core ontology alone.
+    #[error("`{0}` is a record field or system label: only the core ontology declares them")]
+    ReservedTag(String),
+
+    /// A record field or system label is derived by the engine, never asserted or removed.
+    #[error("`{0}` is derived by the engine from the object record and cannot be asserted or removed")]
+    EngineDerived(String),
+
     /// Only a tag no installed module declares can be adopted.
     #[error("`{0}` is declared by an installed module, not an orphan")]
     NotAnOrphan(String),

@@ -125,7 +125,9 @@ dictionary entries' `last_modify_lsn` — is this value; LSNs increase with seq 
 **Timestamps.** An entry's HLC is `hlc_base` with `physical_ns + hlc_delta`, `node_id` from the
 base, and `logical` equal to `hlc_base.logical` plus the number of earlier entries in the set
 with the same physical time; `ENTRY_FLAG_HLC_EXPLICIT` entries carry their own. A batch spanning
-more than 2³² ns (≈ 4.3 s) is sealed before the delta would overflow.
+more than 2³² ns (≈ 4.3 s) is sealed before the delta would overflow. An entry's HLC is the time
+of the mutation it records, and replay gives the change that time: the record's `modified_ns` or
+`state_ns`, the forward entry's `modified_ns`.
 
 **Checksum, compression and encryption are per jset.** The checksum (XXH3-64,
 FORMAT-DESIGN§1.4) covers the header with `checksum` zeroed, the stored entries, the AEAD tag if

@@ -110,12 +110,14 @@ pub fn project_op(op: &OpKind) -> WalOp {
 /// Apply a WAL entry to a fresh / partially-recovered [`Engine`].
 ///
 /// `lsn` is the entry's LSN; the engine refuses re-application of an LSN it
-/// has already seen (returns [`EngineError::LsnAlreadyApplied`]).
+/// has already seen (returns [`EngineError::LsnAlreadyApplied`]). `at_ns` is the
+/// entry's time, which the change takes as it did live (`modified_ns`, `state_ns`).
 pub fn replay_wal_op(
     engine: &mut Engine,
     kind: WalOpKind,
     payload: &[u8],
     lsn: u64,
+    at_ns: i64,
 ) -> Result<(), EngineError> {
     if lsn != 0 && lsn <= engine.last_applied_lsn {
         return Err(EngineError::LsnAlreadyApplied(lsn));
@@ -131,45 +133,45 @@ pub fn replay_wal_op(
         WalOp::OntologyDelete(p) => engine.ontology.replay_delete(p.record_kind, p.a, p.b),
         WalOp::CreateObject(p) => {
             let oid = ObjectId::from_u64(p.oid);
-            engine.replay_create_object(oid, p.created_ns, lsn)?;
+            engine.replay_create_object(oid, p.created_ns)?;
         }
         WalOp::DeleteObject(p) => {
             let oid = ObjectId::from_u64(p.oid);
-            engine.replay_delete_object(oid, lsn)?;
+            engine.replay_delete_object(oid, at_ns)?;
         }
         WalOp::AddTag(p) => {
             let oid = ObjectId::from_u64(p.oid);
-            engine.replay_add_tag(oid, TagId::new(p.tag), lsn)?;
+            engine.replay_add_tag(oid, TagId::new(p.tag), at_ns)?;
         }
         WalOp::RemoveTag(p) => {
             let oid = ObjectId::from_u64(p.oid);
-            engine.replay_remove_tag(oid, TagId::new(p.tag), lsn)?;
+            engine.replay_remove_tag(oid, TagId::new(p.tag), at_ns)?;
         }
         WalOp::SetAttr(p) => {
             let oid = ObjectId::from_u64(p.oid);
-            engine.replay_set_attr(oid, TagId::new(p.key), p.value, lsn)?;
+            engine.replay_set_attr(oid, TagId::new(p.key), p.value, at_ns)?;
         }
         WalOp::RemoveAttr(p) => {
             let oid = ObjectId::from_u64(p.oid);
-            engine.replay_remove_attr(oid, p.term_id, lsn)?;
+            engine.replay_remove_attr(oid, p.term_id, at_ns)?;
         }
         WalOp::AddRelation(p) => {
             let oid = ObjectId::from_u64(p.oid);
             let target = ObjectId::from_u64(p.target);
-            engine.replay_add_relation(oid, TagId::new(p.predicate), target, lsn)?;
+            engine.replay_add_relation(oid, TagId::new(p.predicate), target, at_ns)?;
         }
         WalOp::RemoveRelation(p) => {
             let oid = ObjectId::from_u64(p.oid);
             let target = ObjectId::from_u64(p.target);
-            engine.replay_remove_relation(oid, TagId::new(p.predicate), target, lsn)?;
+            engine.replay_remove_relation(oid, TagId::new(p.predicate), target, at_ns)?;
         }
         WalOp::WriteBlob(p) => {
             let oid = ObjectId::from_u64(p.oid);
-            engine.replay_write_blob(oid, p.content_hash, p.size, lsn)?;
+            engine.replay_write_blob(oid, p.content_hash, p.size, at_ns)?;
         }
         WalOp::SetOrder(p) => engine.apply_set_order(ObjectId::from_u64(p.oid), p.term_id, p.order)?,
         WalOp::RenumberSequence(p) => engine.apply_renumber(p.term_id)?,
-        WalOp::WriteInline(p) => engine.replay_write_inline(ObjectId::from_u64(p.oid), &p.data, p.content_hash)?,
+        WalOp::WriteInline(p) => engine.replay_write_inline(ObjectId::from_u64(p.oid), &p.data, p.content_hash, at_ns)?,
         // Ops outside the engine's mutation surface — silently skipped during
         // replay. Each is owned by its own subsystem and recovered there.
         WalOp::Checkpoint(_)

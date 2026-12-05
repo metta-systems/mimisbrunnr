@@ -174,16 +174,16 @@ fn ensure_oid_exists_is_idempotent_and_advances_counter() {
     assert_eq!(e.object_count(), 1);
 
     // The next freshly-created oid must skip past the pinned local seq.
-    let fresh = e.create_object();
+    let fresh = e.create_object().unwrap();
     assert!(fresh.local_seq() > pinned.local_seq());
 }
 
 #[test]
 fn create_object_increments_local_seq_and_yields_unique_oids() {
     let mut e = Engine::new(7);
-    let a = e.create_object();
-    let b = e.create_object();
-    let c = e.create_object();
+    let a = e.create_object().unwrap();
+    let b = e.create_object().unwrap();
+    let c = e.create_object().unwrap();
     assert_ne!(a, b);
     assert_ne!(b, c);
     assert_eq!(a.node_id(), 7);
@@ -196,7 +196,7 @@ fn create_object_increments_local_seq_and_yields_unique_oids() {
 fn add_tag_materialises_ontology_implications() {
     let mut e = Engine::new(1);
     let (car, vehicle) = install_car_vehicle(&mut e);
-    let oid = e.create_object();
+    let oid = e.create_object().unwrap();
     e.add_tag(oid, car).unwrap();
     let asserts = e.assertions(oid).to_vec();
 
@@ -228,7 +228,7 @@ fn add_tag_materialises_ontology_implications() {
 fn remove_tag_reverses_materialisation_when_unique_source() {
     let mut e = Engine::new(1);
     let (car, vehicle) = install_car_vehicle(&mut e);
-    let oid = e.create_object();
+    let oid = e.create_object().unwrap();
     e.add_tag(oid, car).unwrap();
     assert!(e.terms.has(vehicle, oid));
     e.remove_tag(oid, car).unwrap();
@@ -256,7 +256,7 @@ fn remove_tag_keeps_materialised_when_another_direct_implies_it() {
     let truck = e.resolve_tag_name("truck").unwrap();
     let vehicle = e.resolve_tag_name("vehicle").unwrap();
 
-    let oid = e.create_object();
+    let oid = e.create_object().unwrap();
     e.add_tag(oid, car).unwrap();
     e.add_tag(oid, truck).unwrap();
     assert!(e.terms.has(vehicle, oid));
@@ -279,9 +279,9 @@ fn deleting_an_object_removes_it_from_exactly_the_postings_of_its_closure() {
     let (car, vehicle) = install_car_vehicle(&mut e);
     let year = e.register_tag("year");
     let made_by = predicate(&mut e, "made_by");
-    let doomed = e.create_object();
-    let other = e.create_object();
-    let maker = e.create_object();
+    let doomed = e.create_object().unwrap();
+    let other = e.create_object().unwrap();
+    let maker = e.create_object().unwrap();
     e.add_tag(doomed, car).unwrap();
     e.set_attr(doomed, year, Value::Int(2020)).unwrap();
     e.add_relation(doomed, made_by, maker).unwrap();
@@ -328,7 +328,7 @@ fn implied_postings_and_direct_forward_entries_survive_reopen_and_replay() {
 #[test]
 fn set_attr_round_trips_through_the_term_dictionary() {
     let mut e = Engine::new(1);
-    let oid = e.create_object();
+    let oid = e.create_object().unwrap();
     let key = e.register_tag("year");
     e.set_attr(oid, key, Value::Int(2024)).unwrap();
     let bm = e.terms.values_for(key, &Value::Int(2024));
@@ -342,7 +342,7 @@ fn set_attr_round_trips_through_the_term_dictionary() {
 #[test]
 fn remove_attr_by_term_scrubs_indices() {
     let mut e = Engine::new(1);
-    let oid = e.create_object();
+    let oid = e.create_object().unwrap();
     let key = e.register_tag("name");
     let v = Value::Text("Aphex".into());
     e.set_attr(oid, key, v.clone()).unwrap();
@@ -356,7 +356,7 @@ fn remove_attr_by_term_scrubs_indices() {
 fn query_has_tag_returns_correct_bitmap() {
     let mut e = Engine::new(1);
     let tag = e.register_tag("blue");
-    let oids: Vec<_> = (0..5).map(|_| e.create_object()).collect();
+    let oids: Vec<_> = (0..5).map(|_| e.create_object().unwrap()).collect();
     for o in &oids {
         e.add_tag(*o, tag).unwrap();
     }
@@ -368,8 +368,8 @@ fn query_has_tag_returns_correct_bitmap() {
 fn query_isa_matches_descendant_tags() {
     let mut e = Engine::new(1);
     let (car, vehicle) = install_car_vehicle(&mut e);
-    let o1 = e.create_object();
-    let o2 = e.create_object();
+    let o1 = e.create_object().unwrap();
+    let o2 = e.create_object().unwrap();
     e.add_tag(o1, car).unwrap();
     // Direct `vehicle` tag.
     e.add_tag(o2, vehicle).unwrap();
@@ -380,7 +380,7 @@ fn query_isa_matches_descendant_tags() {
 #[test]
 fn delete_object_tombstones_and_strips_indices() {
     let mut e = Engine::new(1);
-    let oid = e.create_object();
+    let oid = e.create_object().unwrap();
     let tag = e.register_tag("doomed");
     e.add_tag(oid, tag).unwrap();
     assert!(e.terms.has(tag, oid));
@@ -403,7 +403,7 @@ fn subscribe_then_add_tag_drains_entered_event() {
             Retention::default(),
         )
         .unwrap();
-    let oid = e.create_object();
+    let oid = e.create_object().unwrap();
     e.add_tag(oid, tag).unwrap();
     let events = e.subscriptions.drain(id);
     assert!(events.iter().any(|ev| matches!(ev, WatchEvent::Entered { .. })));
@@ -444,8 +444,8 @@ fn far_ids_from_two_nodes_appear_in_a_query_a_facet_and_a_subscription() {
 fn add_relation_records_forward_assertion() {
     let mut e = Engine::new(1);
     let pred = predicate(&mut e, "links");
-    let src = e.create_object();
-    let dst = e.create_object();
+    let src = e.create_object().unwrap();
+    let dst = e.create_object().unwrap();
     e.add_relation(src, pred, dst).unwrap();
     let asserts = e.assertions(src).to_vec();
     assert!(asserts.iter().any(|(a, _)| matches!(
@@ -458,8 +458,8 @@ fn add_relation_records_forward_assertion() {
 fn remove_relation_drops_assertion() {
     let mut e = Engine::new(1);
     let pred = predicate(&mut e, "links");
-    let src = e.create_object();
-    let dst = e.create_object();
+    let src = e.create_object().unwrap();
+    let dst = e.create_object().unwrap();
     e.add_relation(src, pred, dst).unwrap();
     e.remove_relation(src, pred, dst).unwrap();
     let asserts = e.assertions(src).to_vec();
@@ -469,7 +469,7 @@ fn remove_relation_drops_assertion() {
 #[test]
 fn write_blob_updates_object_record_metadata() {
     let mut e = Engine::new(1);
-    let oid = e.create_object();
+    let oid = e.create_object().unwrap();
     let res = e.write_blob(oid, b"hello world").unwrap();
     assert_eq!(res.original_size, 11);
     let rec = e.object_table.get(oid.to_u64()).unwrap();
@@ -562,7 +562,7 @@ fn hybrid_clock_now_is_monotonic() {
 fn wal_projection_round_trip_add_tag() {
     let mut e = Engine::new(1);
     let (car, vehicle) = install_car_vehicle(&mut e);
-    let oid = e.create_object();
+    let oid = e.create_object().unwrap();
     let op = OpKind::AddTag { oid, tag: car };
     let wal_op = project_op(&op);
     let (kind, payload) = wal_op.encode().unwrap();
@@ -579,8 +579,8 @@ fn wal_projection_round_trip_add_tag() {
     // Replay a CreateObject so the oid exists.
     let create_op = project_op(&OpKind::CreateObject { oid });
     let (cknd, cpl) = create_op.encode().unwrap();
-    replay_wal_op(&mut fresh, cknd, &cpl, 1).unwrap();
-    replay_wal_op(&mut fresh, kind, &payload, 2).unwrap();
+    replay_wal_op(&mut fresh, cknd, &cpl, 1, 0).unwrap();
+    replay_wal_op(&mut fresh, kind, &payload, 2, 0).unwrap();
 
     assert!(fresh.terms.has(car, oid));
     assert!(fresh.terms.has(vehicle, oid));
@@ -593,11 +593,11 @@ fn wal_replay_idempotent_under_lsn() {
     let op = OpKind::CreateObject { oid };
     let wal_op = project_op(&op);
     let (kind, payload) = wal_op.encode().unwrap();
-    replay_wal_op(&mut e, kind, &payload, 1).unwrap();
+    replay_wal_op(&mut e, kind, &payload, 1, 0).unwrap();
     let snapshot_count = e.object_count();
 
     // Re-applying the same LSN must error and not change state.
-    let err = replay_wal_op(&mut e, kind, &payload, 1).unwrap_err();
+    let err = replay_wal_op(&mut e, kind, &payload, 1, 0).unwrap_err();
     assert!(matches!(err, EngineError::LsnAlreadyApplied(1)));
     assert_eq!(e.object_count(), snapshot_count);
 }
@@ -793,7 +793,7 @@ fn removing_the_newest_tags_and_reopening_never_lowers_the_tag_counter() {
         .ontology
         .installed_modules
         .keys()
-        .find(|id| id.as_str() != mimisbrunnr_ontology::LOCAL_MODULE_ID)
+        .find(|id| id.as_str() != mimisbrunnr_ontology::LOCAL_MODULE_ID && id.as_str() != mimisbrunnr_ontology::CORE_MODULE_ID)
         .unwrap()
         .clone();
     de.engine.ontology.scrub(&module_id, mimisbrunnr_ontology::ScrubPolicy::RemoveUnique).unwrap();
@@ -1174,7 +1174,7 @@ fn set_order_is_refused_outside_ordered_and_ranked_collections() {
     let mut e = Engine::new(1);
     install_collections(&mut e);
     let plain = e.register_tag("plain");
-    let oid = e.create_object();
+    let oid = e.create_object().unwrap();
     e.add_tag(oid, plain).unwrap();
     let term = u64::from(plain.raw());
     assert!(matches!(e.set_order(oid, term, 1), Err(EngineError::NotSequenced { term_id }) if term_id == term));
@@ -1192,7 +1192,7 @@ fn a_value_of_the_wrong_type_for_its_key_fails() {
     let mut e = Engine::new(1);
     install_collections(&mut e);
     let year = e.resolve_tag_name("year").unwrap();
-    let oid = e.create_object();
+    let oid = e.create_object().unwrap();
     let err = e.set_attr(oid, year, Value::Text("2026".into())).unwrap_err();
     assert!(matches!(err, EngineError::ValueType { key, expected: mimisbrunnr_types::ValueType::Int } if key == year));
     assert!(e.assertions(oid).is_empty(), "nothing was set");
@@ -1336,14 +1336,14 @@ fn a_ranked_collection_scans_in_score_order() {
     let top = e.resolve_tag_name("top").unwrap();
     let term = u64::from(top.raw());
     let scores = [3.5f32, -1.0, 9.25, 0.0, 2.0];
-    let objects: Vec<ObjectId> = scores.iter().map(|_| e.create_object()).collect();
+    let objects: Vec<ObjectId> = scores.iter().map(|_| e.create_object().unwrap()).collect();
     for (oid, score) in objects.iter().zip(scores) {
         e.add_tag(*oid, top).unwrap();
         e.set_order(*oid, term, mimisbrunnr_index::encode_score(score)).unwrap();
     }
     let by_score: Vec<ObjectId> = [1, 3, 4, 0, 2].map(|index| objects[index]).into();
     assert_eq!(ordered_members(&mut e, term), by_score);
-    let outsider = e.create_object();
+    let outsider = e.create_object().unwrap();
     assert!(matches!(e.set_order(outsider, term, 1), Err(EngineError::NotInCollection { .. })));
 }
 
@@ -1353,7 +1353,7 @@ fn removing_moving_and_deleting_a_member_read_only_its_own_sequence_key() {
     install_collections(&mut e);
     let playlist = e.resolve_tag_name("queue").unwrap();
     let term = u64::from(playlist.raw());
-    let objects: Vec<ObjectId> = (0..10).map(|_| e.create_object()).collect();
+    let objects: Vec<ObjectId> = (0..10).map(|_| e.create_object().unwrap()).collect();
     for (index, oid) in objects.iter().enumerate() {
         e.add_tag(*oid, playlist).unwrap();
         e.set_order(*oid, term, (index as u64 + 1) << 20).unwrap();
@@ -1493,7 +1493,7 @@ fn engine_subscriptions_field_exposes_pending_events() {
             Retention::default(),
         )
         .unwrap();
-    let oid = e.create_object();
+    let oid = e.create_object().unwrap();
     e.add_tag(oid, tag).unwrap();
     // Inverted index has a slot for the watched tag.
     assert!(e.subscriptions.tag_to_subs.contains_key(&tag));
@@ -1934,7 +1934,7 @@ fn an_encrypting_policy_keeps_content_out_of_the_record_and_moves_inline_content
     let secret = e.resolve_tag_name("secret").unwrap();
     e.ontology.tags.get_mut(&secret).unwrap().storage =
         Some(mimisbrunnr_types::StoragePolicy { encryption: Some(mimisbrunnr_types::EncryptionMode::Xts), ..Default::default() });
-    let oid = e.create_object();
+    let oid = e.create_object().unwrap();
     let content = [0x30u8; 30];
     e.write_inline(oid, &content).unwrap();
     assert!(!e.policy_encrypts(oid).unwrap());
@@ -2622,9 +2622,9 @@ fn a_new_implication_is_posted_for_objects_already_tagged_in_its_install_and_aft
 fn a_derived_value_matches_without_a_forward_entry_change_and_value_rules_read_only_direct_values() {
     let (mut engine, [language, origin, source_file]) = media_engine(["language", "origin", "source-file"]);
     let (rust, source) = (Value::Text("rust".into()), Value::Text("source".into()));
-    let rust_file = engine.create_object();
+    let rust_file = engine.create_object().unwrap();
     engine.set_attr(rust_file, language, rust.clone()).unwrap();
-    let declared = engine.create_object();
+    let declared = engine.create_object().unwrap();
     engine.set_attr(declared, origin, source.clone()).unwrap();
 
     let sources = engine.terms.values_for(origin, &source);
@@ -2651,7 +2651,7 @@ fn a_derived_value_matches_without_a_forward_entry_change_and_value_rules_read_o
 #[test]
 fn a_value_implied_tag_brings_its_implications_and_leaves_with_the_value() {
     let (mut engine, [mime, flac, audio]) = media_engine(["mime", "flac", "audio"]);
-    let oid = engine.create_object();
+    let oid = engine.create_object().unwrap();
     assert!(!engine.terms.has(audio, oid));
     let flac_mime = Value::Text("audio/flac".into());
     engine.set_attr(oid, mime, flac_mime.clone()).unwrap();
@@ -2667,7 +2667,7 @@ fn a_monthly_bucket_finds_the_month_and_moves_with_the_timestamp() {
     const NANOS_PER_DAY: i64 = 86_400_000_000_000;
     // 2026-11-03 and 2026-12-01.
     let (november, december) = (Value::Timestamp(20_760 * NANOS_PER_DAY), Value::Timestamp(20_788 * NANOS_PER_DAY));
-    let oid = engine.create_object();
+    let oid = engine.create_object().unwrap();
     engine.set_attr(oid, released, november.clone()).unwrap();
     let month = |engine: &Engine, label: &str| engine.terms.values_for(released_month, &Value::Text(label.into()));
     assert!(month(&engine, "2026-11").contains(oid.to_u64()));
@@ -2740,7 +2740,7 @@ fn tag_listeners(engine: &mut Engine) -> Listeners {
     let (flac, mp3, audio, lossless, mime) =
         (tag(engine, "flac"), tag(engine, "mp3"), tag(engine, "audio"), tag(engine, "lossless"), tag(engine, "mime"));
     let mut object = |tags: &[TagId], with_mime: bool| {
-        let oid = engine.create_object();
+        let oid = engine.create_object().unwrap();
         for tag in tags {
             engine.add_tag(oid, *tag).unwrap();
         }
@@ -2870,24 +2870,24 @@ fn builds_engine<const N: usize>(names: [&str; N]) -> (Engine, [TagId; N]) {
 #[test]
 fn a_local_write_violating_requires_fails_and_changes_nothing() {
     let (mut engine, [flac, lossless, profile, origin]) = builds_engine(["flac", "lossless", "profile", "origin"]);
-    let plain = engine.create_object();
+    let plain = engine.create_object().unwrap();
     let err = engine.add_tag(plain, lossless).unwrap_err();
     assert!(matches!(&err, EngineError::Requires { tag, needs, .. } if tag == "builds:lossless" && needs == "builds:audio"), "{err}");
     assert!(engine.forward_index.entry_of(plain).is_none_or(|entry| entry.tags.is_empty()));
     assert!(!engine.terms.has(lossless, plain));
 
-    let audio = engine.create_object();
+    let audio = engine.create_object().unwrap();
     engine.add_tag(audio, flac).unwrap();
     engine.add_tag(audio, lossless).unwrap();
     assert!(matches!(engine.remove_tag(audio, flac), Err(EngineError::Requires { .. })), "losing what it needs violates too");
     assert!(engine.terms.has(flac, audio));
 
     let release = Value::Text("release".into());
-    let source = engine.create_object();
+    let source = engine.create_object().unwrap();
     engine.set_attr(source, origin, Value::Text("source".into())).unwrap();
     assert!(matches!(engine.set_attr(source, profile, release.clone()), Err(EngineError::Requires { .. })));
     assert!(engine.terms.id_of(profile, &release).is_none_or(|term| !engine.terms.members_of(term).is_some_and(|members| members.contains(source.to_u64()))));
-    let generated = engine.create_object();
+    let generated = engine.create_object().unwrap();
     engine.set_attr(generated, origin, Value::Text("generated".into())).unwrap();
     engine.set_attr(generated, profile, release).unwrap();
     assert!(engine.constraint_violations().unwrap().is_empty());
@@ -2901,7 +2901,7 @@ fn an_applied_batch_violating_requires_is_accepted_and_reported_until_a_later_ba
     let mut apply = |engine: &mut Engine, op: OpKind| {
         lsn += 1;
         let (kind, payload) = project_op(&op).encode().unwrap();
-        replay_wal_op(engine, kind, &payload, lsn).unwrap();
+        replay_wal_op(engine, kind, &payload, lsn, 0).unwrap();
     };
     apply(&mut engine, OpKind::CreateObject { oid });
     apply(&mut engine, OpKind::AddTag { oid, tag: lossless });
@@ -2921,11 +2921,11 @@ fn installing_a_constraint_reports_existing_violators_without_changing_them() {
     engine.install_ontology_module(parse(BUILDS_V1).unwrap()).unwrap();
     let tag = |engine: &Engine, name: &str| engine.resolve_tag_name(name).unwrap();
     let (flac, lossless) = (tag(&engine, "flac"), tag(&engine, "lossless"));
-    let violators: Vec<ObjectId> = (0..2).map(|_| engine.create_object()).collect();
+    let violators: Vec<ObjectId> = (0..2).map(|_| engine.create_object().unwrap()).collect();
     for oid in &violators {
         engine.add_tag(*oid, lossless).unwrap();
     }
-    let audio = engine.create_object();
+    let audio = engine.create_object().unwrap();
     engine.add_tag(audio, flac).unwrap();
     engine.add_tag(audio, lossless).unwrap();
 
@@ -3032,22 +3032,22 @@ fn a_predicate_is_no_tag_and_a_relation_target_constraint_guards_its_edges() {
     let tag = |engine: &Engine, name: &str| engine.resolve_tag_name(name).unwrap();
     let (derived_from, links, role, object_file) =
         (tag(&engine, "derived-from"), tag(&engine, "links"), tag(&engine, "role"), tag(&engine, "object-file"));
-    let program = engine.create_object();
+    let program = engine.create_object().unwrap();
     assert!(matches!(
         engine.add_tag(program, derived_from),
         Err(EngineError::Ontology(mimisbrunnr_ontology::OntologyError::PredicateAsTag(_)))
     ));
-    let other = engine.create_object();
+    let other = engine.create_object().unwrap();
     assert!(matches!(
         engine.add_relation(program, object_file, other),
         Err(EngineError::Ontology(mimisbrunnr_ontology::OntologyError::NotAPredicate(_)))
     ));
 
-    let plain = engine.create_object();
+    let plain = engine.create_object().unwrap();
     let err = engine.add_relation(program, links, plain).unwrap_err();
     assert!(matches!(&err, EngineError::RelationTarget { needs, .. } if needs == "software:role = library"), "{err}");
     assert!(engine.forward_index.entry_of(program).is_none_or(|entry| entry.terms.is_empty()), "the subject is unchanged");
-    let library = engine.create_object();
+    let library = engine.create_object().unwrap();
     engine.set_attr(library, role, Value::Text("library".into())).unwrap();
     engine.add_relation(program, links, library).unwrap();
     assert!(engine.constraint_violations().unwrap().is_empty());
@@ -3082,4 +3082,157 @@ fn deleting_a_whole_deletes_its_parts_each_journaled_and_replay_repeats_them() {
     // The deletions are journaled only, one `DeleteObject` each: replay repeats all three.
     let de = DiskEngine::open(&cfg_path).unwrap();
     expect(&de.engine);
+}
+
+// ----------------------------------------------------------------------
+// Record fields and system labels (ONTOLOGY-DESIGN "Tags and attribute keys")
+// ----------------------------------------------------------------------
+
+const NANOS_PER_DAY: i64 = 86_400_000_000_000;
+
+/// An engine with the core ontology and `module`.
+fn core_engine(module: &str) -> Engine {
+    let mut engine = Engine::new(1);
+    engine.install_compiled_module(mimisbrunnr_ontology::core_module().unwrap(), "system").unwrap();
+    engine.install_ontology_module(parse(module).unwrap()).unwrap();
+    engine
+}
+
+/// Move `engine`'s clock `days` days past its last reading.
+fn later(engine: &mut Engine, days: i64) {
+    let mut ahead = engine.clock.latest();
+    ahead.physical_ns += days * NANOS_PER_DAY;
+    engine.clock.observe(ahead);
+}
+
+fn text_values(engine: &Engine, key: TagId, oid: ObjectId) -> Vec<Value> {
+    engine
+        .terms
+        .values_of(key)
+        .unwrap()
+        .into_iter()
+        .filter(|(value, _)| engine.terms.values_for(key, value).contains(oid.to_u64()))
+        .map(|(value, _)| value)
+        .collect()
+}
+
+#[test]
+fn a_monthly_bucket_on_modified_finds_the_month_and_a_content_rewrite_next_month_moves_it() {
+    let module = "[module]\nid = \"recent\"\nversion = \"1.0.0\"\nname = \"Recent\"\n\n[[tags]]\nname = \"modified-month\"\nkind = \"attribute\"\n\n[[rules]]\nkind = \"bucket\"\nkey = \"systems.metta.core:modified\"\nout_key = \"modified-month\"\ngranularity = \"month\"\n";
+    // An object written before the rule installs is bucketed by the install.
+    let mut engine = Engine::new(1);
+    engine.install_compiled_module(mimisbrunnr_ontology::core_module().unwrap(), "system").unwrap();
+    let early = engine.create_object().unwrap();
+    engine.write_inline(early, b"first").unwrap();
+    engine.install_ontology_module(parse(module).unwrap()).unwrap();
+    let month_key = engine.resolve_tag_name("modified-month").unwrap();
+    let month = |engine: &Engine, oid: ObjectId| {
+        mimisbrunnr_ontology::bucket(&Value::Timestamp(engine.object_table.get(oid.to_u64()).unwrap().modified_ns), mimisbrunnr_ontology::GRANULARITY_MONTH).unwrap()
+    };
+    assert_eq!(text_values(&engine, month_key, early), [month(&engine, early)]);
+
+    let oid = engine.create_object().unwrap();
+    engine.write_inline(oid, b"v1").unwrap();
+    let first_month = month(&engine, oid);
+    assert_eq!(text_values(&engine, month_key, oid), std::slice::from_ref(&first_month));
+    later(&mut engine, 40);
+    engine.write_inline(oid, b"v2").unwrap();
+    let next_month = month(&engine, oid);
+    assert_ne!(next_month, first_month);
+    assert_eq!(text_values(&engine, month_key, oid), [next_month], "the rewrite moved it");
+}
+
+#[test]
+fn replayed_content_and_tag_writes_keep_their_times_and_record_field_buckets() {
+    let tmp = TempDir::new().unwrap();
+    let (cfg, cfg_path) = small_pool(&tmp);
+    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let module = "[module]\nid = \"recent\"\nversion = \"1.0.0\"\nname = \"Recent\"\n\n[[tags]]\nname = \"modified-day\"\nkind = \"attribute\"\n\n[[tags]]\nname = \"changed-day\"\nkind = \"attribute\"\n\n[[tags]]\nname = \"draft\"\n\n[[rules]]\nkind = \"bucket\"\nkey = \"systems.metta.core:modified\"\nout_key = \"modified-day\"\ngranularity = \"day\"\n\n[[rules]]\nkind = \"bucket\"\nkey = \"systems.metta.core:changed\"\nout_key = \"changed-day\"\ngranularity = \"day\"\n";
+    de.install_ontology_module(parse(module).unwrap(), SYNC).unwrap();
+    let small = de.create_object(SYNC).unwrap();
+    let large = de.create_object(SYNC).unwrap();
+    let unpinned = de.create_object(SYNC).unwrap();
+    de.checkpoint().unwrap();
+    // Written at the wall clock's own time: replay must restore that exact time.
+    de.write_blob(unpinned, b"now", SYNC).unwrap();
+    later(&mut de.engine, 3);
+    de.write_blob(small, b"inline", SYNC).unwrap();
+    de.write_blob(large, &[9; 100], SYNC).unwrap();
+    later(&mut de.engine, 2);
+    de.add_tag(small, de.engine.resolve_tag_name("draft").unwrap(), SYNC).unwrap();
+    let snapshot = |engine: &Engine| {
+        let key = |name: &str| engine.resolve_tag_name(name).unwrap();
+        [small, large, unpinned].map(|oid| {
+            let record = engine.object_table.get(oid.to_u64()).unwrap();
+            (record.modified_ns, text_values(engine, key("modified-day"), oid), text_values(engine, key("changed-day"), oid))
+        })
+    };
+    let live = snapshot(&de.engine);
+    assert_ne!(live[0].2, live[0].1, "the retag moved `changed` past `modified`");
+    drop(de);
+    // Journaled only since the checkpoint: replay gives each change its entry's time.
+    let de = DiskEngine::open(&cfg_path).unwrap();
+    assert_eq!(snapshot(&de.engine), live);
+}
+
+#[test]
+fn growing_content_past_a_size_class_adds_the_tag_its_value_implies_and_shrinking_removes_it() {
+    let module = "[module]\nid = \"sizes\"\nversion = \"1.0.0\"\nname = \"Sizes\"\n\n[[tags]]\nname = \"size-class\"\nkind = \"attribute\"\nvalue_type = \"int\"\n\n[[tags]]\nname = \"large-file\"\n\n[[rules]]\nkind = \"bucket\"\nkey = \"systems.metta.core:size\"\nout_key = \"size-class\"\ngranularity = \"pow2-30\"\n\n[[rules]]\nkind = \"value-implies\"\nkey = \"size-class\"\nvalue = \"1073741824\"\nto = \"large-file\"\n";
+    let mut engine = core_engine(module);
+    let large_file = engine.resolve_tag_name("large-file").unwrap();
+    let oid = engine.create_object().unwrap();
+    let mut lsn = 0;
+    let mut write = |engine: &mut Engine, size: u64| {
+        lsn += 1;
+        let (kind, payload) = project_op(&OpKind::WriteBlob { oid, content_hash: [7; 32], size }).encode().unwrap();
+        replay_wal_op(engine, kind, &payload, lsn, 0).unwrap();
+    };
+    write(&mut engine, 1_500_000_000);
+    assert!(engine.terms.has(large_file, oid));
+    write(&mut engine, 10);
+    assert!(!engine.terms.has(large_file, oid));
+}
+
+#[test]
+fn a_daily_bucket_on_changed_follows_a_retag_without_rewriting_the_record() {
+    let module = "[module]\nid = \"touched\"\nversion = \"1.0.0\"\nname = \"Touched\"\n\n[[tags]]\nname = \"changed-day\"\nkind = \"attribute\"\n\n[[tags]]\nname = \"draft\"\n\n[[tags]]\nname = \"final\"\n\n[[rules]]\nkind = \"bucket\"\nkey = \"systems.metta.core:changed\"\nout_key = \"changed-day\"\ngranularity = \"day\"\n";
+    let mut engine = core_engine(module);
+    let tag = |engine: &Engine, name: &str| engine.resolve_tag_name(name).unwrap();
+    let (day_key, draft, finished) = (tag(&engine, "changed-day"), tag(&engine, "draft"), tag(&engine, "final"));
+    let oid = engine.create_object().unwrap();
+    engine.add_tag(oid, draft).unwrap();
+    let record_before = *engine.object_table.get(oid.to_u64()).unwrap();
+    let first_day = text_values(&engine, day_key, oid);
+    assert_eq!(first_day.len(), 1);
+    later(&mut engine, 2);
+    engine.add_tag(oid, finished).unwrap();
+    let second_day = text_values(&engine, day_key, oid);
+    assert_eq!(second_day.len(), 1);
+    assert_ne!(second_day, first_day, "the retag moved it to that day's bucket");
+    assert_eq!(engine.object_table.get(oid.to_u64()).unwrap().as_bytes(), record_before.as_bytes(), "the record is untouched");
+}
+
+#[test]
+fn record_fields_and_system_labels_are_the_core_s_alone_and_never_asserted() {
+    let mut engine = core_engine("[module]\nid = \"plain\"\nversion = \"1.0.0\"\nname = \"Plain\"\n");
+    let object_label = engine.resolve_tag_name("_object").unwrap();
+    let size = engine.resolve_tag_name("size").unwrap();
+    let oid = engine.create_object().unwrap();
+    assert!(engine.terms.has(object_label, oid), "a live object is `_object`");
+    assert!(matches!(
+        engine.add_tag(oid, object_label),
+        Err(EngineError::Ontology(mimisbrunnr_ontology::OntologyError::EngineDerived(_)))
+    ));
+    assert!(matches!(engine.set_attr(oid, size, Value::Int(3)), Err(EngineError::Ontology(mimisbrunnr_ontology::OntologyError::EngineDerived(_)))));
+    engine.delete_object(oid).unwrap();
+    assert!(!engine.terms.has(object_label, oid), "a tombstone leaves `_object`");
+
+    let mut impostor = mimisbrunnr_ontology::core_module().unwrap();
+    impostor.module.id = "impostor".into();
+    impostor.module.uid = mimisbrunnr_ontology::module_uid("impostor");
+    let impostor = impostor.sealed().unwrap();
+    assert!(matches!(
+        engine.install_compiled_module(impostor, "user"),
+        Err(EngineError::Ontology(mimisbrunnr_ontology::OntologyError::ReservedTag(_)))
+    ));
 }

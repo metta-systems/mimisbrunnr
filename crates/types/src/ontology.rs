@@ -29,6 +29,72 @@ pub enum TagSemantics {
     /// A relation predicate naming edges `Relation(predicate, target)` (ONTOLOGY-DESIGN
     /// "Relation predicates"): `derived-from`, `part-of`.
     Predicate(PredicateOptions),
+    /// A field of the object record, declared by the core ontology; never asserted, usable
+    /// as a `Bucket` input (ONTOLOGY-DESIGN "Tags and attribute keys").
+    RecordField(RecordField),
+    /// A label the engine derives from the object record, declared by the core ontology;
+    /// never asserted or removed.
+    System(SystemLabel),
+}
+
+/// The object record fields the core ontology names (`TagRecord.record_field`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum RecordField {
+    /// `size`: the plaintext length.
+    Size,
+    /// `created`: `created_ns`.
+    Created,
+    /// `modified`: `modified_ns`, the last content change.
+    Modified,
+    /// `changed`: the latest of `modified_ns`, the forward entry's `modified_ns` and
+    /// `state_ns`.
+    Changed,
+}
+
+impl RecordField {
+    pub const ALL: [Self; 4] = [Self::Size, Self::Created, Self::Modified, Self::Changed];
+
+    /// The core ontology's name for the field.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Size => "size",
+            Self::Created => "created",
+            Self::Modified => "modified",
+            Self::Changed => "changed",
+        }
+    }
+
+    /// The type of the field's values.
+    pub const fn value_type(self) -> ValueType {
+        match self {
+            Self::Size => ValueType::Int,
+            _ => ValueType::Timestamp,
+        }
+    }
+}
+
+/// The labels the engine derives from the object record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum SystemLabel {
+    /// `_object`: the object is live.
+    Object,
+    /// `_presence:remote`: its content is held by other nodes only.
+    PresenceRemote,
+    /// `_writing`: a stream not yet closed.
+    Writing,
+}
+
+impl SystemLabel {
+    pub const ALL: [Self; 3] = [Self::Object, Self::PresenceRemote, Self::Writing];
+
+    /// The core ontology's name for the label.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Object => "_object",
+            Self::PresenceRemote => "_presence:remote",
+            Self::Writing => "_writing",
+        }
+    }
 }
 
 /// What a relation predicate's declaration gives it (ONTOLOGY-DESIGN "Relation predicates").

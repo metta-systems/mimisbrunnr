@@ -223,6 +223,9 @@ pub type PrimaryDevice = BlockCache<Arc<FileBlockDevice>>;
 /// Blocks the host's cache holds by default: 64 MiB.
 pub const HOST_CACHE_BLOCKS: usize = 16 * 1024;
 
+/// The installer of the core ontology a pool is created with.
+const CORE_INSTALLER: &str = "system";
+
 fn cached(device: Arc<FileBlockDevice>) -> Arc<PrimaryDevice> {
     Arc::new(BlockCache::new(device, HOST_CACHE_BLOCKS))
 }
@@ -288,7 +291,7 @@ impl DiskEngine {
     // Construction.
     // -------------------------------------------------------------------
 
-    /// Format a new pool and initialise the engine on top of it.
+    /// Format a new pool, initialise the engine on top of it, and install the core ontology.
     pub fn create(config: PoolConfig, config_path: PathBuf) -> Result<Self, EngineError> {
         trace!("DiskEngine::create config_path={}", config_path.display());
         // 1. Create + format every disk in the pool.
@@ -343,7 +346,7 @@ impl DiskEngine {
         // 7. Persist the pool config to TOML.
         config.save_toml(&config_path)?;
 
-        Ok(Self {
+        let mut disk_engine = Self {
             engine,
             blobs: HashMap::new(),
             pool,
@@ -354,7 +357,10 @@ impl DiskEngine {
             config_path,
             read_only: false,
             pressure_hook: None,
-        })
+        };
+        // 8. Every pool starts with the core ontology (ONTOLOGY-DESIGN "Modules").
+        disk_engine.install_compiled_module(mimisbrunnr_ontology::core_module()?, CORE_INSTALLER, Durability::Sync)?;
+        Ok(disk_engine)
     }
 
     /// Open an existing pool, replay the WAL, restore index state.
@@ -738,7 +744,7 @@ impl DiskEngine {
             // Skip ops the engine doesn't model — `replay_wal_op` handles
             // both engine-known and engine-unknown variants.
             if let Err(EngineError::LsnAlreadyApplied(_)) =
-                replay_wal_op(&mut self.engine, kind, &entry.payload, lsn)
+                replay_wal_op(&mut self.engine, kind, &entry.payload, lsn, entry.timestamp.physical_ns)
             {
                 continue;
             }
@@ -884,7 +890,7 @@ impl DiskEngine {
         if self.read_only {
             return Err(EngineError::ReadOnly);
         }
-        let oid = self.engine.create_object();
+        let oid = self.engine.create_object()?;
         self.append_wal(&OpKind::CreateObject { oid }, durability)?;
         Ok(oid)
     }
@@ -1255,9 +1261,11 @@ impl DiskEngine {
     }
 
     fn append_wal(&mut self, op: &OpKind, durability: Durability) -> Result<u64, EngineError> {
+        // The mutation's own time, which replay gives the change back.
+        let mutated_at = self.engine.clock.latest();
         self.journal_ontology(durability)?;
         let wal_op = project_op(op);
-        let lsns = self.wal.append_batch(self.primary_device.as_ref(), &[wal_op], self.engine.clock.now(), durability)?;
+        let lsns = self.wal.append_batch(self.primary_device.as_ref(), &[wal_op], mutated_at, durability)?;
         self.engine.note_journaled(lsns[0]);
         self.wal.set_pins(self.engine.journal_pins());
         self.relieve_journal_pressure()?;

@@ -36,7 +36,9 @@ pub use timestamp::HybridTimestamp;
 pub use ids::{DiskId, ModuleId, NodeId, SubscriptionId, TagId, TagUid};
 pub use object_id::ObjectId;
 pub use object_states::{CompressionState, EncryptionState, ObjectState};
-pub use ontology::{Collection, KeyOptions, PredicateOptions, TagDefinition, TagRelation, TagSemantics, ValueType};
+pub use ontology::{
+    Collection, KeyOptions, PredicateOptions, RecordField, SystemLabel, TagDefinition, TagRelation, TagSemantics, ValueType,
+};
 pub use placement::{ChunkParams, ChunkingAlgo, PlacementRule};
 pub use presence::ContentPresence;
 pub use query::{CmpOp, Query, UNKNOWN_TAG};

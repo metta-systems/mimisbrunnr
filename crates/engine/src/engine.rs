@@ -18,8 +18,8 @@ use mimisbrunnr_query::QueryExecutor;
 use mimisbrunnr_storage::{BucketAllocTable, FreespaceLru, JournalPin};
 use mimisbrunnr_transform::{TransformPipeline, TransformResult};
 use mimisbrunnr_types::{
-    Assertion, ChangeInterest, NodeId, ObjectId, ObjectState, Query, SubscriptionId,
-    TagId, TagOrigin, TagSemantics, Value, ValueType,
+    Assertion, ChangeInterest, NodeId, ObjectId, ObjectState, Query, RecordField, SubscriptionId, SystemLabel, TagId,
+    TagOrigin, TagSemantics, Value, ValueType,
 };
 
 /// The record of an object created, live, at `created_ns`, with no content yet.
@@ -30,6 +30,19 @@ fn live_record(created_ns: i64) -> ObjectRecord {
     record.modified_ns = created_ns;
     record.state_ns = created_ns;
     record
+}
+
+/// The value of record field `field` of `record`, `entry` being its forward entry.
+fn record_field_value(record: &ObjectRecord, entry: Option<&ForwardEntry>, field: RecordField) -> Value {
+    match field {
+        RecordField::Size => Value::Int(i64::try_from(record.length).unwrap_or(i64::MAX)),
+        RecordField::Created => Value::Timestamp(record.created_ns),
+        RecordField::Modified => Value::Timestamp(record.modified_ns),
+        RecordField::Changed => {
+            let retagged = entry.map_or(i64::MIN, |entry| entry.modified_ns);
+            Value::Timestamp(record.modified_ns.max(record.state_ns).max(retagged))
+        }
+    }
 }
 
 /// The value type `value` is of.
@@ -107,6 +120,10 @@ pub struct Engine {
     pub closure_builds: u64,
     /// How many forward entries rule changes read to rework postings.
     pub rework_entry_reads: u64,
+    /// The system labels the core ontology declares, derived from the record.
+    system_labels: Vec<(TagId, SystemLabel)>,
+    /// The record fields the core ontology declares, inputs of `Bucket` rules.
+    record_fields: Vec<(TagId, RecordField)>,
     pub subscriptions: SubscriptionEngine,
     pub unix_paths: PathProjection,
     pub oplog: OpLog,
@@ -150,6 +167,8 @@ impl Engine {
             closures_epoch: 0,
             closure_builds: 0,
             rework_entry_reads: 0,
+            system_labels: Vec::new(),
+            record_fields: Vec::new(),
             subscriptions: SubscriptionEngine::new(),
             unix_paths: PathProjection::new(),
             oplog: OpLog::new(DEFAULT_OPLOG_CAPACITY),
@@ -173,13 +192,15 @@ impl Engine {
     // ----------------------------------------------------------------------
 
     /// Allocate a fresh `ObjectId` and insert an Active `ObjectRecord`.
-    pub fn create_object(&mut self) -> ObjectId {
+    pub fn create_object(&mut self) -> Result<ObjectId, EngineError> {
         let local = self.next_oid_local;
         self.next_oid_local = self.next_oid_local.saturating_add(1);
         let oid = ObjectId::from_parts(self.node_id, local);
 
         let ts = self.clock.now();
         self.object_table.insert(oid.to_u64(), live_record(ts.physical_ns));
+        // The record's labels: `_object` from birth.
+        self.repost(oid, Derived::default())?;
 
         // Engine-level oplog. LSN 0 — DiskEngine overwrites with the WAL LSN
         // when persisted.
@@ -189,7 +210,7 @@ impl Engine {
         // Subscription hook: object birth.
         self.subscriptions
             .on_object_created(oid, 0, ts.physical_ns);
-        oid
+        Ok(oid)
     }
 
     /// Delete `oid`: tombstone the record, drop assertions from every index,
@@ -214,17 +235,16 @@ impl Engine {
 
     fn delete_one(&mut self, oid: ObjectId) -> Result<(), EngineError> {
         let raw = oid.to_u64();
-        let rec = self
-            .object_table
-            .get_mut(raw)
-            .ok_or(EngineError::ObjectNotFound(oid))?;
+        if self.object_table.get(raw).is_none() {
+            return Err(EngineError::ObjectNotFound(oid));
+        }
         let ts = self.clock.now();
-        rec.set_state(ObjectState::Tombstoned);
-        rec.state_ns = ts.physical_ns;
-
-        // Drop from indices.
+        // Drop from indices while the record still says what was posted (`_object`).
         self.remove_postings(oid)?;
         let _ = self.forward_index.remove_object(oid);
+        let rec = self.object_table.get_mut(raw).ok_or(EngineError::ObjectNotFound(oid))?;
+        rec.set_state(ObjectState::Tombstoned);
+        rec.state_ns = ts.physical_ns;
 
         self.oplog
             .record(OpKind::DeleteObject { oid }, 0, ts);
@@ -240,23 +260,46 @@ impl Engine {
     /// What the rules derive for `oid` from its direct tags and values (INDEX-DESIGN§2.4):
     /// every tag it has, and the attribute values it has by derivation only.
     fn derived_of(&self, oid: ObjectId) -> Result<Derived, EngineError> {
-        match self.forward_index.entry(oid)? {
-            Some(entry) => self.derive_entry(&self.closures, &entry),
-            None => Ok(Derived::default()),
-        }
+        let entry = self.forward_index.entry(oid)?;
+        self.derive_object(&self.closures, oid, entry.as_deref())
     }
 
-    /// What `closures` derive from the direct terms of `entry`.
-    fn derive_entry(&self, closures: &ClosureTables, entry: &ForwardEntry) -> Result<Derived, EngineError> {
-        if !closures.has_value_rules() {
-            return Ok(Derived { tags: closures.closure(entry.tags.iter().copied()), values: Vec::new() });
+    /// What `closures` derive for `oid` from the direct terms of `entry` and its record:
+    /// the record fields a `Bucket` reads feed the rules, and the system labels follow the
+    /// record (INDEX-DESIGN§2.4).
+    fn derive_object(&self, closures: &ClosureTables, oid: ObjectId, entry: Option<&ForwardEntry>) -> Result<Derived, EngineError> {
+        let record = self.object_table.get(oid.to_u64());
+        let tags = entry.into_iter().flat_map(|entry| entry.tags.iter().copied());
+        let mut derived = if closures.has_value_rules() {
+            let mut direct = Vec::new();
+            for term_id in entry.into_iter().flat_map(|entry| entry.terms.iter()) {
+                direct.extend(self.terms.term(*term_id)?);
+            }
+            let mut inputs = direct.clone();
+            if let Some(record) = record {
+                for (tag, field) in &self.record_fields {
+                    inputs.push((*tag, record_field_value(record, entry, *field)));
+                }
+            }
+            let mut derived = closures.derive(tags, &inputs);
+            derived.values.retain(|value| !direct.contains(value));
+            derived
+        } else {
+            Derived { tags: closures.closure(tags), values: Vec::new() }
+        };
+        if let Some(record) = record {
+            for (tag, label) in &self.system_labels {
+                let holds = match label {
+                    SystemLabel::Object => record.state().is_ok_and(|state| state == ObjectState::Active),
+                    SystemLabel::PresenceRemote => record.remote().is_some(),
+                    // TODO(BLOB1): streams; nothing is open while writes are whole.
+                    SystemLabel::Writing => false,
+                };
+                if holds {
+                    derived.tags.insert(*tag);
+                }
+            }
         }
-        let mut direct = Vec::new();
-        for term_id in &entry.terms {
-            direct.extend(self.terms.term(*term_id)?);
-        }
-        let mut derived = closures.derive(entry.tags.iter().copied(), &direct);
-        derived.values.retain(|value| !direct.contains(value));
         Ok(derived)
     }
 
@@ -537,9 +580,19 @@ impl Engine {
         self.closure_builds += 1;
     }
 
+    /// Give the term index the keys' options, and note the system labels and record fields.
     fn refresh_key_options(&mut self) {
         let key_options = self.ontology.tags.iter().map(|(tag, def)| (*tag, def.key_options)).collect();
         self.terms.set_key_options(&key_options);
+        self.system_labels.clear();
+        self.record_fields.clear();
+        for (tag, def) in &self.ontology.tags {
+            match def.semantics {
+                TagSemantics::System(label) => self.system_labels.push((*tag, label)),
+                TagSemantics::RecordField(field) => self.record_fields.push((*tag, field)),
+                _ => {}
+            }
+        }
     }
 
     /// Settle replayed ontology records and, when that rebuilt the ontology,
@@ -582,11 +635,11 @@ impl Engine {
         let mut changes = Vec::with_capacity(affected.len() as usize);
         for raw in &affected {
             let oid = ObjectId::from_u64(raw);
-            let Some(entry) = self.forward_index.entry(oid)?.map(std::borrow::Cow::into_owned) else { continue };
+            let entry = self.forward_index.entry(oid)?.map(std::borrow::Cow::into_owned);
             self.rework_entry_reads += 1;
-            let before = self.derive_entry(&self.closures, &entry)?;
-            let after = self.derive_entry(&tables, &entry)?;
-            changes.push((oid, before, after, entry.terms.into_iter().collect()));
+            let before = self.derive_object(&self.closures, oid, entry.as_ref())?;
+            let after = self.derive_object(&tables, oid, entry.as_ref())?;
+            changes.push((oid, before, after, entry.map(|entry| entry.terms.into_iter().collect()).unwrap_or_default()));
         }
         self.closures = tables;
         self.closures_epoch = self.ontology.rules_epoch;
@@ -597,11 +650,21 @@ impl Engine {
         Ok(())
     }
 
+    /// The live objects: the members of `_object`.
+    fn live_objects(&self) -> Result<RoaringTreemap, EngineError> {
+        match self.system_labels.iter().find(|(_, label)| *label == SystemLabel::Object) {
+            Some((tag, _)) => Ok(self.terms.tag_members(*tag)?),
+            None => Ok(RoaringTreemap::new()),
+        }
+    }
+
     /// The objects holding the input of value rule `rule`; a constraint derives nothing.
     fn rule_inputs(&self, rule: &ValueRule) -> Result<RoaringTreemap, EngineError> {
         Ok(match rule {
             ValueRule::ImpliesValue { from, .. } => self.terms.tag_members(*from)?,
             ValueRule::ValueImplies { key, value, .. } => self.terms.lookup(*key, value)?,
+            // Every live object has every record field.
+            ValueRule::Bucket { key, .. } if self.record_fields.iter().any(|(field, _)| field == key) => self.live_objects()?,
             ValueRule::Bucket { key, .. } => self.terms.range(*key, std::ops::Bound::Unbounded, std::ops::Bound::Unbounded)?,
             ValueRule::Requires { .. } | ValueRule::RelationTarget { .. } => RoaringTreemap::new(),
         })
@@ -768,12 +831,17 @@ impl Engine {
         Ok(())
     }
 
-    /// Fail when `tag` is a relation predicate: it names edges and is never asserted.
+    /// Fail when `tag` is a relation predicate, which names edges, or a record field or system
+    /// label, which the engine derives from the record: none is asserted or removed.
     fn check_assertable(&self, tag: TagId) -> Result<(), EngineError> {
-        if self.ontology.is_predicate(tag) {
-            return Err(mimisbrunnr_ontology::OntologyError::PredicateAsTag(self.ontology.qualified_name(tag)).into());
+        let name = || self.ontology.qualified_name(tag);
+        match self.ontology.tags.get(&tag).map(|def| &def.semantics) {
+            Some(TagSemantics::Predicate(_)) => Err(mimisbrunnr_ontology::OntologyError::PredicateAsTag(name()).into()),
+            Some(TagSemantics::RecordField(_) | TagSemantics::System(_)) => {
+                Err(mimisbrunnr_ontology::OntologyError::EngineDerived(name()).into())
+            }
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     /// `oid`'s parts: the objects with a composite edge to it, transitively, parts of parts
@@ -932,7 +1000,7 @@ impl Engine {
     }
 
     /// Everything `oid` asserts, for display: direct tags, the tags they
-    /// imply (`Materialized`), attributes and relations.
+    /// imply (`Materialized`), attributes and relations; not the system labels.
     pub fn assertions_of(&self, oid: ObjectId) -> Result<Vec<(Assertion, TagOrigin)>, EngineError> {
         let Some(entry) = self.forward_index.entry(oid)? else {
             return Ok(Vec::new());
@@ -941,6 +1009,8 @@ impl Engine {
         let mut assertions: Vec<(Assertion, TagOrigin)> = derived
             .tags
             .into_iter()
+            // The system labels restate the record, shown with it.
+            .filter(|tag| !self.system_labels.iter().any(|(label, _)| label == tag))
             .map(|tag| {
                 let origin = if entry.tags.contains(&tag) { TagOrigin::Direct } else { TagOrigin::Materialized };
                 (Assertion::Tag(tag), origin)
@@ -1011,6 +1081,7 @@ impl Engine {
         if self.object_table.get(raw).is_none() {
             return Err(EngineError::ObjectNotFound(oid));
         }
+        self.check_assertable(key)?;
         if let Some(TagSemantics::Attribute { value_type }) = self.ontology.tags.get(&key).map(|def| &def.semantics)
             && value_type_of(&value) != *value_type
         {
@@ -1123,12 +1194,15 @@ impl Engine {
         }
         let ts = self.clock.now();
         let result: TransformResult = self.transform.apply(plaintext)?;
+        let before = self.derived_of(oid)?;
         if let Some(rec) = self.object_table.get_mut(raw) {
             // TODO(BLOB1): the written extent's replicas; the bytes sit in the legacy
             // blob map until then.
             rec.set_extent(&ExtentLocator::default(), 0, result.original_size, result.stored_size, result.content_hash);
             rec.modified_ns = ts.physical_ns;
         }
+        // A record field changed: its bucket terms move (INDEX-DESIGN§2.4).
+        self.repost(oid, before)?;
         self.subscriptions
             .on_content_changed(oid, 0, ts.physical_ns);
         self.oplog.record(
@@ -1161,12 +1235,14 @@ impl Engine {
     }
 
     fn apply_write_inline(&mut self, oid: ObjectId, content: &[u8], content_hash: [u8; 32], modified_ns: i64) -> Result<(), EngineError> {
+        let before = self.derived_of(oid)?;
         let record = self.object_table.get_mut(oid.to_u64()).ok_or(EngineError::ObjectNotFound(oid))?;
         if !record.set_inline(content, content_hash) {
             return Err(EngineError::InlineTooLarge(content.len()));
         }
         record.modified_ns = modified_ns;
-        Ok(())
+        // A record field changed: its bucket terms move (INDEX-DESIGN§2.4).
+        self.repost(oid, before)
     }
 
     /// Whether `oid`'s resolved storage policy sets an encryption mode of its own
@@ -1368,18 +1444,15 @@ impl Engine {
     }
 
     // ----------------------------------------------------------------------
-    // Replay helpers — called by `wal_proj::replay_wal_op` only.
+    // Replay helpers — called by `wal_proj::replay_wal_op` only. `at_ns` is the
+    // journal entry's time: the change's time, as it was live.
     // ----------------------------------------------------------------------
 
-    pub(crate) fn replay_create_object(
-        &mut self,
-        oid: ObjectId,
-        created_ns: i64,
-        _lsn: u64,
-    ) -> Result<(), EngineError> {
+    pub(crate) fn replay_create_object(&mut self, oid: ObjectId, created_ns: i64) -> Result<(), EngineError> {
         let raw = oid.to_u64();
         if self.object_table.get(raw).is_none() {
             self.object_table.insert(raw, live_record(created_ns));
+            self.repost(oid, Derived::default())?;
         }
         let local = oid.local_seq();
         if local >= self.next_oid_local {
@@ -1401,128 +1474,88 @@ impl Engine {
     pub fn ensure_oid_exists(&mut self, oid: ObjectId) -> Result<(), EngineError> {
         // Use 0 as the placeholder timestamp — no real "creation" happened
         // here, this is just a materialisation of a known oid.
-        self.replay_create_object(oid, 0, 0)
+        self.replay_create_object(oid, 0)
     }
 
-    pub(crate) fn replay_delete_object(
-        &mut self,
-        oid: ObjectId,
-        _lsn: u64,
-    ) -> Result<(), EngineError> {
-        if let Some(rec) = self.object_table.get_mut(oid.to_u64()) {
-            rec.set_state(ObjectState::Tombstoned);
-        }
+    pub(crate) fn replay_delete_object(&mut self, oid: ObjectId, at_ns: i64) -> Result<(), EngineError> {
         self.remove_postings(oid)?;
         self.forward_index.remove_object(oid)?;
+        if let Some(rec) = self.object_table.get_mut(oid.to_u64()) {
+            rec.set_state(ObjectState::Tombstoned);
+            rec.state_ns = at_ns;
+        }
         Ok(())
     }
 
     /// A record for `oid` when replay names an object its checkpoint does not hold.
-    fn ensure_record(&mut self, oid: ObjectId) {
+    fn ensure_record(&mut self, oid: ObjectId) -> Result<(), EngineError> {
         if self.object_table.get(oid.to_u64()).is_none() {
             self.object_table.insert(oid.to_u64(), live_record(0));
+            self.repost(oid, Derived::default())?;
         }
-    }
-
-    pub(crate) fn replay_add_tag(
-        &mut self,
-        oid: ObjectId,
-        tag: TagId,
-        _lsn: u64,
-    ) -> Result<(), EngineError> {
-        self.ensure_record(oid);
-        // shortcut: replay does not carry entry timestamps here, so a replayed
-        // change leaves `modified_ns` at 0 until the next live change.
-        self.apply_add_tag(oid, tag, 0)?;
         Ok(())
     }
 
-    pub(crate) fn replay_remove_tag(
-        &mut self,
-        oid: ObjectId,
-        tag: TagId,
-        _lsn: u64,
-    ) -> Result<(), EngineError> {
+    pub(crate) fn replay_add_tag(&mut self, oid: ObjectId, tag: TagId, at_ns: i64) -> Result<(), EngineError> {
+        self.ensure_record(oid)?;
+        self.apply_add_tag(oid, tag, at_ns)?;
+        Ok(())
+    }
+
+    pub(crate) fn replay_remove_tag(&mut self, oid: ObjectId, tag: TagId, at_ns: i64) -> Result<(), EngineError> {
         if self.object_table.get(oid.to_u64()).is_none() {
             return Ok(());
         }
-        self.apply_remove_tag(oid, tag, 0)?;
+        self.apply_remove_tag(oid, tag, at_ns)?;
         Ok(())
     }
 
-    pub(crate) fn replay_set_attr(
-        &mut self,
-        oid: ObjectId,
-        key: TagId,
-        value: Value,
-        _lsn: u64,
-    ) -> Result<(), EngineError> {
-        self.ensure_record(oid);
+    pub(crate) fn replay_set_attr(&mut self, oid: ObjectId, key: TagId, value: Value, at_ns: i64) -> Result<(), EngineError> {
+        self.ensure_record(oid)?;
         // Replay interns in LSN order from the checkpoint's counter, so the
         // value gets the `TermId` it had (INDEX-DESIGN§1.2).
         let term_id = self.terms.intern(key, &value)?;
-        self.apply_add_term(oid, term_id, 0)?;
-        self.replace_single_value(oid, key, term_id, 0)?;
+        self.apply_add_term(oid, term_id, at_ns)?;
+        self.replace_single_value(oid, key, term_id, at_ns)?;
         Ok(())
     }
 
-    pub(crate) fn replay_remove_attr(
-        &mut self,
-        oid: ObjectId,
-        term_id: u64,
-        _lsn: u64,
-    ) -> Result<(), EngineError> {
+    pub(crate) fn replay_remove_attr(&mut self, oid: ObjectId, term_id: u64, at_ns: i64) -> Result<(), EngineError> {
         if self.terms.term(term_id)?.is_none() {
             return Err(mimisbrunnr_index::IndexError::UnknownTerm(term_id).into());
         }
-        self.apply_remove_term(oid, term_id, 0)?;
+        self.apply_remove_term(oid, term_id, at_ns)?;
         Ok(())
     }
 
-    pub(crate) fn replay_add_relation(
-        &mut self,
-        oid: ObjectId,
-        predicate: TagId,
-        target: ObjectId,
-        _lsn: u64,
-    ) -> Result<(), EngineError> {
-        self.ensure_record(oid);
+    pub(crate) fn replay_add_relation(&mut self, oid: ObjectId, predicate: TagId, target: ObjectId, at_ns: i64) -> Result<(), EngineError> {
+        self.ensure_record(oid)?;
         let term_id = self.terms.intern_relation(predicate, target)?;
-        self.apply_add_term(oid, term_id, 0)?;
+        self.apply_add_term(oid, term_id, at_ns)?;
         Ok(())
     }
 
-    pub(crate) fn replay_remove_relation(
-        &mut self,
-        oid: ObjectId,
-        predicate: TagId,
-        target: ObjectId,
-        _lsn: u64,
-    ) -> Result<(), EngineError> {
+    pub(crate) fn replay_remove_relation(&mut self, oid: ObjectId, predicate: TagId, target: ObjectId, at_ns: i64) -> Result<(), EngineError> {
         if let Some(term_id) = self.terms.relation_term_id(predicate, target)? {
-            self.apply_remove_term(oid, term_id, 0)?;
+            self.apply_remove_term(oid, term_id, at_ns)?;
         }
         Ok(())
     }
 
-    pub(crate) fn replay_write_blob(
-        &mut self,
-        oid: ObjectId,
-        content_hash: [u8; 32],
-        size: u64,
-        _lsn: u64,
-    ) -> Result<(), EngineError> {
-        self.ensure_record(oid);
+    pub(crate) fn replay_write_blob(&mut self, oid: ObjectId, content_hash: [u8; 32], size: u64, at_ns: i64) -> Result<(), EngineError> {
+        self.ensure_record(oid)?;
+        let before = self.derived_of(oid)?;
         if let Some(rec) = self.object_table.get_mut(oid.to_u64()) {
             // TODO(BLOB1): the journaled extent's replicas.
             rec.set_extent(&ExtentLocator::default(), 0, size, size, content_hash);
+            rec.modified_ns = at_ns;
         }
-        Ok(())
+        self.repost(oid, before)
     }
 
-    pub(crate) fn replay_write_inline(&mut self, oid: ObjectId, content: &[u8], content_hash: [u8; 32]) -> Result<(), EngineError> {
-        self.ensure_record(oid);
-        self.apply_write_inline(oid, content, content_hash, 0)
+    pub(crate) fn replay_write_inline(&mut self, oid: ObjectId, content: &[u8], content_hash: [u8; 32], at_ns: i64) -> Result<(), EngineError> {
+        self.ensure_record(oid)?;
+        self.apply_write_inline(oid, content, content_hash, at_ns)
     }
 
     // ----------------------------------------------------------------------

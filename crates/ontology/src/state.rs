@@ -17,7 +17,7 @@ use mimisbrunnr_storage::{
 };
 use mimisbrunnr_types::{
     ChunkParams, Collection, CompressionAlgo, KeyOptions, ModuleId, StoragePolicy, TagDefinition,
-    PredicateOptions, TagId, TagSemantics, TagUid, Value, ValueType,
+    PredicateOptions, RecordField, SystemLabel, TagId, TagSemantics, TagUid, Value, ValueType,
 };
 
 use crate::{
@@ -277,6 +277,11 @@ impl OntologyState {
             |def| matches!(&def.semantics, TagSemantics::Predicate(options) if options.symmetric && options.inverse.is_some()),
         ) {
             return Err(OntologyError::SymmetricWithInverse(def.name.clone()));
+        }
+        if let Some(def) = declared.iter().find(|def| matches!(def.semantics, TagSemantics::RecordField(_) | TagSemantics::System(_)))
+            && module.digest != core_module()?.module.digest
+        {
+            return Err(OntologyError::ReservedTag(def.name.clone()));
         }
         // A gram is held whole in the dictionary's 14 exact bytes (INDEX-DESIGN§4.1).
         if let Some(def) = declared.iter().find(|def| def.key_options.ngram > 14) {
@@ -792,7 +797,12 @@ impl OntologyState {
             Some(TagSemantics::Attribute { value_type }) => Some(*value_type),
             _ => None,
         };
-        match (value_type(key), value_type(out_key)) {
+        // The input may also be a record field; the output is an attribute key.
+        let input_type = match self.tags.get(&key).map(|def| &def.semantics) {
+            Some(TagSemantics::RecordField(field)) => Some(field.value_type()),
+            _ => value_type(key),
+        };
+        match (input_type, value_type(out_key)) {
             (Some(ValueType::Timestamp), Some(ValueType::Text)) if granularity <= GRANULARITY_HOUR => {}
             (Some(ValueType::Int), Some(ValueType::Int))
                 if (GRANULARITY_POW2_BASE..GRANULARITY_POW2_BASE + 63).contains(&granularity) => {}
@@ -1422,13 +1432,64 @@ fn version_admits(requirement: &str, version: &str) -> Result<bool, OntologyErro
     Ok(requirement.matches(&version))
 }
 
+/// The core ontology's module id (ONTOLOGY-DESIGN "Modules").
+pub const CORE_MODULE_ID: &str = "systems.metta.core";
+
+/// The core ontology the engine installs at pool creation: the record fields and the
+/// system labels, which no module source can declare.
+pub fn core_module() -> Result<CompiledModule, OntologyError> {
+    let semantics = RecordField::ALL
+        .into_iter()
+        .map(|field| (field.name(), TagSemantics::RecordField(field)))
+        .chain(SystemLabel::ALL.into_iter().map(|label| (label.name(), TagSemantics::System(label))));
+    let mut tags = Vec::new();
+    for (name, semantics) in semantics {
+        let definition = TagDefinition {
+            id: TagId::new(0),
+            name: name.to_owned(),
+            semantics,
+            collection: Collection::Plain,
+            key_options: KeyOptions::default(),
+            implies: Vec::new(),
+            storage: None,
+        };
+        tags.push(tag_record(&definition, module_tag_uid(CORE_MODULE_ID, name).0, Vec::new(), Vec::new())?);
+    }
+    CompiledModule {
+        module: crate::records::ModuleRecord {
+            uid: module_uid(CORE_MODULE_ID),
+            id: CORE_MODULE_ID.to_owned(),
+            module_version: "1.0.0".to_owned(),
+            name: "Metta core".to_owned(),
+            installers: Vec::new(),
+            core: true,
+            digest: [0; 32],
+            requires: Vec::new(),
+        },
+        tags,
+        rules: Vec::new(),
+    }
+    .sealed()
+}
+
 /// Installer recorded when none is named (ONTOLOGY-DESIGN "CLI").
 pub const DEFAULT_INSTALLER: &str = "user";
 
 /// The record of tag `def` under `uid`, with its aliases and provenance.
 pub(crate) fn tag_record(def: &TagDefinition, uid: Uid, aliases: Vec<String>, provenance: Vec<Uid>) -> Result<TagRecord, OntologyError> {
+    let mut record_field = 0;
     let (kind, value_type, inverse, mut flags) = match &def.semantics {
         TagSemantics::Label => (0, 0, None, 0),
+        TagSemantics::System(_) => (0, 0, None, TAG_FLAG_SYSTEM),
+        TagSemantics::RecordField(field) => {
+            record_field = match field {
+                RecordField::Size => 1,
+                RecordField::Created => 2,
+                RecordField::Modified => 3,
+                RecordField::Changed => 4,
+            };
+            (2, value_type_code(field.value_type()), None, 0)
+        }
         TagSemantics::Attribute { value_type } => (1, value_type_code(*value_type), None, 0),
         TagSemantics::Predicate(options) => {
             let flag = |set: bool, bit: u64| if set { bit } else { 0 };
@@ -1456,11 +1517,14 @@ pub(crate) fn tag_record(def: &TagDefinition, uid: Uid, aliases: Vec<String>, pr
         ngram: u64::from(def.key_options.ngram),
         storage: def.storage.as_ref().map(|policy| storage_record(&def.name, policy)).transpose()?,
         provenance,
-        record_field: 0,
+        record_field,
         inverse,
         flags,
     })
 }
+
+/// `TagRecord.flags` bit 0: a system label, derived by the engine.
+const TAG_FLAG_SYSTEM: u64 = 1;
 
 /// `TagRecord.value_type` of a predicate without an annotation.
 const NO_ANNOTATION: u64 = 255;
@@ -1472,7 +1536,20 @@ const TAG_FLAG_COMPOSITE: u64 = 1 << 4;
 /// The definition a tag record holds, as tag `id`.
 pub(crate) fn tag_definition(id: TagId, record: &TagRecord) -> Result<TagDefinition, OntologyError> {
     let semantics = match record.kind {
+        0 if record.flags & TAG_FLAG_SYSTEM != 0 => TagSemantics::System(
+            SystemLabel::ALL
+                .into_iter()
+                .find(|label| label.name() == record.name)
+                .ok_or(OntologyError::Unsupported("system label name"))?,
+        ),
         0 => TagSemantics::Label,
+        2 => TagSemantics::RecordField(match record.record_field {
+            1 => RecordField::Size,
+            2 => RecordField::Created,
+            3 => RecordField::Modified,
+            4 => RecordField::Changed,
+            _ => return Err(OntologyError::Unsupported("record field")),
+        }),
         1 => TagSemantics::Attribute { value_type: value_type_from_code(record.value_type)? },
         3 => TagSemantics::Predicate(PredicateOptions {
             inverse: record.inverse.clone(),
@@ -1484,7 +1561,6 @@ pub(crate) fn tag_definition(id: TagId, record: &TagRecord) -> Result<TagDefinit
                 code => Some(value_type_from_code(code)?),
             },
         }),
-        // TODO(ONTOLOGY17): record fields.
         _ => return Err(OntologyError::Unsupported("tag kind")),
     };
     let key_options = KeyOptions {
