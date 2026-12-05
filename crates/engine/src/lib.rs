@@ -46,7 +46,7 @@ pub use clock::HybridClock;
 pub use driver::Driver;
 pub use disk_engine::{DiskEngine, EngineStatus};
 pub use engine::{BlobWriteResult, Engine};
-pub use error::EngineError;
+pub use error::{BlockedReport, EngineError};
 pub use mimisbrunnr_journal::Durability;
 pub use oplog::{DEFAULT_OPLOG_CAPACITY, OpKind, OpLog, OpLogEntry};
 pub use wal_proj::{project_op, replay_wal_op};

@@ -504,15 +504,56 @@ impl OntologyState {
         installer: &str,
         carried: &BTreeSet<TagId>,
     ) -> Result<InstallResult, OntologyError> {
+        self.upgrade_with(compiled, installer, Some(carried))
+    }
+
+    /// [`Self::upgrade_compiled`] with its blocked changes applied (`--force`, ONTOLOGY-DESIGN
+    /// "Upgrade"): carried tags go, and each kept tag the module declares takes its new
+    /// declaration. The engine moves the objects' assertions first.
+    pub fn upgrade_compiled_forced(&mut self, compiled: CompiledModule, installer: &str) -> Result<InstallResult, OntologyError> {
+        self.upgrade_with(compiled, installer, None)
+    }
+
+    /// The module's own tags `compiled` keeps with another kind, value type, collection
+    /// flavour, `hierarchy` or `ngram`, with their new declarations.
+    pub fn changed_declarations(&self, compiled: &CompiledModule) -> Result<Vec<(TagId, TagDefinition)>, OntologyError> {
+        let mut changed = Vec::new();
+        for record in &compiled.tags {
+            let Some(&existing_id) = self.tags_by_uid.get(&TagUid(record.uid)) else { continue };
+            if TagUid(record.uid) != module_tag_uid(&compiled.module.id, &record.name) {
+                continue;
+            }
+            let existing = &self.tags[&existing_id];
+            let mut declared = tag_definition(existing_id, record)?;
+            declared.key_options.single = existing.key_options.single;
+            if declared.semantics != existing.semantics
+                || declared.collection != existing.collection
+                || declared.key_options != existing.key_options
+            {
+                declared.implies = existing.implies.clone();
+                changed.push((existing_id, declared));
+            }
+        }
+        Ok(changed)
+    }
+
+    /// An upgrade: checked against `carried` when given, forced when not.
+    fn upgrade_with(&mut self, compiled: CompiledModule, installer: &str, carried: Option<&BTreeSet<TagId>>) -> Result<InstallResult, OntologyError> {
         let module_id = compiled.module.id.clone();
         if !self.installed_modules.contains_key(&module_id) {
             return Err(OntologyError::ModuleNotInstalled(module_id));
         }
         self.check_dependents(&module_id, &compiled.module.module_version)?;
-        let blocked = self.blocked_changes(&compiled, carried)?;
-        if !blocked.is_empty() {
-            return Err(OntologyError::UpgradeBlocked(blocked));
-        }
+        let changed = match carried {
+            Some(carried) => {
+                let blocked = self.blocked_changes(&compiled, carried)?;
+                if !blocked.is_empty() {
+                    return Err(OntologyError::UpgradeBlocked(blocked));
+                }
+                Vec::new()
+            }
+            None => self.changed_declarations(&compiled)?,
+        };
         let removals = self.upgrade_removals(&compiled);
         let single_changes: Vec<(TagId, bool)> = compiled
             .tags
@@ -525,6 +566,9 @@ impl OntologyState {
             .collect();
 
         let backup = self.clone();
+        for (tag, declared) in changed {
+            self.tags.insert(tag, declared);
+        }
         let result = self.apply_upgrade(&compiled, installer, &removals);
         match result {
             Ok(result) => {

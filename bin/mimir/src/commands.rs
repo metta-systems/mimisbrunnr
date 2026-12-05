@@ -493,6 +493,39 @@ pub fn run_ontology_remove<W: Write>(
     Ok(())
 }
 
+/// `mimir ontology upgrade <file> [--force]`: a blocked upgrade prints its report — per
+/// change, the objects it touches, the values that convert or go, and the migration plan —
+/// and changes nothing.
+pub fn run_ontology_upgrade<W: Write>(engine: &mut DiskEngine, out: &mut W, path: &Path, force: bool) -> CommandResult {
+    let compiled = crate::module_source::read_module(path)?;
+    match engine.upgrade_compiled_module(compiled, force, SYNC) {
+        Ok(res) => {
+            writeln!(out, "upgraded module={} tags_registered={}", res.module_id, res.tags_registered)?;
+            write_violations(engine, out, &res.violations)
+        }
+        Err(EngineError::UpgradeBlocked(reports)) => {
+            writeln!(out, "blocked changes={} (apply with --force)", reports.len())?;
+            for report in &reports {
+                writeln!(
+                    out,
+                    "{}: objects={} converted={} dropped={}\n  plan: {}",
+                    report.change, report.objects, report.converted, report.dropped, report.plan
+                )?;
+            }
+            Err(EngineError::UpgradeBlocked(reports).into())
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// `mimir ontology migrate <tag> --to <tag>`
+pub fn run_ontology_migrate<W: Write>(engine: &mut DiskEngine, out: &mut W, source: &str, target: &str) -> CommandResult {
+    let (source_tag, target_tag) = (resolve_existing_tag(engine, source)?, resolve_existing_tag(engine, target)?);
+    let changes = engine.migrate(source_tag, target_tag, SYNC)?;
+    writeln!(out, "migrated {source} -> {target} changes={changes}")?;
+    Ok(())
+}
+
 /// `mimir ontology status`: `list`, the orphan count and the rules not yet active.
 pub fn run_ontology_status<W: Write>(engine: &mut DiskEngine, out: &mut W) -> CommandResult {
     run_ontology_list(engine, out)?;

@@ -691,6 +691,17 @@ impl TermIndex {
         Ok(())
     }
 
+    /// Post every value of `key` under the grams of its current n-gram length, after the
+    /// length changed (INDEX-DESIGN§4.2); grams of another length are never looked up.
+    pub fn regram(&mut self, key: TagId) -> Result<(), IndexError> {
+        for (value, _) in self.values_of(key)? {
+            if let Some(term_id) = self.term_id_of(key, &value)? {
+                self.post_grams(key, term_id, &value)?;
+            }
+        }
+        Ok(())
+    }
+
     /// The n-gram term of `gram` on `key`, if interned.
     fn gram_term(&self, key: TagId, gram: NormalisedValue) -> Result<Option<u64>, IndexError> {
         let (start, end) = term_range(DictKey::ngram(key, gram, 0));

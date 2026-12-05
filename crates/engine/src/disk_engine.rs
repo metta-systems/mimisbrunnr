@@ -1170,7 +1170,7 @@ impl DiskEngine {
         durability: Durability,
     ) -> Result<Vec<TagId>, EngineError> {
         let (dropped, ops) = self.change_ontology(durability, |engine| engine.remove_ontology_module(module_id, policy))?;
-        self.journal_removals(&ops, durability)?;
+        self.journal_ops(&ops, durability)?;
         Ok(dropped)
     }
 
@@ -1178,7 +1178,7 @@ impl DiskEngine {
     /// [`Self::remove_ontology_module`] journals. Returns the dropped tags.
     pub fn scrub_orphans(&mut self, durability: Durability) -> Result<Vec<TagId>, EngineError> {
         let (dropped, ops) = self.change_ontology(durability, Engine::scrub_orphans)?;
-        self.journal_removals(&ops, durability)?;
+        self.journal_ops(&ops, durability)?;
         Ok(dropped)
     }
 
@@ -1187,7 +1187,26 @@ impl DiskEngine {
         self.change_ontology(durability, |engine| Ok(engine.ontology.adopt(tag, &module_id.to_owned())?))
     }
 
-    fn journal_removals(&mut self, ops: &[OpKind], durability: Durability) -> Result<(), EngineError> {
+    /// Upgrade an installed module to `compiled`, forcing its blocked changes when `force`
+    /// ([`Engine::upgrade_compiled_module`]): the changed records journaled together, then
+    /// one entry per change made on an object.
+    pub fn upgrade_compiled_module(&mut self, compiled: CompiledModule, force: bool, durability: Durability) -> Result<InstallResult, EngineError> {
+        let (result, ops) = self.change_ontology(durability, |engine| engine.upgrade_compiled_module(compiled, force))?;
+        self.journal_ops(&ops, durability)?;
+        Ok(result)
+    }
+
+    /// Move every object carrying `source` to `target` ([`Engine::migrate`]), journaled.
+    pub fn migrate(&mut self, source: TagId, target: TagId, durability: Durability) -> Result<usize, EngineError> {
+        if self.read_only {
+            return Err(EngineError::ReadOnly);
+        }
+        let ops = self.engine.migrate(source, target)?;
+        self.journal_ops(&ops, durability)?;
+        Ok(ops.len())
+    }
+
+    fn journal_ops(&mut self, ops: &[OpKind], durability: Durability) -> Result<(), EngineError> {
         for op in ops {
             self.append_wal(op, durability)?;
         }
@@ -1208,10 +1227,14 @@ impl DiskEngine {
         self.journal_ontology(durability)?;
         let before = self.engine.ontology.clone();
         let result = change(&mut self.engine).and_then(|result| self.journal_ontology(durability).map(|()| result));
-        if result.is_err() {
+        if let Err(error) = result {
             self.engine.ontology = before;
-            self.engine.refresh_closures();
             self.engine.subscriptions.refresh_ontology_links(&self.engine.ontology);
+            // The change's own error is the one to report; a failure restoring after it too.
+            return Err(match self.engine.refresh_closures() {
+                Ok(()) => error,
+                Err(restoring) => EngineError::Restore { cause: Box::new(error), restoring: Box::new(restoring) },
+            });
         }
         result
     }
@@ -1337,7 +1360,7 @@ fn load_all_regions(
     } else {
         OntologyState::load_from_region(device, offset(root.ontology_root)?)?
     };
-    engine.refresh_closures();
+    engine.refresh_closures()?;
     engine.subscriptions = if root.subscriptions_root.is_null() {
         SubscriptionEngine::default()
     } else {

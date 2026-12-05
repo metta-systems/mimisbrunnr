@@ -32,6 +32,39 @@ fn live_record(created_ns: i64) -> ObjectRecord {
     record
 }
 
+/// What forcing a blocked upgrade change does to the tag's assertions.
+enum Forced {
+    /// A carried tag goes: it leaves every object.
+    Remove,
+    /// The key's values are re-added as values of the type, those that do not convert
+    /// dropped; also a `hierarchy` change, whose values re-add under the new paths.
+    Convert(ValueType),
+    /// An `ngram` change: the values are posted under the new grams.
+    Regram,
+    /// Any other change (`what`): the assertions leave every object.
+    Drop(&'static str),
+}
+
+/// `value` as a value of type `to`, when it parses as one (`"42"` → 42, a number → its text).
+fn convert(value: &Value, to: ValueType) -> Option<Value> {
+    if value_type_of(value) == to {
+        return Some(value.clone());
+    }
+    let text = match value {
+        Value::Text(text) => text.clone(),
+        Value::Int(number) | Value::Timestamp(number) => number.to_string(),
+        Value::Float(number) => number.to_string(),
+        Value::Blob(bytes) => String::from_utf8(bytes.clone()).ok()?,
+    };
+    match to {
+        ValueType::Text => Some(Value::Text(text)),
+        ValueType::Int => text.parse().ok().map(Value::Int),
+        ValueType::Timestamp => text.parse().ok().map(Value::Timestamp),
+        ValueType::Float => text.parse().ok().map(Value::Float),
+        ValueType::Blob => Some(Value::Blob(text.into_bytes())),
+    }
+}
+
 /// The value of record field `field` of `record`, `entry` being its forward entry.
 fn record_field_value(record: &ObjectRecord, entry: Option<&ForwardEntry>, field: RecordField) -> Value {
     match field {
@@ -59,7 +92,7 @@ use mimisbrunnr_unix::PathProjection;
 use mimisbrunnr_watch::{Retention, SubscriptionEngine};
 use roaring::RoaringTreemap;
 
-use crate::{EngineError, OpKind, OpLog, clock::HybridClock, oplog::DEFAULT_OPLOG_CAPACITY};
+use crate::{BlockedReport, EngineError, OpKind, OpLog, clock::HybridClock, oplog::DEFAULT_OPLOG_CAPACITY};
 
 /// Result of [`Engine::write_blob`]: the post-transform metadata. The engine
 /// itself does not own the blob bytes — those land in
@@ -124,6 +157,8 @@ pub struct Engine {
     system_labels: Vec<(TagId, SystemLabel)>,
     /// The record fields the core ontology declares, inputs of `Bucket` rules.
     record_fields: Vec<(TagId, RecordField)>,
+    /// The key options last given to the term index; `None` before the first, at mount.
+    applied_key_options: Option<std::collections::BTreeMap<TagId, mimisbrunnr_types::KeyOptions>>,
     pub subscriptions: SubscriptionEngine,
     pub unix_paths: PathProjection,
     pub oplog: OpLog,
@@ -169,6 +204,7 @@ impl Engine {
             rework_entry_reads: 0,
             system_labels: Vec::new(),
             record_fields: Vec::new(),
+            applied_key_options: None,
             subscriptions: SubscriptionEngine::new(),
             unix_paths: PathProjection::new(),
             oplog: OpLog::new(DEFAULT_OPLOG_CAPACITY),
@@ -569,9 +605,9 @@ impl Engine {
 
     /// Rebuild the closure tables from the ontology's rules, and give the term index the
     /// keys' options.
-    pub fn refresh_closures(&mut self) {
+    pub fn refresh_closures(&mut self) -> Result<(), EngineError> {
         self.build_closures();
-        self.refresh_key_options();
+        self.refresh_key_options()
     }
 
     fn build_closures(&mut self) {
@@ -581,9 +617,23 @@ impl Engine {
     }
 
     /// Give the term index the keys' options, and note the system labels and record fields.
-    fn refresh_key_options(&mut self) {
-        let key_options = self.ontology.tags.iter().map(|(tag, def)| (*tag, def.key_options)).collect();
+    /// A key whose n-gram length changed since the options last applied has its values
+    /// posted under the new grams (ONTOLOGY-DESIGN "Upgrade").
+    fn refresh_key_options(&mut self) -> Result<(), EngineError> {
+        let key_options: std::collections::BTreeMap<TagId, mimisbrunnr_types::KeyOptions> =
+            self.ontology.tags.iter().map(|(tag, def)| (*tag, def.key_options)).collect();
         self.terms.set_key_options(&key_options);
+        if let Some(applied) = &self.applied_key_options {
+            let regram: Vec<TagId> = key_options
+                .iter()
+                .filter(|(tag, options)| options.ngram > 0 && applied.get(tag).is_some_and(|before| before.ngram != options.ngram))
+                .map(|(tag, _)| *tag)
+                .collect();
+            for key in regram {
+                self.terms.regram(key)?;
+            }
+        }
+        self.applied_key_options = Some(key_options);
         self.system_labels.clear();
         self.record_fields.clear();
         for (tag, def) in &self.ontology.tags {
@@ -593,6 +643,7 @@ impl Engine {
                 _ => {}
             }
         }
+        Ok(())
     }
 
     /// Settle replayed ontology records and, when that rebuilt the ontology,
@@ -617,7 +668,7 @@ impl Engine {
     /// holding a new rule's input and of the suspects of a removed rule (INDEX-DESIGN§2.4).
     /// Each reworked object's forward entry is read once.
     fn follow_rules(&mut self, previous: RulesInForce) -> Result<(), EngineError> {
-        self.refresh_key_options();
+        self.refresh_key_options()?;
         self.subscriptions.refresh_ontology_links(&self.ontology);
         if self.ontology.rules_epoch == self.closures_epoch {
             return Ok(());
@@ -1371,15 +1422,191 @@ impl Engine {
     /// most one value on every object; otherwise the upgrade fails naming the objects
     /// that hold several, and changes nothing.
     pub fn upgrade_ontology_module(&mut self, module: OntologyModule) -> Result<InstallResult, EngineError> {
-        let compiled = module.compile()?;
+        Ok(self.upgrade_compiled_module(module.compile()?, false)?.0)
+    }
+
+    /// Upgrade an installed module to `compiled` (ONTOLOGY-DESIGN "Upgrade"). Blocked
+    /// changes fail it with [`EngineError::UpgradeBlocked`], changing nothing, unless
+    /// `force`: then a carried tag leaves its objects, a value-type change converts the
+    /// values that parse as the new type and drops the rest, a `hierarchy` change re-adds
+    /// the key's values under the new paths, an `ngram` change posts them under the new
+    /// grams, and any other change drops the tag's assertions. Returns the removals and
+    /// additions made on objects, as ops.
+    pub fn upgrade_compiled_module(&mut self, compiled: CompiledModule, force: bool) -> Result<(InstallResult, Vec<OpKind>), EngineError> {
         self.check_keys_turning_single(&compiled)?;
         let carried = self.carried_removals(&compiled)?;
+        let forced = self.forced_changes(&compiled, &carried)?;
         let previous = self.rules_in_force();
         let previous_rules = previous.value_rules.clone();
-        let mut res = self.ontology.upgrade_compiled(compiled, mimisbrunnr_ontology::DEFAULT_INSTALLER, &carried)?;
+        let installer = mimisbrunnr_ontology::DEFAULT_INSTALLER;
+        if !force || forced.is_empty() {
+            if !forced.is_empty() {
+                return Err(EngineError::UpgradeBlocked(self.blocked_reports(&forced)?));
+            }
+            let mut res = self.ontology.upgrade_compiled(compiled, installer, &carried)?;
+            self.follow_rules(previous)?;
+            res.violations = self.new_constraint_violations(&previous_rules)?;
+            return Ok((res, Vec::new()));
+        }
+        // Applied to a copy first: a refused upgrade changes no object.
+        let mut next = self.ontology.clone();
+        let mut res = next.upgrade_compiled_forced(compiled, installer)?;
+        let ts = self.clock.now();
+        let mut ops = Vec::new();
+        let mut readd: Vec<(ObjectId, TagId, Value)> = Vec::new();
+        for (tag, change) in &forced {
+            if let Forced::Convert(to) = change {
+                for (value, _) in self.terms.values_of(*tag)? {
+                    let Some(converted) = convert(&value, *to) else { continue };
+                    for raw in &self.terms.lookup(*tag, &value)? {
+                        readd.push((ObjectId::from_u64(raw), *tag, converted.clone()));
+                    }
+                }
+            }
+            if !matches!(change, Forced::Regram) {
+                ops.extend(self.strip_tag(*tag, ts.physical_ns)?);
+            }
+        }
+        self.ontology = next;
         self.follow_rules(previous)?;
+        for (oid, key, value) in readd {
+            let term_id = self.terms.intern(key, &value)?;
+            if self.apply_add_term(oid, term_id, ts.physical_ns)? {
+                ops.push(OpKind::SetAttr { oid, key, value });
+            }
+        }
+        for op in &ops {
+            self.oplog.record(op.clone(), 0, ts);
+        }
         res.violations = self.new_constraint_violations(&previous_rules)?;
-        Ok(res)
+        Ok((res, ops))
+    }
+
+    /// The changes an upgrade to `compiled` blocks, with what forcing each does.
+    fn forced_changes(&self, compiled: &CompiledModule, carried: &std::collections::BTreeSet<TagId>) -> Result<Vec<(TagId, Forced)>, EngineError> {
+        let mut forced: Vec<(TagId, Forced)> =
+            self.ontology.upgrade_removals(compiled).into_iter().filter(|tag| carried.contains(tag)).map(|tag| (tag, Forced::Remove)).collect();
+        for (tag, declared) in self.ontology.changed_declarations(compiled)? {
+            let existing = &self.ontology.tags[&tag];
+            let change = match (&existing.semantics, &declared.semantics) {
+                (TagSemantics::Attribute { value_type: before }, TagSemantics::Attribute { value_type: after }) if before != after => {
+                    Forced::Convert(*after)
+                }
+                (before, after) if before != after => Forced::Drop("kind"),
+                _ if existing.collection != declared.collection => Forced::Drop("collection flavour"),
+                _ if existing.key_options.hierarchy_sep != declared.key_options.hierarchy_sep => {
+                    Forced::Convert(match declared.semantics {
+                        TagSemantics::Attribute { value_type } => value_type,
+                        _ => ValueType::Text,
+                    })
+                }
+                _ => Forced::Regram,
+            };
+            forced.push((tag, change));
+        }
+        Ok(forced)
+    }
+
+    /// The report of `forced`: per change, its objects, the values that convert or go,
+    /// and the `migrate` command that moves its objects first.
+    fn blocked_reports(&self, forced: &[(TagId, Forced)]) -> Result<Vec<BlockedReport>, EngineError> {
+        let mut reports = Vec::new();
+        for (tag, change) in forced {
+            let name = self.ontology.qualified_name(*tag);
+            let (mut converted, mut dropped) = (0, 0);
+            if let Forced::Convert(to) = change {
+                for (value, count) in self.terms.values_of(*tag)? {
+                    match convert(&value, *to) {
+                        Some(_) => converted += count,
+                        None => dropped += count,
+                    }
+                }
+            }
+            reports.push(BlockedReport {
+                change: match change {
+                    Forced::Remove => mimisbrunnr_ontology::BlockedChange::RemovesCarriedTag { tag: name.clone() },
+                    Forced::Convert(_) => mimisbrunnr_ontology::BlockedChange::ChangesTag { tag: name.clone(), what: "value type or hierarchy" },
+                    Forced::Drop(what) => mimisbrunnr_ontology::BlockedChange::ChangesTag { tag: name.clone(), what },
+                    Forced::Regram => mimisbrunnr_ontology::BlockedChange::ChangesTag { tag: name.clone(), what: "ngram length" },
+                },
+                objects: self.tag_holder_count(*tag)?,
+                converted,
+                dropped,
+                plan: format!("mimir ontology migrate {name} --to <tag>"),
+            });
+        }
+        Ok(reports)
+    }
+
+    /// Move every object carrying `source` to `target` (`mimir ontology migrate`): a label's
+    /// direct holders take `target`, each value of a key moves to `target` converted to its
+    /// type, every edge of a predicate moves to `target`; `source` leaves them. Fails, changing
+    /// nothing, when the two are of different kinds or a value does not convert. Returns the
+    /// changes made, as ops.
+    pub fn migrate(&mut self, source: TagId, target: TagId) -> Result<Vec<OpKind>, EngineError> {
+        let kind = |tag: TagId| self.ontology.tags.get(&tag).map(|def| def.semantics.clone());
+        let (Some(source_kind), Some(target_kind)) = (kind(source), kind(target)) else {
+            return Err(EngineError::Ontology(mimisbrunnr_ontology::OntologyError::TagNotFound(source)));
+        };
+        let (source_name, target_name) = (self.ontology.qualified_name(source), self.ontology.qualified_name(target));
+        let mismatch = || EngineError::Migrate { from: source_name.clone(), to: target_name.clone() };
+        let ts = self.clock.now();
+        let mut ops = Vec::new();
+        match (source_kind, target_kind) {
+            (TagSemantics::Label, TagSemantics::Label) => {
+                for raw in &self.terms.tag_members(source)? {
+                    let oid = ObjectId::from_u64(raw);
+                    if !self.forward_index.entry(oid)?.is_some_and(|entry| entry.tags.contains(&source)) {
+                        continue;
+                    }
+                    if self.apply_add_tag(oid, target, ts.physical_ns)? {
+                        ops.push(OpKind::AddTag { oid, tag: target });
+                    }
+                    self.apply_remove_tag(oid, source, ts.physical_ns)?;
+                    ops.push(OpKind::RemoveTag { oid, tag: source });
+                }
+            }
+            (TagSemantics::Attribute { .. }, TagSemantics::Attribute { value_type }) => {
+                let mut moves = Vec::new();
+                for (value, _) in self.terms.values_of(source)? {
+                    let converted = convert(&value, value_type).ok_or_else(mismatch)?;
+                    let term_id = self.terms.term_id_of(source, &value)?.ok_or_else(mismatch)?;
+                    moves.push((term_id, converted));
+                }
+                for (term_id, value) in moves {
+                    let holders = self.terms.term_objects(term_id)?.map(std::borrow::Cow::into_owned).unwrap_or_default();
+                    let target_term = self.terms.intern(target, &value)?;
+                    for oid in holders.iter().map(ObjectId::from_u64) {
+                        if !self.forward_index.entry(oid)?.is_some_and(|entry| entry.terms.contains(&term_id)) {
+                            continue;
+                        }
+                        if self.apply_add_term(oid, target_term, ts.physical_ns)? {
+                            ops.push(OpKind::SetAttr { oid, key: target, value: value.clone() });
+                        }
+                        self.apply_remove_term(oid, term_id, ts.physical_ns)?;
+                        ops.push(OpKind::RemoveAttr { oid, term_id });
+                    }
+                }
+            }
+            (TagSemantics::Predicate(_), TagSemantics::Predicate(_)) => {
+                for (term_id, object) in self.terms.relations_of(source)? {
+                    let holders = self.terms.term_objects(term_id)?.map(std::borrow::Cow::into_owned).unwrap_or_default();
+                    let target_term = self.terms.intern_relation(target, object)?;
+                    for oid in holders.iter().map(ObjectId::from_u64) {
+                        if self.apply_add_term(oid, target_term, ts.physical_ns)? {
+                            ops.push(OpKind::AddRelation { oid, predicate: target, target: object });
+                        }
+                        self.apply_remove_term(oid, term_id, ts.physical_ns)?;
+                        ops.push(OpKind::RemoveRelation { oid, predicate: source, target: object });
+                    }
+                }
+            }
+            _ => return Err(mismatch()),
+        }
+        for op in &ops {
+            self.oplog.record(op.clone(), 0, ts);
+        }
+        Ok(ops)
     }
 
     /// The tags an upgrade to `compiled` would remove that objects carry: a label with

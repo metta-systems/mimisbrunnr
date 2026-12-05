@@ -2428,8 +2428,10 @@ fn an_upgrade_dropping_a_carried_tag_is_blocked_and_one_dropping_an_unused_tag_a
     };
     let err = de.upgrade_ontology_module(parse(&without("top", "ranked")).unwrap(), SYNC).unwrap_err();
     assert!(
-        matches!(&err, EngineError::Ontology(mimisbrunnr_ontology::OntologyError::UpgradeBlocked(report))
-            if report == &[mimisbrunnr_ontology::BlockedChange::RemovesCarriedTag { tag: "collections:top".into() }]),
+        matches!(&err, EngineError::UpgradeBlocked(report)
+            if report.len() == 1
+                && report[0].change == mimisbrunnr_ontology::BlockedChange::RemovesCarriedTag { tag: "collections:top".into() }
+                && report[0].objects == 1),
         "{err:?}"
     );
     assert!(de.engine.ontology.tags.contains_key(&top));
@@ -3082,6 +3084,85 @@ fn deleting_a_whole_deletes_its_parts_each_journaled_and_replay_repeats_them() {
     // The deletions are journaled only, one `DeleteObject` each: replay repeats all three.
     let de = DiskEngine::open(&cfg_path).unwrap();
     expect(&de.engine);
+}
+
+// ----------------------------------------------------------------------
+// Forced upgrades and migration (ONTOLOGY-DESIGN "Upgrade")
+// ----------------------------------------------------------------------
+
+const CATALOG: &str = "[module]\nid = \"catalog\"\nversion = \"1.0.0\"\nname = \"Catalog\"\n\n[[tags]]\nname = \"bpm\"\nkind = \"attribute\"\nvalue_type = \"text\"\n\n[[tags]]\nname = \"title\"\nkind = \"attribute\"\nvalue_type = \"text\"\nngram = 3\n\n[[tags]]\nname = \"old\"\n\n[[tags]]\nname = \"new\"\n";
+
+fn catalog_v2(from: &str, to: &str) -> mimisbrunnr_ontology::CompiledModule {
+    mimisbrunnr_ontology_compiler::compile(&CATALOG.replace("version = \"1.0.0\"", "version = \"2.0.0\"").replace(from, to)).unwrap()
+}
+
+#[test]
+fn a_value_type_change_is_blocked_with_counts_and_forced_converts_or_drops_values_through_reopen() {
+    let tmp = TempDir::new().unwrap();
+    let (cfg, cfg_path) = small_pool(&tmp);
+    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    de.install_ontology_module(parse(CATALOG).unwrap(), SYNC).unwrap();
+    let bpm = de.engine.resolve_tag_name("bpm").unwrap();
+    let (numeric, wordy) = (de.create_object(SYNC).unwrap(), de.create_object(SYNC).unwrap());
+    de.set_attr(numeric, bpm, Value::Text("120".into()), SYNC).unwrap();
+    de.set_attr(wordy, bpm, Value::Text("fast".into()), SYNC).unwrap();
+    de.checkpoint().unwrap();
+    let to_int = || catalog_v2("name = \"bpm\"\nkind = \"attribute\"\nvalue_type = \"text\"", "name = \"bpm\"\nkind = \"attribute\"\nvalue_type = \"int\"");
+
+    let err = de.upgrade_compiled_module(to_int(), false, SYNC).unwrap_err();
+    let EngineError::UpgradeBlocked(report) = err else { panic!("{err:?}") };
+    assert_eq!((report.len(), report[0].objects, report[0].converted, report[0].dropped), (1, 2, 1, 1), "{report:?}");
+    assert!(report[0].plan.contains("migrate catalog:bpm --to"), "{}", report[0].plan);
+    assert_eq!(de.engine.terms.values_for(bpm, &Value::Text("120".into())).len(), 1, "nothing changed");
+
+    de.upgrade_compiled_module(to_int(), true, SYNC).unwrap();
+    let held = |engine: &Engine, oid: ObjectId| text_values(engine, bpm, oid);
+    assert_eq!((held(&de.engine, numeric), held(&de.engine, wordy)), (vec![Value::Int(120)], vec![]));
+    drop(de);
+    let de = DiskEngine::open(&cfg_path).unwrap();
+    assert_eq!((held(&de.engine, numeric), held(&de.engine, wordy)), (vec![Value::Int(120)], vec![]), "after replay");
+}
+
+#[test]
+fn a_forced_removal_drops_a_carried_label_and_migrate_lets_the_removal_apply_unforced() {
+    let setup = || {
+        let mut engine = Engine::new(1);
+        engine.install_ontology_module(parse(CATALOG).unwrap()).unwrap();
+        let (old, new) = (engine.resolve_tag_name("old").unwrap(), engine.resolve_tag_name("new").unwrap());
+        let objects: Vec<ObjectId> = (0..2).map(|_| engine.create_object().unwrap()).collect();
+        for oid in &objects {
+            engine.add_tag(*oid, old).unwrap();
+        }
+        (engine, old, new, objects)
+    };
+    let without_old = || catalog_v2("[[tags]]\nname = \"old\"\n\n", "");
+
+    let (mut forced, _, _, objects) = setup();
+    forced.upgrade_compiled_module(without_old(), true).unwrap();
+    assert!(objects.iter().all(|oid| forced.forward_index.tags_of(*oid).is_empty()), "the label left its objects");
+
+    let (mut engine, old, new, objects) = setup();
+    assert!(matches!(engine.upgrade_compiled_module(without_old(), false), Err(EngineError::UpgradeBlocked(_))));
+    engine.migrate(old, new).unwrap();
+    engine.upgrade_compiled_module(without_old(), false).unwrap();
+    assert!(objects.iter().all(|oid| engine.forward_index.tags_of(*oid) == [new]));
+    assert!(!engine.ontology.tags.contains_key(&old));
+}
+
+#[test]
+fn a_forced_ngram_change_keeps_contains_finding_the_key_s_values() {
+    let mut engine = Engine::new(1);
+    engine.install_ontology_module(parse(CATALOG).unwrap()).unwrap();
+    let title = engine.resolve_tag_name("title").unwrap();
+    let oid = engine.create_object().unwrap();
+    engine.set_attr(oid, title, Value::Text("moonlight sonata".into())).unwrap();
+    let finds = |engine: &Engine, needle: &str| {
+        engine.terms.contains_postings(title, needle).unwrap().iter().any(|postings| postings.contains(oid.to_u64()))
+    };
+    assert!(finds(&engine, "light"));
+    engine.upgrade_compiled_module(catalog_v2("ngram = 3", "ngram = 4"), true).unwrap();
+    assert_eq!(engine.ontology.tags[&title].key_options.ngram, 4);
+    assert!(finds(&engine, "light") && finds(&engine, "sonat"));
 }
 
 // ----------------------------------------------------------------------

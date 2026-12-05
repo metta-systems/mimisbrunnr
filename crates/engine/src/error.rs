@@ -16,6 +16,20 @@ use mimisbrunnr_journal::WalError;
 use mimisbrunnr_watch::WatchError;
 use thiserror::Error;
 
+/// A change an upgrade blocks (ONTOLOGY-DESIGN "Upgrade"), with what forcing it does to the
+/// objects and its migration plan.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BlockedReport {
+    pub change: mimisbrunnr_ontology::BlockedChange,
+    /// The objects carrying the tag.
+    pub objects: u64,
+    /// For a value-type change: the values that convert to the new type, and those that go.
+    pub converted: u64,
+    pub dropped: u64,
+    /// The command that moves the objects to another tag first.
+    pub plan: String,
+}
+
 /// All errors emitted by the engine layer.
 #[derive(Debug, Error)]
 pub enum EngineError {
@@ -87,6 +101,18 @@ pub enum EngineError {
     /// `RelationTarget` needs; nothing changed.
     #[error("{oid} cannot take a {predicate} edge to {target}: the target lacks {needs}")]
     RelationTarget { oid: ObjectId, predicate: String, target: ObjectId, needs: String },
+
+    /// `migrate` moves objects only between tags of one kind, and values that convert.
+    #[error("cannot migrate {from} to {to}: different kinds, or a value that does not convert")]
+    Migrate { from: String, to: String },
+
+    /// A failed change whose restore failed too.
+    #[error("{cause}; restoring after it failed: {restoring}")]
+    Restore { cause: Box<EngineError>, restoring: Box<EngineError> },
+
+    /// An upgrade with blocked changes, each with what forcing it would do to objects.
+    #[error("upgrade blocked by {} changes; apply them with --force", .0.len())]
+    UpgradeBlocked(Vec<BlockedReport>),
 
     #[error("LSN {0} already applied")]
     LsnAlreadyApplied(u64),

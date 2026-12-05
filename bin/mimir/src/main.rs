@@ -161,6 +161,19 @@ enum OntologyAction {
     },
     /// Add an `implies` rule to a module source (touches no pool).
     AddRule { file: PathBuf, from: String, to: String },
+    /// Upgrade an installed module from a compiled module or a module source.
+    Upgrade {
+        file: PathBuf,
+        /// Apply the blocked changes, converting or dropping what no longer fits.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Move every object carrying a tag to another tag.
+    Migrate {
+        tag: String,
+        #[arg(long)]
+        to: String,
+    },
     /// Install a compiled module or a module source.
     Install {
         file: PathBuf,
@@ -364,6 +377,14 @@ fn run<W: Write>(
             OntologyAction::List => {
                 commands::run_ontology_list(engine, out)?;
                 Ok(false)
+            }
+            OntologyAction::Upgrade { file, force } => {
+                commands::run_ontology_upgrade(engine, out, &file, force)?;
+                Ok(true)
+            }
+            OntologyAction::Migrate { tag, to } => {
+                commands::run_ontology_migrate(engine, out, &tag, &to)?;
+                Ok(true)
             }
             OntologyAction::Status => {
                 commands::run_ontology_status(engine, out)?;
