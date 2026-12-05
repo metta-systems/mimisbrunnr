@@ -160,11 +160,12 @@ fn value_implies_and_bucket_rules_compile_install_and_round_trip_through_the_reg
     let mut state = OntologyState::new();
     state.install_compiled(compile(RELEASES).unwrap(), "test").unwrap();
     let id = |name: &str| state.names[name];
-    assert_eq!(state.value_rules, [
+    let expected = [
         ValueRule::Bucket { key: id("released"), out_key: id("released-month"), granularity: GRANULARITY_MONTH },
         ValueRule::Bucket { key: id("size"), out_key: id("size-class"), granularity: GRANULARITY_POW2_BASE + 20 },
         ValueRule::ValueImplies { key: id("mime"), value: Value::Text("audio/flac".into()), to: Term::Tag(id("flac")) },
-    ]);
+    ];
+    assert!(state.value_rules.len() == 3 && expected.iter().all(|rule| state.value_rules.contains(rule)), "{:?}", state.value_rules);
     state.flush_to_region(&device, 0).unwrap();
     let back = OntologyState::load_from_region(&device, 0).unwrap();
     let same_rules = |rules: &[ValueRule]| rules.len() == state.value_rules.len() && rules.iter().all(|rule| state.value_rules.contains(rule));
@@ -431,6 +432,23 @@ fn dependencies_gate_install_upgrade_and_removal() {
     state.scrub(&"systems.metta.music".to_owned(), ScrubPolicy::Preserve).unwrap();
     state.scrub(&"systems.metta.core".to_owned(), ScrubPolicy::Preserve).unwrap();
     assert!(state.installed_modules.is_empty());
+}
+
+#[test]
+fn declaration_order_does_not_change_the_compiled_module_or_its_digest() {
+    let header = "[module]\nid = \"order\"\nversion = \"1.0.0\"\nname = \"Order\"\n";
+    let tags = ["\n[[tags]]\nname = \"flac\"\n", "\n[[tags]]\nname = \"audio\"\n", "\n[[tags]]\nname = \"media\"\n"];
+    let rules = [
+        "\n[[rules]]\nkind = \"implies\"\nfrom = \"flac\"\nto = \"audio\"\n",
+        "\n[[rules]]\nkind = \"implies\"\nfrom = \"audio\"\nto = \"media\"\n",
+    ];
+    let forward = format!("{header}{}{}", tags.concat(), rules.concat());
+    let backward = format!(
+        "{header}{}{}",
+        tags.iter().rev().copied().collect::<String>(),
+        rules.iter().rev().copied().collect::<String>()
+    );
+    assert_eq!(compile(&forward).unwrap(), compile(&backward).unwrap());
 }
 
 const RELATIONS: &str = r#"

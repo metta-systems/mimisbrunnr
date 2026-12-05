@@ -105,6 +105,7 @@ Module management is package management applied to schemas: one app needs some t
 - **Dependencies.** A module lists the modules it depends on with a semver requirement each (`"systems.metta.core" = ">=1.0, <4.0"`, Cargo's range syntax). Install fails when a dependency is missing or its installed version is outside the requirement; an upgrade of a dependency to a version some installed module's requirement excludes fails likewise; removing a module that another installed module requires fails, so removal follows reverse-dependency order. Resolving the names a module uses (Install step 2) is not enough on its own: a dependency can keep a name while changing what it means.
 - **Sharing a tag.** A module uses another module's tag by its qualified name. To share it — keep it alive when the other module is removed — the module re-declares it under that qualified name; the declaration must match the tag's kind, value type, collection flavour, hierarchy separator and n-gram length, or install fails, and it adds the module to the tag's provenance. The tag keeps its uid, which depends only on the declaring module and name.
 - **Distribution channels.** Built in (the core ontology), bundled with an app, user-created (`mimir ontology install ./my-tags.toml`).
+- **The core ontology** is the module `systems.metta.core` (`core`, so never removed). Pool creation installs it, compiled by the engine itself: its record fields and system labels exist in no source syntax, and a module declaring a tag of either kind fails to install. Every pool starts with them.
 
 **Source syntax** (TOML; ONTOLOGY-D2 may replace the surface syntax). A rule's `to` and a constraint's `tag` and `needs` are a tag name, or an attribute value written `{ key = "origin", value = "generated" }`:
 
@@ -192,9 +193,12 @@ An upgrade diffs the installed module's compiled form against the new one (SPECI
 | Add tag, rule or constraint | Applied; new rules post their derived terms. |
 | Remove a rule | Applied; terms it alone derived are withdrawn (INDEX-DESIGN§2.4, "Removing a rule"). |
 | Remove a tag no object carries | Applied. |
-| Remove a tag that objects carry | Blocked; the report lists the tag and its object count. Proceeds only with `--force`. |
-| Change a tag's kind, value type or collection flavour | Blocked; the report carries a migration plan. Proceeds only with `--force`. |
-| Change a key's `hierarchy` separator or `ngram` length | Blocked like a kind change: the key's trie or gram postings are rebuilt only with `--force`. Turning a key `single` is applied once no object holds several of its values. |
+| Remove a tag that objects carry | Blocked; the report lists the tag and its object count. With `--force` the tag leaves every object, as under `Purge`. |
+| Change a tag's kind or collection flavour | Blocked; the report carries a migration plan. With `--force` the tag's old assertions (the label, every value of the key, every edge of the predicate) leave every object before the new declaration applies; leaving the ordered or ranked flavour drops the tag's sequences and order slots, entering it starts them empty. |
+| Change a key's value type | Blocked; the report counts the values that convert to the new type and those that do not. With `--force` every value that parses as the new type (`"42"` → `42`, a number → its text) is converted on its objects and the rest leave them. |
+| Change a key's `hierarchy` separator or `ngram` length | Blocked like a kind change: the key's trie or gram postings are rebuilt only with `--force`, losing no value. Turning a key `single` is applied once no object holds several of its values. |
+
+A **migration plan** lists, per blocked change, the objects it would touch and the `mimir ontology migrate <tag> --to <tag>` command that moves them to another tag first; `migrate` adds the target to each object carrying the source (the same value, for a key) and takes the source off.
 | Rename a tag | A rename is a new tag; the module declares the old name as an alias to keep it resolvable. |
 
 ### Removal and scrub policies
@@ -472,9 +476,13 @@ CompiledModule = [version: uint, module: bytes, tags: [bytes], rules: [bytes]]  
     // each bytes element holds one record's own encoding:
     // module: its ModuleRecord, `installers` empty; `digest` is the BLAKE3 of this
     //   CompiledModule encoded with the digest zeroed
-    // tags:   a TagRecord per tag the module declares or shares (`provenance` empty)
+    // tags:   a TagRecord per tag the module declares or shares (`provenance` empty),
+    //   ascending by uid
     // rules:  a CompiledRule per rule and constraint: a RuleRecord whose TagId elements
-    //   (in params and Targets) are the tags' TagUids, bytes(16); `provenance` empty, `state` 0
+    //   (in params and Targets) are the tags' TagUids, bytes(16); `provenance` empty, `state` 0;
+    //   ascending by encoding
+    // Declaration order in the source never reaches the compiled form, so the digest
+    // names the module's content.
 ```
 
 A **compiled module** is what a module source compiles to on the host and what a device

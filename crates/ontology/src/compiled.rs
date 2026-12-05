@@ -22,8 +22,15 @@ pub struct CompiledModule {
 }
 
 impl CompiledModule {
-    /// The module with its digest set: the BLAKE3 of its encoding with the digest zeroed.
+    /// The module in canonical order — tags ascending by uid, rules by their encoding — with
+    /// its digest set: the BLAKE3 of its encoding with the digest zeroed. Declaration order
+    /// does not change what a module means, so it does not change the digest.
     pub fn sealed(mut self) -> Result<Self, OntologyError> {
+        self.tags.sort_by_key(|tag| tag.uid);
+        let mut keyed: Vec<(Vec<u8>, CompiledRule)> =
+            self.rules.into_iter().map(|rule| Ok((rule.encode()?, rule))).collect::<Result<_, OntologyError>>()?;
+        keyed.sort_by(|left, right| left.0.cmp(&right.0));
+        self.rules = keyed.into_iter().map(|(_, rule)| rule).collect();
         self.module.digest = self.computed_digest()?;
         Ok(self)
     }

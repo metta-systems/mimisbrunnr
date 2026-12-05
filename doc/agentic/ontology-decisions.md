@@ -20,35 +20,6 @@ A storage policy (chunking, deduplication, compression, encryption; SPECIFICATIO
 
 Affects SPECIFICATION-DESIGN§3.5 and its sibling-tag case, [ONTOLOGY-D5](#ontology-d5--storage-policy-priority) (precedence of policy sources) and the single-valued keys of `TagRecord` (ONTOLOGY-DESIGN§1).
 
-## ONTOLOGY-D13 — How the core ontology reaches a pool
-
-The core ontology declares the record fields (`size`, `created`, `modified`, `changed`; `TagRecord` kind 2) and the system labels (`_object`, `_presence:remote`, `_writing`; flags bit 0), and a module that declares either fails to install. Nothing says how the core itself gets into a pool, nor under which module id. Options:
-
-- (a) **Built by the engine at pool creation.** `DiskEngine::create` (and `brunnr create`) installs a compiled `systems.metta.core` module (`core = true`) that code builds directly, not from source syntax; module syntax never accepts record fields or system labels. Every new pool starts with the seven tags.
-- (b) **A shipped source file with privileged syntax.** Module syntax accepts `kind = "record-field"` and `system = true` only in a module with `core = true`; the core ships as a TOML file compiled at build time and installed at pool creation. Any module marked `core` could then declare them.
-- (c) **Installed on first use.** No core at creation; the engine registers the record fields and system labels the first time a rule or query names them. Pools stay empty until then, but their tag ids then depend on usage order.
-
-Affects [ONTOLOGY17](ontology-implementation-plan.md), [QUERY13](query-implementation-plan.md) (record fields in SQL) and the tests that count a fresh pool's tags.
-
-## ONTOLOGY-D14 — What a forced upgrade does to carried data
-
-ONTOLOGY-DESIGN "Upgrade" blocks removing a carried tag and changing a kept tag's kind, value type, collection flavour, `hierarchy` or `ngram`, and applies them with `--force`, the report carrying "object counts and migration plans". It does not say what `--force` does to the objects carrying such a tag, nor what a migration plan is. Options:
-
-- (a) **Forcing drops what no longer fits.** A forced removal takes the tag off every object, as `Purge` does; a forced kind or value-type change takes the tag's old assertions (the label, or every value of the key) off every object before the new declaration applies; leaving the ordered or ranked flavour drops the key's sequences and order slots, entering it starts them empty; a forced `hierarchy` or `ngram` change rebuilds the key's trie or gram postings and loses nothing. The migration plan is, per blocked change, the object count and the `mimir ontology migrate <tag> --to <tag>` command that moves those objects first.
-- (b) **As (a), but a value-type change converts values** that parse as the new type (`"42"` → 42, an integer → its text) and drops only the rest; the report counts both.
-- (c) **No data-losing force.** `--force` applies only the `hierarchy`/`ngram` rebuilds; removals and kind changes stay blocked until `migrate` has emptied the tag.
-
-Affects [ONTOLOGY8](ontology-implementation-plan.md) and ONTOLOGY-DESIGN "Upgrade".
-
-## ONTOLOGY-D15 — Order of a compiled module's tags and rules
-
-ONTOLOGY-DESIGN§1's `CompiledModule` lists its tags and rules in source order, and the digest covers that order. An installed module keeps neither order exactly: after a reopen its tags come back by `TagId` and its implications by rule id, and an `implies` into a value sits apart from tag-to-tag ones. So `mimir ontology export` reproduces the digest when the source declared its own tags first and its rules in that same order (as the commands that build sources do), and otherwise compiles to an equal module under another digest; reordering a source likewise changes its digest. Options:
-
-- (a) **Canonical order:** the compiler sorts tags by uid and rules by their encoding before sealing, so the digest depends only on the content; every export, and every reordering of a source, compiles to the same digest. Changes the digest of every compiled module once.
-- (b) **Source order** as now; the digest identifies one source text, and export matches it only for sources in installed order.
-
-Affects ONTOLOGY-DESIGN§1 (`CompiledModule`), `mimir ontology export`, and upgrades that compare digests to detect an unchanged module.
-
 ## Future work
 
 - `extensible` tags: whether other modules may add rules under a tag (SPECIFICATION-DESIGN§4.1).
