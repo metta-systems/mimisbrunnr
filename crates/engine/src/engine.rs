@@ -92,7 +92,7 @@ use mimisbrunnr_unix::PathProjection;
 use mimisbrunnr_watch::{Retention, SubscriptionEngine};
 use roaring::RoaringTreemap;
 
-use crate::{BlockedReport, EngineError, OpKind, OpLog, clock::HybridClock, oplog::DEFAULT_OPLOG_CAPACITY};
+use crate::{BlockedReport, EngineError, IndexNode, OpKind, OpLog, clock::HybridClock, oplog::DEFAULT_OPLOG_CAPACITY};
 
 /// Result of [`Engine::write_blob`]: the post-transform metadata. The engine
 /// itself does not own the blob bytes — those land in
@@ -1327,6 +1327,35 @@ impl Engine {
         self.sequences.note_journaled(lsn);
         self.chunk_index.note_journaled(lsn);
         self.subscriptions.note_journaled(lsn);
+    }
+
+    /// The journal pin of `node`'s unflushed changes; the term dictionary's and table's
+    /// together for [`IndexNode::Terms`].
+    pub fn node_pin(&self, node: IndexNode) -> JournalPin {
+        match node {
+            IndexNode::Terms => {
+                let mut combined = JournalPin::default();
+                for pin in self.terms.pins().into_iter().filter(|pin| pin.is_active()) {
+                    combined.lsn_min = if combined.is_active() { combined.lsn_min.min(pin.lsn_min) } else { pin.lsn_min };
+                    combined.lsn_max = combined.lsn_max.max(pin.lsn_max);
+                    combined.count = combined.count.saturating_add(pin.count);
+                }
+                combined
+            }
+            IndexNode::Forward => *self.forward_index.pin(),
+            IndexNode::Sequences => *self.sequences.pin(),
+            IndexNode::Chunks => *self.chunk_index.pin(),
+        }
+    }
+
+    /// The blocks `node`'s regions hold so far.
+    pub(crate) fn node_blocks(&self, node: IndexNode) -> u64 {
+        match node {
+            IndexNode::Terms => self.terms.region_blocks(),
+            IndexNode::Forward => self.forward_index.region_blocks(),
+            IndexNode::Sequences => self.sequences.region_blocks(),
+            IndexNode::Chunks => self.chunk_index.region_blocks(),
+        }
     }
 
     /// The journal pins of the index and subscriptions trees' unflushed changes.

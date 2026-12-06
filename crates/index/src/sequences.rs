@@ -106,6 +106,11 @@ impl SequenceIndex {
         self.tree.pin()
     }
 
+    /// Blocks the region holds so far.
+    pub fn region_blocks(&self) -> u64 {
+        self.tree.region_blocks()
+    }
+
     /// Runs in the tree's region, once read or written.
     pub fn run_count(&self) -> Option<usize> {
         self.tree.region().map(Region::run_count)

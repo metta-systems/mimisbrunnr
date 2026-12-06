@@ -477,6 +477,10 @@ const TERM_FLAG_PATH_NODE:   u8 = 1 << 1;    // a hierarchy node: parent, then c
 
 Tag terms have no term-table entry; the ontology defines tags.
 
+The key `u64::MAX` is never a term: it holds `next_term_id` (8 bytes, little-endian) as of the
+table's latest flush. A flush apart from a checkpoint (JOURNAL-DESIGN§1.4) holds ids the
+committed root's counter does not cover yet, so mount takes the higher of the two counters.
+
 **Equality lookup** of `(key, v)`: normalise `v`; seek to `(1, key, 0, norm, 0)`; for every
 entry with that prefix, an `EXACT` entry matches outright, otherwise the term table's full value
 is compared. The matching entry's postings are its inline list or its postings-tree range. Most

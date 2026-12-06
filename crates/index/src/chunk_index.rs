@@ -257,6 +257,11 @@ impl ChunkIndex {
         self.tree.pin()
     }
 
+    /// Blocks the region holds so far.
+    pub fn region_blocks(&self) -> u64 {
+        self.tree.region_blocks()
+    }
+
     /// Decrement the refcount; remove if it reaches zero. Returns `true` if
     /// the entry was removed (caller should reclaim the blob).
     pub fn decrement(&mut self, hash: &[u8; 32]) -> bool {

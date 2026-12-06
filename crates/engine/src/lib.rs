@@ -40,7 +40,7 @@ mod error;
 mod oplog;
 mod wal_proj;
 
-pub use cadence::{CHECKPOINT_AFTER, CHECKPOINT_DIRTY_BYTES, CheckpointReason, Due, ReclaimBand};
+pub use cadence::{CHECKPOINT_AFTER, CHECKPOINT_FLUSHED_BYTES, CheckpointReason, Due, IndexNode, ReclaimBand, Work};
 pub use clock::HybridClock;
 #[cfg(feature = "std")]
 pub use driver::Driver;

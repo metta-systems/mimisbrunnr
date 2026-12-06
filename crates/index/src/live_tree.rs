@@ -94,6 +94,11 @@ impl<K: RegionKey + Clone> LiveTree<K> {
         self.node.as_ref().map(LoadedNode::region)
     }
 
+    /// Blocks the region holds so far: its header and every run appended.
+    pub fn region_blocks(&self) -> u64 {
+        self.region().map_or(0, |region| u64::from(region.next_block()))
+    }
+
     /// The device the region is read through, once read or written.
     pub fn device(&self) -> Option<&Arc<dyn BlockDevice>> {
         self.device.as_ref()

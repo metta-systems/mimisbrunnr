@@ -36,10 +36,6 @@ Independent of each other unless an order is given.
 
 - **Encodings** (FORMAT-DESIGN§1.6): [SUBSCRIPTION7](subscriptions-implementation-plan.md) (after ENGINE7).
 
-### 3. Live tree machinery
-
-1. [ENGINE13](engine-implementation-plan.md) — step-driven engine.
-
 ### 4. Copy-on-write allocation
 
 1. [ENGINE3](engine-implementation-plan.md) — COW commit; then [ALLOCATION10](allocation-implementation-plan.md) — derived live sectors; then [JOURNAL12](journal-implementation-plan.md) — root in the journal; then [ENGINE12](engine-implementation-plan.md) — superblock and root list; then [POOL1](pool-implementation-plan.md) — one disk-descriptor tree, [POOL3](pool-implementation-plan.md) — pool state record, [ENGINE11](engine-implementation-plan.md) — typed chunking defaults in pool state, and [POOL7](pool-implementation-plan.md) — pool assembled from its devices, no `pool.toml` (after POOL1); then [POOL12](pool-implementation-plan.md) — disk ids from the counter, journal found by superblock, and [TOOLING13](tooling-implementation-plan.md) — engine tests on an in-memory device; then [POOL8](pool-implementation-plan.md) — administrative changes commit by checkpoint.

@@ -40,6 +40,10 @@ use crate::{
 /// The first `TermId` the counter hands out; tags keep their `TagId`s below it.
 pub const FIRST_ALLOCATED_TERM_ID: u64 = 1 << 32;
 
+/// The term table key holding the counter (`next_term_id`) the table was flushed with,
+/// 8 bytes little-endian (INDEX-DESIGN§1.2): never a term id.
+pub const TERM_COUNTER_KEY: u64 = u64::MAX;
+
 /// Term kinds (INDEX-DESIGN§1.2).
 pub const TERM_KIND_TAG: u8 = 0;
 pub const TERM_KIND_ATTR: u8 = 1;
@@ -413,6 +417,11 @@ impl TermIndex {
         [self.dictionary_tree.pin(), self.table_tree.pin()]
     }
 
+    /// Blocks the dictionary and term table regions hold so far.
+    pub fn region_blocks(&self) -> u64 {
+        self.dictionary_tree.region_blocks() + self.table_tree.region_blocks()
+    }
+
     /// Runs in the dictionary's region, once read or written.
     pub fn dictionary_run_count(&self) -> Option<usize> {
         self.dictionary_tree.region().map(Region::run_count)
@@ -497,7 +506,8 @@ impl TermIndex {
     /// Number of attribute and relation terms.
     // shortcut: reads the whole term table; a count kept with the root would not.
     pub fn term_count(&self) -> Result<usize, IndexError> {
-        Ok(self.table_tree.read_all()?.len() + self.table.len() + self.relations.len())
+        let stored = self.table_tree.read_all()?.iter().filter(|(term_id, _)| *term_id != TERM_COUNTER_KEY).count();
+        Ok(stored + self.table.len() + self.relations.len())
     }
 
     /// The `TermId` of the relation `(predicate, target)`, if interned.
@@ -1249,8 +1259,14 @@ impl TermIndex {
             Ok::<_, IndexError>(all.into_iter().collect())
         })?;
 
-        let (table, relations) = (&self.table, &self.relations);
+        // The table carries the counter it was written with: a flush apart from a
+        // checkpoint holds ids the committed root's counter does not cover yet.
+        self.table_tree.touch(TERM_COUNTER_KEY);
+        let (table, relations, next_term_id) = (&self.table, &self.relations, self.next_term_id);
         let record = |term_id: &u64| -> Result<Option<Vec<u8>>, IndexError> {
+            if *term_id == TERM_COUNTER_KEY {
+                return Ok(Some(next_term_id.to_le_bytes().to_vec()));
+            }
             match (table.get(term_id), relations.get(term_id)) {
                 (Some(term), _) => encode_term_record(term).map(Some),
                 (None, Some(term)) => Ok(Some(encode_relation_record(term))),
@@ -1259,7 +1275,7 @@ impl TermIndex {
         };
         self.table_tree.flush(device, table_offset, region_params(BtreeKind::TermTable), record, |tree| {
             let mut all: BTreeMap<u64, Vec<u8>> = tree.read_all()?.into_iter().map(|(key, value)| (key, value.to_vec())).collect();
-            for term_id in table.keys().chain(relations.keys()) {
+            for term_id in table.keys().chain(relations.keys()).chain([&TERM_COUNTER_KEY]) {
                 if let Some(bytes) = record(term_id)? {
                     all.insert(*term_id, bytes);
                 }
@@ -1273,7 +1289,8 @@ impl TermIndex {
     }
 
     /// Open what [`Self::flush_to_regions`] wrote on `device`, through which its entries
-    /// are read, and restore the counter to `next_term_id`. Never-written regions are
+    /// are read, and restore the counter: the higher of `next_term_id` (the committed
+    /// root's) and the one the table was last flushed with. Never-written regions are
     /// empty. Only the term table's keys from the counter up are read, which must be none.
     pub fn load_from_regions(
         device: &Arc<dyn BlockDevice>,
@@ -1288,7 +1305,12 @@ impl TermIndex {
             return Ok(index);
         }
         let table = Region::open(device, table_offset, BtreeKind::TermTable)?;
-        if let Some((term_id, _)) = table.range::<_, u64>(device, &index.next_term_id, &u64::MAX)?.first() {
+        if let Some((_, bytes)) = table.range::<_, u64>(device, &TERM_COUNTER_KEY, &TERM_COUNTER_KEY)?.first() {
+            let bytes = bytes.as_bytes();
+            let flushed: [u8; 8] = bytes.try_into().map_err(|_| IndexError::BufferTooSmall { need: 8, have: bytes.len() })?;
+            index.next_term_id = index.next_term_id.max(u64::from_le_bytes(flushed));
+        }
+        if let Some((term_id, _)) = table.range::<_, u64>(device, &index.next_term_id, &(TERM_COUNTER_KEY - 1))?.first() {
             return Err(IndexError::TermIdAboveCounter { term_id: *term_id, next_term_id: index.next_term_id });
         }
         // A term's containers are read when its members are, and checked against its
@@ -1923,13 +1945,17 @@ mod tests {
     }
 
     #[test]
-    fn a_term_at_or_above_the_restored_counter_is_corruption() {
+    fn a_flush_ahead_of_the_committed_counter_restores_the_flushed_one() {
         let dir = TempDir::new().unwrap();
         let device = device(&dir);
         let mut index = TermIndex::new();
-        set(&mut index, KEY, Value::Int(1), 1);
+        let first = set(&mut index, KEY, Value::Int(1), 1);
         index.flush_to_regions(&device, 0, TABLE_OFFSET, area()).unwrap();
-        assert!(matches!(load(&device, FIRST_ALLOCATED_TERM_ID), Err(IndexError::TermIdAboveCounter { .. })));
+        // The committed root still names the counter from before the flush.
+        let mut back = load(&device, FIRST_ALLOCATED_TERM_ID).unwrap();
+        assert_eq!(back.next_term_id(), index.next_term_id());
+        assert_eq!(back.term_count().unwrap(), 1, "the counter entry is no term");
+        assert_ne!(back.intern(KEY, &Value::Int(2)).unwrap(), first, "a new value never takes a flushed id");
     }
 
     #[test]

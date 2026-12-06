@@ -175,6 +175,11 @@ impl ForwardIndex {
         self.tree.pin()
     }
 
+    /// Blocks the directory's region holds so far (overflow chains apart).
+    pub fn region_blocks(&self) -> u64 {
+        self.tree.region_blocks()
+    }
+
     /// Runs in the directory's region, once read or written.
     pub fn run_count(&self) -> Option<usize> {
         self.tree.region().map(Region::run_count)

@@ -3087,6 +3087,77 @@ fn deleting_a_whole_deletes_its_parts_each_journaled_and_replay_repeats_them() {
 }
 
 // ----------------------------------------------------------------------
+// The step-driven engine (JOURNAL-DESIGN§1.4, §1.5)
+// ----------------------------------------------------------------------
+
+#[test]
+fn step_alone_runs_node_flushes_in_the_background_band_and_checkpoints_when_due() {
+    use mimisbrunnr_engine::{CheckpointReason, IndexNode, ReclaimBand, Work};
+    let tmp = TempDir::new().unwrap();
+    let (cfg, cfg_path) = small_pool(&tmp);
+    let mut de = DiskEngine::create(cfg, cfg_path).unwrap();
+    let year = de.engine.register_tag("year");
+    let oid = de.create_object(SYNC).unwrap();
+    de.checkpoint().unwrap();
+    let now = |de: &DiskEngine| de.engine.clock.latest().physical_ns;
+    assert!(de.step(now(&de), 8).unwrap().is_empty(), "nothing is due after a checkpoint");
+
+    // Many values: the term dictionary carries the most pin pressure.
+    let mut value = 0;
+    while ReclaimBand::of(de.wal.fill_percent()) < ReclaimBand::Background {
+        de.set_attr(oid, year, Value::Int(value), SYNC).unwrap();
+        value += 1;
+        assert!(value < 100_000, "the journal never filled");
+    }
+    let due = de.due(now(&de));
+    assert_eq!((due.node_flushes.first(), due.checkpoint), (Some(&IndexNode::Terms), None), "{due:?}");
+    let checkpoint_lsn = de.wal.last_checkpoint_lsn();
+    assert_eq!(de.step(now(&de), 1).unwrap(), [Work::NodeFlush(IndexNode::Terms)]);
+    assert!(!de.engine.node_pin(IndexNode::Terms).is_active(), "the flush cleared its pin");
+    assert_eq!(de.wal.last_checkpoint_lsn(), checkpoint_lsn, "a node flush is no checkpoint");
+
+    let later = now(&de) + mimisbrunnr_engine::CHECKPOINT_AFTER.as_nanos() as i64;
+    let ran = de.step(later, usize::MAX).unwrap();
+    assert_eq!(ran.last(), Some(&Work::Checkpoint(CheckpointReason::Elapsed)), "{ran:?}");
+    assert!(de.wal.last_checkpoint_lsn() > checkpoint_lsn);
+    assert!(de.step(later, usize::MAX).unwrap().is_empty());
+}
+
+#[test]
+fn a_reopen_after_node_flushes_without_a_checkpoint_replays_to_the_same_state_and_keeps_term_ids_apart() {
+    use mimisbrunnr_engine::IndexNode;
+    let tmp = TempDir::new().unwrap();
+    let (cfg, cfg_path) = small_pool(&tmp);
+    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let (year, flagged) = (de.engine.register_tag("year"), de.engine.register_tag("flagged"));
+    let objects: Vec<ObjectId> = (0..4).map(|_| de.create_object(SYNC).unwrap()).collect();
+    de.checkpoint().unwrap();
+    for (index, oid) in objects.iter().enumerate() {
+        de.set_attr(*oid, year, Value::Int(2000 + index as i64), SYNC).unwrap();
+    }
+    // The dictionary and forward index hold ids past the committed root's counter.
+    de.flush_node(IndexNode::Terms).unwrap();
+    de.flush_node(IndexNode::Forward).unwrap();
+    de.add_tag(objects[0], flagged, SYNC).unwrap();
+    de.set_attr(objects[1], year, Value::Int(1999), SYNC).unwrap();
+    let state = |engine: &Engine| {
+        let years: Vec<Vec<Value>> = objects.iter().map(|oid| text_values(engine, year, *oid)).collect();
+        (years, engine.query_full(&Query::has_tag(flagged)).unwrap())
+    };
+    let live = state(&de.engine);
+    let ids_before: Vec<u64> = (1999..2004).map(|year_value| de.engine.terms.id_of(year, &Value::Int(year_value)).unwrap()).collect();
+    drop(de);
+
+    let mut de = DiskEngine::open(&cfg_path).unwrap();
+    assert_eq!(state(&de.engine), live, "replay over the flushed runs reproduces the state");
+    let ids_after: Vec<u64> = (1999..2004).map(|year_value| de.engine.terms.id_of(year, &Value::Int(year_value)).unwrap()).collect();
+    assert_eq!(ids_after, ids_before, "every value keeps its id");
+    de.set_attr(objects[2], year, Value::Int(3000), SYNC).unwrap();
+    let fresh = de.engine.terms.id_of(year, &Value::Int(3000)).unwrap();
+    assert!(!ids_before.contains(&fresh), "a new value never takes a flushed id");
+}
+
+// ----------------------------------------------------------------------
 // The query algebra (SPECIFICATION-DESIGN§2.3)
 // ----------------------------------------------------------------------
 

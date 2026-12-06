@@ -212,7 +212,7 @@ use mimisbrunnr_watch::{Retention, SubscriptionEngine};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Engine, EngineError, OpKind, OpLog,
+    Engine, EngineError, IndexNode, OpKind, OpLog,
     engine::BlobWriteResult,
     wal_proj::{project_op, replay_wal_op},
 };
@@ -268,6 +268,8 @@ pub struct DiskEngine {
     read_only: bool,
     /// Wakes the embedder's driver when the journal enters the aggressive band.
     pub(crate) pressure_hook: Option<Box<dyn Fn() + Send + Sync>>,
+    /// Tree bytes node flushes wrote since the last checkpoint (JOURNAL-DESIGN§1.5).
+    pub(crate) flushed_bytes_since_checkpoint: u64,
 }
 
 // ---------- Index-zone CBOR blob shape ----------
@@ -357,6 +359,7 @@ impl DiskEngine {
             config_path,
             read_only: false,
             pressure_hook: None,
+            flushed_bytes_since_checkpoint: 0,
         };
         // 8. Every pool starts with the core ontology (ONTOLOGY-DESIGN "Modules").
         disk_engine.install_compiled_module(mimisbrunnr_ontology::core_module()?, CORE_INSTALLER, Durability::Sync)?;
@@ -419,6 +422,7 @@ impl DiskEngine {
             config_path: config_path.to_path_buf(),
             read_only: false,
             pressure_hook: None,
+            flushed_bytes_since_checkpoint: 0,
         };
 
         // 2. Replay WAL entries past the last applied LSN.
@@ -507,6 +511,7 @@ impl DiskEngine {
             config_path: config_path.to_path_buf(),
             read_only: true,
             pressure_hook: None,
+            flushed_bytes_since_checkpoint: 0,
         };
 
         // Replay WAL entries past last_applied_lsn — purely in-memory; the
@@ -524,6 +529,58 @@ impl DiskEngine {
     // -------------------------------------------------------------------
     // Persistence: index zone (CBOR blob) and atomic root commit.
     // -------------------------------------------------------------------
+
+    /// Append `node`'s pending changes to its region at the offset the active root names.
+    fn write_node(&mut self, node: IndexNode) -> Result<(), EngineError> {
+        let zone_offset = self.superblock.index_zone.offset;
+        let active = *self.superblock.active_root_pointer();
+        let addressing = primary_addressing(&self.superblock);
+        let shared: Arc<dyn BlockDevice> = Arc::clone(&self.primary_device) as _;
+        match node {
+            IndexNode::Chunks => {
+                self.engine.chunk_index.flush_to_region(&shared, block_ref_offset(active.chunk_index_root, addressing)?)?;
+            }
+            IndexNode::Terms => {
+                self.engine.terms.flush_to_regions(
+                    &shared,
+                    block_ref_offset(active.term_dictionary_root, addressing)?,
+                    block_ref_offset(active.term_table_root, addressing)?,
+                    postings_area(addressing, zone_offset, &active)?,
+                )?;
+            }
+            IndexNode::Forward => {
+                self.engine.forward_index.flush_to_region(
+                    &shared,
+                    addressing,
+                    block_ref_offset(active.forward_index_root, addressing)?,
+                    zone_offset + FORWARD_OVERFLOW_AREA_OFFSET,
+                    FORWARD_OVERFLOW_AREA_REGIONS,
+                )?;
+            }
+            IndexNode::Sequences => {
+                self.engine.sequences.flush_to_region(&shared, block_ref_offset(active.sequences_root, addressing)?)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Flush `node` apart from a checkpoint (JOURNAL-DESIGN§1.4): its journaled changes are
+    /// made durable first, then appended as a run to its region, and its pin clears. A
+    /// reopen before the next checkpoint loads the run and replays the journal over it;
+    /// the term table carries the counter it was written with. Returns the bytes written.
+    pub fn flush_node(&mut self, node: IndexNode) -> Result<u64, EngineError> {
+        if self.read_only {
+            return Err(EngineError::ReadOnly);
+        }
+        self.commit()?;
+        let before = self.engine.node_blocks(node);
+        self.write_node(node)?;
+        self.wal.set_pins(self.engine.journal_pins());
+        // shortcut: counts the node's own regions; postings and overflow chains apart.
+        let written = (self.engine.node_blocks(node).saturating_sub(before)) * 4096;
+        self.flushed_bytes_since_checkpoint += written;
+        Ok(written)
+    }
 
     /// Save the engine's index state to the index zone:
     ///
@@ -559,35 +616,11 @@ impl DiskEngine {
         //    commits; ENGINE3 will rotate them per commit.
         let active = *self.superblock.active_root_pointer();
         let addressing = primary_addressing(&self.superblock);
+        for node in IndexNode::ALL {
+            self.write_node(node)?;
+        }
         let dev = self.primary_device.as_ref();
         let shared: Arc<dyn BlockDevice> = Arc::clone(&self.primary_device) as _;
-        self.engine
-            .chunk_index
-            .flush_to_region(&shared, block_ref_offset(active.chunk_index_root, addressing)?)
-            .map_err(EngineError::from)?;
-        self.engine
-            .terms
-            .flush_to_regions(
-                &shared,
-                block_ref_offset(active.term_dictionary_root, addressing)?,
-                block_ref_offset(active.term_table_root, addressing)?,
-                postings_area(addressing, zone_offset, &active)?,
-            )
-            .map_err(EngineError::from)?;
-        self.engine
-            .forward_index
-            .flush_to_region(
-                &shared,
-                addressing,
-                block_ref_offset(active.forward_index_root, addressing)?,
-                zone_offset + FORWARD_OVERFLOW_AREA_OFFSET,
-                FORWARD_OVERFLOW_AREA_REGIONS,
-            )
-            .map_err(EngineError::from)?;
-        self.engine
-            .sequences
-            .flush_to_region(&shared, block_ref_offset(active.sequences_root, addressing)?)
-            .map_err(EngineError::from)?;
         // Records change only with creation, content and state; tagging leaves them clean.
         if self.engine.object_table.is_dirty() {
             self.engine
@@ -784,6 +817,7 @@ impl DiskEngine {
         self.commit()?;
         // 1. Save index state; the flushed trees' pins clear.
         self.save_index_state()?;
+        self.flushed_bytes_since_checkpoint = 0;
         self.wal.set_pins(self.engine.journal_pins());
 
         // 2. Build a fresh root pointer carrying the LSN we're about to
