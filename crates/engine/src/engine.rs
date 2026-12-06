@@ -328,7 +328,7 @@ impl Engine {
                 let holds = match label {
                     SystemLabel::Object => record.state().is_ok_and(|state| state == ObjectState::Active),
                     SystemLabel::PresenceRemote => record.remote().is_some(),
-                    // TODO(BLOB1): streams; nothing is open while writes are whole.
+                    // TODO(BLOB9): streams; nothing is open while writes are whole.
                     SystemLabel::Writing => false,
                 };
                 if holds {
@@ -1370,7 +1370,7 @@ impl Engine {
     /// Note (SPECIFICATION-DESIGN§11.3): for arbitrary boolean queries the engine layer is
     /// expected to call `SubscriptionEngine::set_membership` after every
     /// mutation that could change a sub's matched set. The engine leaves this as
-    /// a TODO — only `HasTag` / `IsA` clauses get correct live updates.
+    /// a TODO — only `HasTag` clauses get correct live updates.
     /// TODO(SUBSCRIPTION3): re-evaluate boolean queries on every mutation.
     pub fn subscribe(
         &mut self,

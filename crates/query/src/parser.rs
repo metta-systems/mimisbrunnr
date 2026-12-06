@@ -9,8 +9,10 @@
 //! ```text
 //!   query    = atom
 //!   atom     = "(" op args ")"                     ; combinator / op
-//!            | "(" "tag" name ")"                  ; HasTag
-//!            | "(" "isa" name ")"                  ; IsA
+//!            | "(" "tag" name ")"                  ; HasTag, direct or derived
+//!            | "(" "isa" name ")"                  ; the same as "tag"
+//!            | "(" "tag-direct" name ")"           ; HasTag { direct: true }
+//!            | "(" "key" name ")"                  ; HasKey
 //!            | "(" "attr" name op-cmp value ")"    ; HasAttr
 //!            | "(" "related" name oid ")"          ; Related
 //!   op       = "and" | "or" | "not"
@@ -78,14 +80,14 @@ where
     F: Fn(TagId) -> String,
 {
     match query {
-        Query::HasTag(t) => {
-            out.push_str("(tag ");
-            out.push_str(&name_lookup(*t));
+        Query::HasTag { tag, direct } => {
+            out.push_str(if *direct { "(tag-direct " } else { "(tag " });
+            out.push_str(&name_lookup(*tag));
             out.push(')');
         }
-        Query::IsA(t) => {
-            out.push_str("(isa ");
-            out.push_str(&name_lookup(*t));
+        Query::HasKey(key) => {
+            out.push_str("(key ");
+            out.push_str(&name_lookup(*key));
             out.push(')');
         }
         Query::HasAttr { key, op, value } => {
@@ -352,14 +354,10 @@ where
     };
 
     let result = match head.as_str() {
-        "tag" => {
-            let tag = parse_name_as_tag(cursor, resolver)?;
-            Query::HasTag(tag)
-        }
-        "isa" => {
-            let tag = parse_name_as_tag(cursor, resolver)?;
-            Query::IsA(tag)
-        }
+        // `isa` reads as `tag`: postings hold every member a rule derives.
+        "tag" | "isa" => Query::has_tag(parse_name_as_tag(cursor, resolver)?),
+        "tag-direct" => Query::HasTag { tag: parse_name_as_tag(cursor, resolver)?, direct: true },
+        "key" => Query::HasKey(parse_name_as_tag(cursor, resolver)?),
         "attr" => {
             let key = parse_name_as_tag(cursor, resolver)?;
             let op_word = expect_word(cursor)?;
@@ -518,7 +516,7 @@ mod tests {
     #[test]
     fn parse_has_tag() {
         let q = QueryParser::parse("(tag a)", resolver).unwrap();
-        assert_eq!(q, Query::HasTag(TagId::new(1)));
+        assert_eq!(q, Query::has_tag(TagId::new(1)));
     }
 
     #[test]
@@ -527,8 +525,8 @@ mod tests {
         assert_eq!(
             q,
             Query::And(vec![
-                Query::HasTag(TagId::new(1)),
-                Query::HasTag(TagId::new(2))
+                Query::has_tag(TagId::new(1)),
+                Query::has_tag(TagId::new(2))
             ])
         );
     }
@@ -570,7 +568,9 @@ mod tests {
     #[test]
     fn parse_isa() {
         let q = QueryParser::parse("(isa vehicle)", resolver).unwrap();
-        assert_eq!(q, Query::IsA(TagId::new(20)));
+        assert_eq!(q, Query::has_tag(TagId::new(20)));
+        let direct = QueryParser::parse("(and (tag-direct vehicle) (key a))", resolver).unwrap();
+        assert_eq!(direct, Query::And(vec![Query::HasTag { tag: TagId::new(20), direct: true }, Query::HasKey(TagId::new(1))]));
     }
 
     #[test]
@@ -602,7 +602,7 @@ mod tests {
     #[test]
     fn parse_at_id_bypasses_resolver() {
         let q = QueryParser::parse("(tag @42)", resolver).unwrap();
-        assert_eq!(q, Query::HasTag(TagId::new(42)));
+        assert_eq!(q, Query::has_tag(TagId::new(42)));
     }
 
     #[test]

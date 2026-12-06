@@ -24,7 +24,7 @@ use {
     log::trace,
     mimisbrunnr_index::{ForwardIndex, TermIndex},
     mimisbrunnr_ontology::OntologyState,
-    mimisbrunnr_types::{CmpOp, ObjectId, Query, TagId, Value},
+    mimisbrunnr_types::{CmpOp, ObjectId, Query, SystemLabel, TagId, TagSemantics, Value},
     roaring::{RoaringBitmap, RoaringTreemap},
 };
 
@@ -109,12 +109,12 @@ impl LiveWindows {
 
 /// The query evaluator. Borrows the indexes and the ontology state.
 pub struct QueryExecutor<'a> {
-    /// Term dictionary and postings — tag terms serve `HasTag`, `IsA` and the
-    /// universe; attribute terms serve `HasAttr`.
+    /// Term dictionary and postings — tag terms serve `HasTag` and the universe; attribute
+    /// terms serve `HasKey` and `HasAttr`.
     pub terms: &'a TermIndex,
-    /// Forward index — used by forward `follow` and `Ne` scans.
+    /// Forward index — used by `HasTag { direct: true }`, forward `follow` and `Ne` scans.
     pub forward_index: &'a ForwardIndex,
-    /// Ontology state — used by `IsA` to find the tags implying a tag.
+    /// Ontology state — names the `_object` universe and the keys.
     pub ontology: &'a OntologyState,
     live: LiveWindows,
 }
@@ -148,7 +148,18 @@ impl<'a> QueryExecutor<'a> {
 
     fn compile(&self, query: &Query) -> Result<Plan<'a>, QueryError> {
         Ok(match query {
-            Query::HasTag(tag) => Plan::Postings(self.terms.tag_objects(*tag)?.into_iter().collect()),
+            Query::HasTag { tag, direct: false } => Plan::Postings(self.terms.tag_objects(*tag)?.into_iter().collect()),
+            // The postings hold derived members too; the forward entries say who carries it.
+            Query::HasTag { tag, direct: true } => {
+                let mut direct = RoaringTreemap::new();
+                for raw in &self.terms.tag_members(*tag)? {
+                    if self.forward_index.entry(ObjectId::from_u64(raw))?.is_some_and(|entry| entry.tags.contains(tag)) {
+                        direct.insert(raw);
+                    }
+                }
+                Plan::Owned(direct)
+            }
+            Query::HasKey(key) => Plan::Postings(self.terms.range_postings(*key, Bound::Unbounded, Bound::Unbounded)?),
             Query::HasAttr { key, op, value } => self.compile_attr(*key, *op, value)?,
             Query::Under { key, path } => Plan::Postings(self.terms.under_postings(*key, path)?),
             // The subjects with an edge to `target`: the relation term's postings.
@@ -159,13 +170,6 @@ impl<'a> QueryExecutor<'a> {
             Query::And(queries) => Plan::And(queries.iter().map(|query| self.compile(query)).collect::<Result<_, _>>()?),
             Query::Or(queries) => Plan::Or(queries.iter().map(|query| self.compile(query)).collect::<Result<_, _>>()?),
             Query::Not(inner) => Plan::Not { universe: Box::new(self.universe()?), inner: Box::new(self.compile(inner)?) },
-            Query::IsA(tag) => {
-                let mut postings = Vec::new();
-                for store_tag in self.terms.tags()?.into_iter().filter(|store_tag| self.ontology.materialise(&[*store_tag]).contains(tag)) {
-                    postings.extend(self.terms.tag_objects(store_tag)?);
-                }
-                Plan::Postings(postings)
-            }
         })
     }
 
@@ -199,8 +203,14 @@ impl<'a> QueryExecutor<'a> {
         })
     }
 
-    /// Every tag term's postings.
+    /// The live objects: `_object`'s postings (SPECIFICATION-DESIGN§2.3). An ontology built
+    /// without the core, which every pool has, takes every tag term's postings.
     fn universe(&self) -> Result<Plan<'a>, QueryError> {
+        if let Some(&object_label) = self.ontology.names.get(SystemLabel::Object.name())
+            && matches!(self.ontology.tags.get(&object_label).map(|def| &def.semantics), Some(TagSemantics::System(SystemLabel::Object)))
+        {
+            return Ok(Plan::Postings(self.terms.tag_objects(object_label)?.into_iter().collect()));
+        }
         let mut postings = Vec::new();
         for tag in self.terms.tags()? {
             postings.extend(self.terms.tag_objects(tag)?);
@@ -402,7 +412,7 @@ mod tests {
         f.tag.add_member(t(2), oid(3));
         f.tag.add_member(t(2), oid(4));
 
-        let r = f.exec().evaluate(&Query::HasTag(t(1))).unwrap();
+        let r = f.exec().evaluate(&Query::has_tag(t(1))).unwrap();
         assert_eq!(bm_to_vec(&r), vec![1, 2, 3]);
     }
 
@@ -416,7 +426,7 @@ mod tests {
         f.tag.add_member(t(2), oid(3));
         f.tag.add_member(t(2), oid(4));
 
-        let q = Query::And(vec![Query::HasTag(t(1)), Query::HasTag(t(2))]);
+        let q = Query::And(vec![Query::has_tag(t(1)), Query::has_tag(t(2))]);
         let r = f.exec().evaluate(&q).unwrap();
         assert_eq!(bm_to_vec(&r), vec![2, 3]);
     }
@@ -431,7 +441,7 @@ mod tests {
         f.tag.add_member(t(2), oid(3));
         f.tag.add_member(t(2), oid(4));
 
-        let q = Query::Or(vec![Query::HasTag(t(1)), Query::HasTag(t(2))]);
+        let q = Query::Or(vec![Query::has_tag(t(1)), Query::has_tag(t(2))]);
         let r = f.exec().evaluate(&q).unwrap();
         assert_eq!(bm_to_vec(&r), vec![1, 2, 3, 4]);
     }
@@ -447,7 +457,7 @@ mod tests {
         f.tag.add_member(t(1), oid(3));
 
         // Universe = {1,2,3,4} ; Not(HasTag(1)) = {4}
-        let q = Query::Not(Box::new(Query::HasTag(t(1))));
+        let q = Query::Not(Box::new(Query::has_tag(t(1))));
         let r = f.exec().evaluate(&q).unwrap();
         assert_eq!(bm_to_vec(&r), vec![4]);
     }
@@ -455,7 +465,7 @@ mod tests {
     #[test]
     fn not_on_empty_universe_yields_empty() {
         let f = Fixture::new();
-        let q = Query::Not(Box::new(Query::HasTag(t(99))));
+        let q = Query::Not(Box::new(Query::has_tag(t(99))));
         let r = f.exec().evaluate(&q).unwrap();
         assert!(r.is_empty());
     }
@@ -554,20 +564,32 @@ mod tests {
     }
 
     #[test]
-    fn isa_resolves_descendants() {
+    fn has_tag_reads_derived_members_and_direct_only_the_forward_entries() {
         let mut f = Fixture::new();
         // ontology: car implies vehicle.
         install_chain(&mut f.ont, &["car", "vehicle"], &[("car", "vehicle")]);
         let car = f.ont.names["car"];
         let vehicle = f.ont.names["vehicle"];
 
-        // obj1 directly tagged car; obj2 directly tagged vehicle.
+        // obj1 directly tagged car, so posted under vehicle too; obj2 directly tagged vehicle.
         f.tag.add_member(car, oid(1));
+        f.tag.add_member(vehicle, oid(1));
+        f.fwd.add_tag(oid(1), car, 0).unwrap();
         f.tag.add_member(vehicle, oid(2));
+        f.fwd.add_tag(oid(2), vehicle, 0).unwrap();
 
-        // IsA(vehicle) => {1, 2} — obj1 is_a vehicle via car, obj2 directly.
-        let r = f.exec().evaluate(&Query::IsA(vehicle)).unwrap();
-        assert_eq!(bm_to_vec(&r), vec![1, 2]);
+        assert_eq!(bm_to_vec(&f.exec().evaluate(&Query::has_tag(vehicle)).unwrap()), vec![1, 2]);
+        let direct = Query::HasTag { tag: vehicle, direct: true };
+        assert_eq!(bm_to_vec(&f.exec().evaluate(&direct).unwrap()), vec![2], "obj1 only derives vehicle");
+    }
+
+    #[test]
+    fn has_key_matches_any_value_of_the_key() {
+        let mut f = Fixture::new();
+        f.set(t(1), Value::Int(1), 1);
+        f.set(t(1), Value::Int(2), 2);
+        f.set(t(2), Value::Int(1), 3);
+        assert_eq!(bm_to_vec(&f.exec().evaluate(&Query::HasKey(t(1))).unwrap()), vec![1, 2]);
     }
 
     #[test]
@@ -610,7 +632,7 @@ mod tests {
         let mut f = Fixture::new();
         f.tag.add_member(t(1), oid(10));
         f.tag.add_member(t(1), oid(20));
-        let ids = f.exec().evaluate_full(&Query::HasTag(t(1))).unwrap();
+        let ids = f.exec().evaluate_full(&Query::has_tag(t(1))).unwrap();
         let mut locals: Vec<u64> = ids.iter().map(|o| o.local_seq()).collect();
         locals.sort();
         assert_eq!(locals, vec![10, 20]);
@@ -637,14 +659,14 @@ mod tests {
         f.tag.add_member(discontinued, oid(7));
 
         let q = Query::And(vec![
-            Query::HasTag(electronics),
-            Query::HasTag(portable),
+            Query::has_tag(electronics),
+            Query::has_tag(portable),
             Query::HasAttr {
                 key: year,
                 op: CmpOp::Eq,
                 value: Value::Int(2024),
             },
-            Query::Not(Box::new(Query::HasTag(discontinued))),
+            Query::Not(Box::new(Query::has_tag(discontinued))),
         ]);
         let r = f.exec().evaluate(&q).unwrap();
         assert_eq!(bm_to_vec(&r), vec![5, 8]);
@@ -665,9 +687,9 @@ mod tests {
         f.tag.add_member(t(2), far[1]);
         f.tag.add_member(t(2), far[3]);
         f.tag.add_member(t(2), ObjectId::from_parts(1, 7));
-        let both = f.exec().evaluate_full(&Query::And(vec![Query::HasTag(t(1)), Query::HasTag(t(2))])).unwrap();
+        let both = f.exec().evaluate_full(&Query::And(vec![Query::has_tag(t(1)), Query::has_tag(t(2))])).unwrap();
         assert_eq!(both, [far[1], far[3]]);
-        let not_two = f.exec().evaluate_full(&Query::And(vec![Query::HasTag(t(1)), Query::Not(Box::new(Query::HasTag(t(2))))])).unwrap();
+        let not_two = f.exec().evaluate_full(&Query::And(vec![Query::has_tag(t(1)), Query::Not(Box::new(Query::has_tag(t(2))))])).unwrap();
         assert_eq!(not_two, [far[0], far[2]]);
     }
 
@@ -679,7 +701,7 @@ mod tests {
             f.tag.add_member(t(2), oid(local * 3));
         }
         let exec = f.exec();
-        let result = exec.evaluate(&Query::And(vec![Query::HasTag(t(1)), Query::HasTag(t(2))])).unwrap();
+        let result = exec.evaluate(&Query::And(vec![Query::has_tag(t(1)), Query::has_tag(t(2))])).unwrap();
         // Multiples of 6 below 2 000 000.
         assert_eq!(result.len(), 333_334);
         assert!(exec.peak_windows() <= 2, "held {} windows at once", exec.peak_windows());

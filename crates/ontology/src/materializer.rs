@@ -26,8 +26,7 @@ impl<'a> Materializer<'a> {
         self.dag.closure(direct)
     }
 
-    /// `true` iff `tag` directly or transitively implies `ancestor`. Backs
-    /// `Query::IsA` evaluation.
+    /// `true` iff `tag` directly or transitively implies `ancestor`.
     pub fn is_a(&self, tag: TagId, ancestor: TagId) -> bool {
         self.dag.is_a(tag, ancestor)
     }

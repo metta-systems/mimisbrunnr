@@ -90,7 +90,7 @@ mod tests {
         let exec = QueryExecutor::new(&tag, &fwd, &ont);
 
         let explorer = FacetedExplorer::new(&exec);
-        let groups = explorer.explore(&Query::HasTag(t(1)), 10).unwrap();
+        let groups = explorer.explore(&Query::has_tag(t(1)), 10).unwrap();
 
         // Selection = {1,2,3,4,5}.
         // electronics ∩ sel = 5; portable ∩ sel = 2; favourite ∩ sel = 1.
@@ -117,7 +117,7 @@ mod tests {
         let exec = QueryExecutor::new(&tag, &fwd, &ont);
         let explorer = FacetedExplorer::new(&exec);
 
-        let groups = explorer.explore(&Query::HasTag(t(1)), 2).unwrap();
+        let groups = explorer.explore(&Query::has_tag(t(1)), 2).unwrap();
         assert_eq!(groups.len(), 2);
     }
 
@@ -128,7 +128,7 @@ mod tests {
         let ont = OntologyState::new();
         let exec = QueryExecutor::new(&tag, &fwd, &ont);
         let explorer = FacetedExplorer::new(&exec);
-        let groups = explorer.explore(&Query::HasTag(t(99)), 5).unwrap();
+        let groups = explorer.explore(&Query::has_tag(t(99)), 5).unwrap();
         assert!(groups.is_empty());
     }
 }

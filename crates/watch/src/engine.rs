@@ -67,7 +67,7 @@ fn hlc(ts_ns: i64) -> HybridTimestamp {
 
 /// Recursive tag extractor over a [`Query`] (SPECIFICATION-DESIGN§11.3 inverted index
 /// maintenance). Pulls every `TagId` that appears anywhere in the query
-/// tree — `HasTag`, `HasAttr.key`, `Related.predicate`, `IsA(t)`, plus all
+/// tree — `HasTag`, `HasKey`, `HasAttr.key`, `Related.predicate`, plus all
 /// children of `And` / `Or` / `Not`.
 pub fn extract_tags(query: &Query) -> Vec<TagId> {
     let mut out: BTreeSet<TagId> = BTreeSet::new();
@@ -77,10 +77,10 @@ pub fn extract_tags(query: &Query) -> Vec<TagId> {
 
 fn walk(query: &Query, out: &mut BTreeSet<TagId>) {
     match query {
-        Query::HasTag(t) | Query::IsA(t) => {
-            out.insert(*t);
+        Query::HasTag { tag, .. } => {
+            out.insert(*tag);
         }
-        Query::HasAttr { key, .. } | Query::Under { key, .. } => {
+        Query::HasKey(key) | Query::HasAttr { key, .. } | Query::Under { key, .. } => {
             out.insert(*key);
         }
         Query::Related { predicate, .. } => {
@@ -214,7 +214,7 @@ impl SubscriptionEngine {
     /// Refresh the inverted index against a new ontology snapshot
     /// (SPECIFICATION-DESIGN§11.8 ontology-aware subscriptions). Re-derives every
     /// subscription's tag set — picking up any newly-installed implications
-    /// for `IsA(t)` clauses.
+    /// for `HasTag { direct: false }` clauses.
     pub fn refresh_ontology_links(&mut self, ontology: &OntologyState) {
         self.tag_to_subs.clear();
         // Snapshot ids — we mutate `tag_to_subs` while iterating subs.
@@ -257,7 +257,7 @@ impl SubscriptionEngine {
         }
         let key = member_key(oid);
         let was_member = sub.cached_result.contains(key);
-        // For `HasTag(t)` (and queries like `IsA(t)` / `Related`
+        // For `HasTag(t)` (and queries like `Related`
         // where this single tag is sufficient), adding the tag transitions
         // the object into the matching set. For arbitrary boolean queries,
         // the engine layer is expected to call `set_membership` directly.
@@ -629,8 +629,9 @@ fn apply_retention(sub: &Subscription, queue: &mut VecDeque<WatchEvent>) {
 }
 
 /// Tags to index a subscription against, taking ontology closures into
-/// account for `IsA(t)` clauses (SPECIFICATION-DESIGN§11.8). For non-`IsA` clauses this
-/// is identical to [`extract_tags`].
+/// account for `HasTag { direct: false }` clauses (SPECIFICATION-DESIGN§11.8): a
+/// tag implying the clause's tag brings its members. Otherwise identical to
+/// [`extract_tags`].
 fn tags_for_indexing(query: &Query, ontology: &OntologyState) -> Vec<TagId> {
     let mut out: BTreeSet<TagId> = BTreeSet::new();
     walk_with_ontology(query, ontology, &mut out);
@@ -639,26 +640,20 @@ fn tags_for_indexing(query: &Query, ontology: &OntologyState) -> Vec<TagId> {
 
 fn walk_with_ontology(query: &Query, ontology: &OntologyState, out: &mut BTreeSet<TagId>) {
     match query {
-        Query::HasTag(t) => {
-            out.insert(*t);
+        Query::HasTag { tag, direct: true } => {
+            out.insert(*tag);
         }
-        Query::IsA(t) => {
-            // Closure includes `t` itself plus every tag whose implication
-            // chain ends at `t` ("car implies vehicle" → `IsA(vehicle)`
-            // matches both `car` and `vehicle`).
-            //
-            // `ImplicationDag::closure(&[t])` walks *outgoing* edges
-            // (descendants), but for `IsA(vehicle)` we want every tag that
-            // has `vehicle` as an ancestor — so we walk the implication
-            // table looking for tags that satisfy `is_a(other, t)`.
-            out.insert(*t);
+        Query::HasTag { tag, direct: false } => {
+            // `tag` itself plus every tag whose implication chain ends at it
+            // ("car implies vehicle": a `vehicle` clause watches `car` too).
+            out.insert(*tag);
             for other in ontology.dag.tags() {
-                if other != *t && ontology.dag.is_a(other, *t) {
+                if other != *tag && ontology.dag.is_a(other, *tag) {
                     out.insert(other);
                 }
             }
         }
-        Query::HasAttr { key, .. } | Query::Under { key, .. } => {
+        Query::HasKey(key) | Query::HasAttr { key, .. } | Query::Under { key, .. } => {
             out.insert(*key);
         }
         Query::Related { predicate, .. } => {
@@ -792,10 +787,10 @@ mod tests {
     #[test]
     fn extract_tags_complex_query() {
         let q = Query::And(vec![
-            Query::HasTag(t(1)),
+            Query::has_tag(t(1)),
             Query::Or(vec![
-                Query::HasTag(t(2)),
-                Query::Not(Box::new(Query::HasTag(t(3)))),
+                Query::has_tag(t(2)),
+                Query::Not(Box::new(Query::has_tag(t(3)))),
             ]),
         ]);
         assert_eq!(extract_tags(&q), vec![t(1), t(2), t(3)]);
@@ -804,7 +799,7 @@ mod tests {
     #[test]
     fn extract_tags_covers_all_variants() {
         let q = Query::And(vec![
-            Query::HasTag(t(10)),
+            Query::has_tag(t(10)),
             Query::HasAttr {
                 key: t(20),
                 op: mimisbrunnr_types::CmpOp::Eq,
@@ -814,7 +809,7 @@ mod tests {
                 predicate: t(30),
                 target: oid(99),
             },
-            Query::IsA(t(40)),
+            Query::HasKey(t(40)),
         ]);
         assert_eq!(extract_tags(&q), vec![t(10), t(20), t(30), t(40)]);
     }
@@ -824,7 +819,7 @@ mod tests {
         let mut e = fresh();
         let id = e.register(
             "all-a".into(),
-            Query::HasTag(t(1)),
+            Query::has_tag(t(1)),
             ChangeInterest::ALL,
             Retention::default(),
             RoaringTreemap::new(),
@@ -838,7 +833,7 @@ mod tests {
         let mut e = fresh();
         let id = e.register(
             "watch-a".into(),
-            Query::HasTag(t(1)),
+            Query::has_tag(t(1)),
             ChangeInterest::ALL,
             Retention::default(),
             RoaringTreemap::new(),
@@ -865,7 +860,7 @@ mod tests {
         initial.insert(member_key(oid(7)));
         let id = e.register(
             "watch-a".into(),
-            Query::HasTag(t(1)),
+            Query::has_tag(t(1)),
             ChangeInterest::ALL,
             Retention::default(),
             initial,
@@ -885,7 +880,7 @@ mod tests {
         initial.insert(member_key(oid(7)));
         let id = e.register(
             "entered-only".into(),
-            Query::HasTag(t(1)),
+            Query::has_tag(t(1)),
             ChangeInterest::ENTERED, // explicitly NOT EXITED / TAG_REMOVED
             Retention::default(),
             initial,
@@ -901,7 +896,7 @@ mod tests {
         let mut e = fresh();
         let id = e.register(
             "x".into(),
-            Query::HasTag(t(1)),
+            Query::has_tag(t(1)),
             ChangeInterest::ALL,
             Retention::default(),
             RoaringTreemap::new(),
@@ -918,7 +913,7 @@ mod tests {
         let mut e = fresh();
         let id = e.register(
             "x".into(),
-            Query::HasTag(t(1)),
+            Query::has_tag(t(1)),
             ChangeInterest::ALL,
             Retention::default(),
             RoaringTreemap::new(),
@@ -938,7 +933,7 @@ mod tests {
         let mut e = fresh();
         let id = e.register(
             "x".into(),
-            Query::HasTag(t(1)),
+            Query::has_tag(t(1)),
             ChangeInterest::ALL,
             Retention::default(),
             RoaringTreemap::new(),
@@ -963,7 +958,7 @@ mod tests {
         let mut e = fresh();
         let id = e.register(
             "x".into(),
-            Query::HasTag(t(1)),
+            Query::has_tag(t(1)),
             ChangeInterest::CREATED,
             Retention::default(),
             RoaringTreemap::new(),
@@ -982,7 +977,7 @@ mod tests {
         initial.insert(member_key(oid(1)));
         let id = e.register(
             "x".into(),
-            Query::HasTag(t(1)),
+            Query::has_tag(t(1)),
             ChangeInterest::CONTENT_CHANGED,
             Retention::default(),
             initial,
@@ -1008,7 +1003,7 @@ mod tests {
         initial.insert(member_key(oid(1)));
         let id = e.register(
             "x".into(),
-            Query::HasTag(t(1)),
+            Query::has_tag(t(1)),
             ChangeInterest::DELETED,
             Retention::default(),
             initial,
@@ -1027,7 +1022,7 @@ mod tests {
         let mut e = fresh();
         let id = e.register(
             "x".into(),
-            Query::HasTag(t(1)),
+            Query::has_tag(t(1)),
             ChangeInterest::ALL,
             Retention::default(),
             RoaringTreemap::new(),
@@ -1046,7 +1041,7 @@ mod tests {
         let mut e = fresh();
         let id = e.register(
             "x".into(),
-            Query::HasTag(t(1)),
+            Query::has_tag(t(1)),
             ChangeInterest::ALL,
             Retention::Bounded { max_events: 2 },
             RoaringTreemap::new(),
@@ -1068,7 +1063,7 @@ mod tests {
         bm.insert(3);
         let id = e.register(
             "persisted".into(),
-            Query::And(vec![Query::HasTag(t(1)), Query::HasTag(t(2))]),
+            Query::And(vec![Query::has_tag(t(1)), Query::has_tag(t(2))]),
             ChangeInterest::ALL,
             Retention::Bounded { max_events: 8 },
             bm,
@@ -1086,8 +1081,8 @@ mod tests {
     }
 
     #[test]
-    fn ontology_aware_indexes_via_isa_closure() {
-        // ontology: car implies vehicle; subscription on IsA(vehicle).
+    fn ontology_aware_indexes_via_the_tag_s_closure() {
+        // ontology: car implies vehicle; subscription on HasTag(vehicle).
         let mut state = OntologyState::new();
         let module = OntologyModule {
             id: "core".into(),
@@ -1105,7 +1100,7 @@ mod tests {
         let mut e = fresh();
         let id = e.register(
             "vehicles".into(),
-            Query::IsA(vehicle),
+            Query::has_tag(vehicle),
             ChangeInterest::ALL,
             Retention::default(),
             RoaringTreemap::new(),
@@ -1135,7 +1130,7 @@ mod tests {
         let mut e = fresh();
         let ids: Vec<SubscriptionId> = (0..1000u32)
             .map(|index| {
-                let query = Query::HasTag(t(index % 7 + 1));
+                let query = Query::has_tag(t(index % 7 + 1));
                 e.register(format!("sub-{index}"), query, ChangeInterest::ALL, Retention::Unlimited, RoaringTreemap::new(), 0)
             })
             .collect();
@@ -1172,7 +1167,7 @@ mod tests {
         bm1.insert(11);
         let id1 = e.register(
             "alpha".into(),
-            Query::And(vec![Query::HasTag(t(1)), Query::HasTag(t(2))]),
+            Query::And(vec![Query::has_tag(t(1)), Query::has_tag(t(2))]),
             ChangeInterest::ALL,
             Retention::Bounded { max_events: 8 },
             bm1,
@@ -1180,7 +1175,7 @@ mod tests {
         );
         let id2 = e.register(
             "beta".into(),
-            Query::HasTag(t(3)),
+            Query::has_tag(t(3)),
             ChangeInterest::TAG_ADDED,
             Retention::AtMostOnce,
             RoaringTreemap::new(),
@@ -1209,7 +1204,7 @@ mod tests {
         let mut e = fresh();
         let id = e.register(
             "solo".into(),
-            Query::HasTag(t(99)),
+            Query::has_tag(t(99)),
             ChangeInterest::ALL,
             Retention::default(),
             RoaringTreemap::new(),
@@ -1227,7 +1222,7 @@ mod tests {
         let mut first = fresh();
         first.register(
             "old".into(),
-            Query::HasTag(t(1)),
+            Query::has_tag(t(1)),
             ChangeInterest::ALL,
             Retention::default(),
             RoaringTreemap::new(),
@@ -1238,7 +1233,7 @@ mod tests {
         let mut second = fresh();
         let id = second.register(
             "fresh".into(),
-            Query::HasTag(t(99)),
+            Query::has_tag(t(99)),
             ChangeInterest::ALL,
             Retention::default(),
             RoaringTreemap::new(),
@@ -1258,7 +1253,7 @@ mod tests {
         for i in 1..=50u32 {
             e.register(
                 format!("sub-{i}"),
-                Query::HasTag(t(i)),
+                Query::has_tag(t(i)),
                 ChangeInterest::ALL,
                 Retention::default(),
                 RoaringTreemap::new(),
@@ -1289,7 +1284,7 @@ mod tests {
         let mut e = fresh();
         e.register(
             "a".into(),
-            Query::HasTag(t(1)),
+            Query::has_tag(t(1)),
             ChangeInterest::ALL,
             Retention::default(),
             RoaringTreemap::new(),
@@ -1297,7 +1292,7 @@ mod tests {
         );
         e.register(
             "b".into(),
-            Query::HasTag(t(2)),
+            Query::has_tag(t(2)),
             ChangeInterest::ALL,
             Retention::default(),
             RoaringTreemap::new(),
@@ -1309,7 +1304,7 @@ mod tests {
         assert_eq!(back.next_id, 2, "derived from max(ids)");
         let id3 = back.register(
             "c".into(),
-            Query::HasTag(t(3)),
+            Query::has_tag(t(3)),
             ChangeInterest::ALL,
             Retention::default(),
             RoaringTreemap::new(),
@@ -1326,7 +1321,7 @@ mod tests {
         let mut e = e;
         let first_id = e.register(
             "first".into(),
-            Query::HasTag(t(1)),
+            Query::has_tag(t(1)),
             ChangeInterest::ALL,
             Retention::default(),
             RoaringTreemap::new(),
@@ -1342,7 +1337,7 @@ mod tests {
         // A single subscription: one variable-length CBOR value.
         let id = e.register(
             "only".into(),
-            Query::HasTag(t(7)),
+            Query::has_tag(t(7)),
             ChangeInterest::ALL,
             Retention::default(),
             RoaringTreemap::new(),
@@ -1369,7 +1364,7 @@ mod tests {
         let mut e = fresh();
         e.register(
             "x".into(),
-            Query::HasTag(t(1)),
+            Query::has_tag(t(1)),
             ChangeInterest::ALL,
             Retention::default(),
             RoaringTreemap::new(),

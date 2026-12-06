@@ -682,7 +682,7 @@ mod tests {
         let cfg = small_pool(&tmp);
         let mut mgr = PoolManager::create(cfg).unwrap();
         let rule = PlacementRule::Pin {
-            query: mimisbrunnr_types::Query::HasTag(mimisbrunnr_types::TagId::new(7)),
+            query: mimisbrunnr_types::Query::has_tag(mimisbrunnr_types::TagId::new(7)),
             tier: StorageTier::Hot,
         };
         let id = mgr.add_placement_rule(rule.clone());

@@ -396,7 +396,7 @@ pub fn run_explore<W: Write>(
         &engine.engine.ontology,
     );
     let explorer = mimisbrunnr::query::FacetedExplorer::new(&executor);
-    let groups = explorer.explore(&Query::HasTag(tag_id), max_facets)?;
+    let groups = explorer.explore(&Query::has_tag(tag_id), max_facets)?;
     writeln!(out, "selection={tag_name} facets={}", groups.len())?;
     for g in &groups {
         let name = name_or_id(engine, g.tag);

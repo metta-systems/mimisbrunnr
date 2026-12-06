@@ -16,8 +16,9 @@ pub fn explain(query: &Query) -> String {
 fn render(query: &Query, depth: usize, out: &mut String) {
     indent(depth, out);
     match query {
-        Query::HasTag(t) => out.push_str(&format!("HasTag({})\n", t.raw())),
-        Query::IsA(t) => out.push_str(&format!("IsA({})\n", t.raw())),
+        Query::HasTag { tag, direct: false } => out.push_str(&format!("HasTag({})\n", tag.raw())),
+        Query::HasTag { tag, direct: true } => out.push_str(&format!("HasTag({}, direct)\n", tag.raw())),
+        Query::HasKey(key) => out.push_str(&format!("HasKey({})\n", key.raw())),
         Query::HasAttr { key, op, value } => {
             out.push_str(&format!(
                 "HasAttr(key={}, op={}, value={})\n",
@@ -87,7 +88,7 @@ mod tests {
     fn explain_three_levels_deep() {
         // (and (or (tag a) (tag b)) (not (attr year = 2024)))
         let q = Query::And(vec![
-            Query::Or(vec![Query::HasTag(t(1)), Query::HasTag(t(2))]),
+            Query::Or(vec![Query::has_tag(t(1)), Query::has_tag(t(2))]),
             Query::Not(Box::new(Query::HasAttr {
                 key: t(10),
                 op: CmpOp::Eq,
@@ -113,7 +114,7 @@ mod tests {
 
     #[test]
     fn explain_leaf_no_indent() {
-        let q = Query::HasTag(t(7));
+        let q = Query::has_tag(t(7));
         assert_eq!(explain(&q), "HasTag(7)\n");
     }
 }

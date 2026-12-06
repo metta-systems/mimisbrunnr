@@ -2,7 +2,7 @@
 //!
 //! Walks the [`mimisbrunnr_types::Query`] tree, consulting the in-memory
 //! mirrors exposed by `mimisbrunnr-index` and the
-//! [`mimisbrunnr_ontology::OntologyState`] for `IsA` resolution. Queries are
+//! [`mimisbrunnr_ontology::OntologyState`] for the `_object` universe. Queries are
 //! evaluated one 65 536-id window at a time; result sets are
 //! `roaring::RoaringTreemap`s of full 64-bit object ids, and
 //! [`QueryExecutor::evaluate_full`] returns them as [`ObjectId`]s.

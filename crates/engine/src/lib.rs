@@ -25,7 +25,7 @@
 //!   `EngineError::NotImplemented`; SNAPSHOT6).
 //! - **Reconcile** is a no-op (`reconcile_step` returns `Ok(0)`; RECONCILE2).
 //! - **Subscription membership** for arbitrary boolean queries is updated
-//!   only when the engine's mutation hook covers it (HasTag / IsA cases).
+//!   only when the engine's mutation hook covers it (HasTag cases).
 //!   `TODO(SUBSCRIPTION3)`: full re-evaluation on every mutation.
 
 #![forbid(unsafe_code)]

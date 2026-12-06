@@ -125,7 +125,7 @@ mod tests {
     #[test]
     fn placement_rule_round_trips() {
         let rule = PlacementRule::Pin {
-            query: Query::HasTag(TagId::new(7)),
+            query: Query::has_tag(TagId::new(7)),
             tier: StorageTier::Cold,
         };
         let mut buf = Vec::new();
@@ -137,7 +137,7 @@ mod tests {
     #[test]
     fn chunk_rule_round_trip() {
         let rule = PlacementRule::Chunk {
-            query: Query::HasTag(TagId::new(1)),
+            query: Query::has_tag(TagId::new(1)),
             params: ChunkParams {
                 algo: ChunkingAlgo::FastCDC,
                 min_size: 16 * 1024,

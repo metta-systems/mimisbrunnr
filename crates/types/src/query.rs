@@ -31,8 +31,11 @@ pub enum CmpOp {
 /// A query over the object space, evaluated via bitmap algebra.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Query {
-    /// Objects that bear this tag.
-    HasTag(TagId),
+    /// Objects that carry `tag`: directly or derived when `direct` is false (postings hold
+    /// every member a rule derives), directly when true.
+    HasTag { tag: TagId, direct: bool },
+    /// Objects that hold any value of attribute key `key`.
+    HasKey(TagId),
     /// Objects whose attribute `key` compares against `value` via `op`.
     HasAttr { key: TagId, op: CmpOp, value: Value },
     /// Objects related to `target` via `predicate`.
@@ -43,11 +46,8 @@ pub enum Query {
     And(Vec<Query>),
     /// Union.
     Or(Vec<Query>),
-    /// Complement.
+    /// Complement within the live objects (`_object`).
     Not(Box<Query>),
-    /// Ontology-aware: matches the tag and all its descendants in the
-    /// implication DAG.
-    IsA(TagId),
 }
 
 impl CmpOp {
@@ -64,10 +64,13 @@ impl CmpOp {
 }
 
 impl Query {
+    /// `HasTag { tag, direct: false }`: the objects that carry `tag`, directly or derived.
+    pub const fn has_tag(tag: TagId) -> Self {
+        Query::HasTag { tag, direct: false }
+    }
+
     /// Write the stored form (QUERY-DESIGN§1.2), naming tags by the uid
-    /// `uid_of` gives. `IsA` is written as `HasTag { direct: false }`, which
-    /// is also what `HasTag` means today. TODO(QUERY13): `HasTag { direct }`
-    /// and `HasKey` in memory.
+    /// `uid_of` gives.
     pub fn encode_stored(
         &self,
         writer: &mut CborWriter,
@@ -75,10 +78,14 @@ impl Query {
     ) -> Result<(), TypesError> {
         let uid = |tag: TagId| uid_of(tag).ok_or(TypesError::TagWithoutUid(tag.raw()));
         match self {
-            Query::HasTag(tag) | Query::IsA(tag) => {
+            Query::HasTag { tag, direct } => {
                 writer.variant(0, 2);
                 writer.bytes(&uid(*tag)?.0);
-                writer.bool(false);
+                writer.bool(*direct);
+            }
+            Query::HasKey(key) => {
+                writer.variant(1, 1);
+                writer.bytes(&uid(*key)?.0);
             }
             Query::HasAttr { key, op, value } => {
                 writer.variant(2, 3);
@@ -130,21 +137,15 @@ impl Query {
         let expected = match index {
             0 | 3 | 4 => 2,
             2 => 3,
-            1 => return Err(TypesError::QueryVariantUnsupported { index }),
-            5..=7 => 1,
+            1 | 5..=7 => 1,
             _ => return Err(TypesError::UnknownVariant { type_name: "Query", index }),
         };
         if fields != expected {
             return Err(TypesError::WrongElementCount { type_name: "Query", expected, found: fields });
         }
         Ok(match index {
-            0 => {
-                let tag = tag(reader)?;
-                if reader.bool()? {
-                    return Err(TypesError::QueryVariantUnsupported { index });
-                }
-                Query::HasTag(tag)
-            }
+            0 => Query::HasTag { tag: tag(reader)?, direct: reader.bool()? },
+            1 => Query::HasKey(tag(reader)?),
             2 => {
                 let key = tag(reader)?;
                 let op_index = reader.uint()?;
@@ -202,7 +203,9 @@ mod tests {
         let has_attr = [vec![0x84, 0x02], uid_bytes(2), vec![0x04, 0x82, 0x01, 0x18, 0x2a]].concat();
         let related = [vec![0x83, 0x04], uid_bytes(3), vec![0x07]].concat();
         let cases: Vec<(Query, Vec<u8>)> = vec![
-            (Query::HasTag(TagId::new(1)), has_tag.clone()),
+            (Query::has_tag(TagId::new(1)), has_tag.clone()),
+            (Query::HasTag { tag: TagId::new(1), direct: true }, [vec![0x83, 0x00], uid_bytes(1), vec![0xf5]].concat()),
+            (Query::HasKey(TagId::new(5)), [vec![0x82, 0x01], uid_bytes(5)].concat()),
             (Query::HasAttr { key: TagId::new(2), op: CmpOp::Gt, value: Value::Int(42) }, has_attr.clone()),
             (Query::Related { predicate: TagId::new(3), target: ObjectId::from_u64(7) }, related.clone()),
             // Under: [3, key, path]; the path "/a" as the Value encoding [0, "/a"].
@@ -211,18 +214,16 @@ mod tests {
                 [vec![0x83, 0x03], uid_bytes(4), vec![0x82, 0x00, 0x62, b'/', b'a']].concat(),
             ),
             (
-                Query::And(vec![Query::HasTag(TagId::new(1)), Query::HasAttr { key: TagId::new(2), op: CmpOp::Gt, value: Value::Int(42) }]),
+                Query::And(vec![Query::has_tag(TagId::new(1)), Query::HasAttr { key: TagId::new(2), op: CmpOp::Gt, value: Value::Int(42) }]),
                 [vec![0x82, 0x05, 0x82], has_tag.clone(), has_attr.clone()].concat(),
             ),
             (Query::Or(vec![]), vec![0x82, 0x06, 0x80]),
-            (Query::Not(Box::new(Query::HasTag(TagId::new(1)))), [vec![0x82, 0x07], has_tag.clone()].concat()),
+            (Query::Not(Box::new(Query::has_tag(TagId::new(1)))), [vec![0x82, 0x07], has_tag.clone()].concat()),
         ];
         for (query, expected) in cases {
             assert_eq!(stored(&query), expected, "{query:?}");
             assert_eq!(loaded(&expected).unwrap(), query);
         }
-        // `IsA` is stored as `HasTag { direct: false }`.
-        assert_eq!(stored(&Query::IsA(TagId::new(1))), has_tag);
         // Every CmpOp takes its listed index.
         for (index, op) in CmpOp::ALL.into_iter().enumerate() {
             let bytes = stored(&Query::HasAttr { key: TagId::new(2), op, value: Value::Int(42) });
@@ -234,13 +235,11 @@ mod tests {
     fn malformed_stored_queries_are_defined_errors() {
         let mut writer = CborWriter::new();
         assert!(matches!(
-            Query::HasTag(TagId::new(99)).encode_stored(&mut writer, &uid_of),
+            Query::has_tag(TagId::new(99)).encode_stored(&mut writer, &uid_of),
             Err(TypesError::TagWithoutUid(99))
         ));
         assert!(matches!(loaded(&[0x82, 0x08, 0x00]), Err(TypesError::UnknownVariant { index: 8, .. })));
-        assert!(matches!(loaded(&[0x82, 0x01, 0x40]), Err(TypesError::QueryVariantUnsupported { index: 1 })));
-        let direct = [vec![0x83, 0x00], uid_bytes(1), vec![0xf5]].concat();
-        assert!(matches!(loaded(&direct), Err(TypesError::QueryVariantUnsupported { index: 0 })));
+        assert!(matches!(loaded(&[0x83, 0x01, 0x40, 0x40]), Err(TypesError::WrongElementCount { .. })));
         let mut bad_op = [vec![0x84, 0x02], uid_bytes(2), vec![0x08, 0x82, 0x01, 0x01]].concat();
         assert!(matches!(loaded(&bad_op), Err(TypesError::UnknownVariant { type_name: "CmpOp", .. })));
         bad_op[0] = 0x83; // wrong element count for HasAttr
@@ -252,7 +251,7 @@ mod tests {
     #[test]
     fn an_unknown_uid_loads_as_a_tag_that_matches_nothing() {
         let bytes = [vec![0x82, 0x07, 0x83, 0x00], uid_bytes(50), vec![0xf4]].concat();
-        assert_eq!(loaded(&bytes).unwrap(), Query::Not(Box::new(Query::HasTag(UNKNOWN_TAG))));
+        assert_eq!(loaded(&bytes).unwrap(), Query::Not(Box::new(Query::has_tag(UNKNOWN_TAG))));
     }
 
     #[test]
@@ -266,16 +265,17 @@ mod tests {
     #[test]
     fn compound_query_serde_round_trip() {
         let q = Query::And(vec![
-            Query::HasTag(TagId::new(1)),
+            Query::has_tag(TagId::new(1)),
             Query::HasAttr {
                 key: TagId::new(10),
                 op: CmpOp::Eq,
                 value: Value::Int(2024),
             },
-            Query::Not(Box::new(Query::HasTag(TagId::new(3)))),
-            Query::IsA(TagId::new(99)),
+            Query::Not(Box::new(Query::has_tag(TagId::new(3)))),
+            Query::HasTag { tag: TagId::new(99), direct: true },
+            Query::HasKey(TagId::new(10)),
             Query::Or(vec![
-                Query::HasTag(TagId::new(20)),
+                Query::has_tag(TagId::new(20)),
                 Query::Related {
                     predicate: TagId::new(7),
                     target: ObjectId::from_parts(1, 42),

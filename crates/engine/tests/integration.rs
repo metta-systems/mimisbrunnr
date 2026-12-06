@@ -360,7 +360,7 @@ fn query_has_tag_returns_correct_bitmap() {
     for o in &oids {
         e.add_tag(*o, tag).unwrap();
     }
-    let bm = e.query(&Query::HasTag(tag)).unwrap();
+    let bm = e.query(&Query::has_tag(tag)).unwrap();
     assert_eq!(bm.len(), 5);
 }
 
@@ -373,7 +373,7 @@ fn query_isa_matches_descendant_tags() {
     e.add_tag(o1, car).unwrap();
     // Direct `vehicle` tag.
     e.add_tag(o2, vehicle).unwrap();
-    let bm = e.query(&Query::IsA(vehicle)).unwrap();
+    let bm = e.query(&Query::has_tag(vehicle)).unwrap();
     assert_eq!(bm.len(), 2);
 }
 
@@ -386,7 +386,7 @@ fn delete_object_tombstones_and_strips_indices() {
     assert!(e.terms.has(tag, oid));
     e.delete_object(oid).unwrap();
     assert!(!e.terms.has(tag, oid));
-    let bm = e.query(&Query::HasTag(tag)).unwrap();
+    let bm = e.query(&Query::has_tag(tag)).unwrap();
     assert!(bm.is_empty());
     assert_eq!(e.object_count(), 1); // tombstone keeps the slot
 }
@@ -398,7 +398,7 @@ fn subscribe_then_add_tag_drains_entered_event() {
     let id = e
         .subscribe(
             "ws".into(),
-            Query::HasTag(tag),
+            Query::has_tag(tag),
             ChangeInterest::ALL,
             Retention::default(),
         )
@@ -425,15 +425,15 @@ fn far_ids_from_two_nodes_appear_in_a_query_a_facet_and_a_subscription() {
     e.add_tag(far[0], travel).unwrap();
     e.add_tag(far[2], travel).unwrap();
 
-    let both = e.query_full(&Query::And(vec![Query::HasTag(photo), Query::HasTag(travel)])).unwrap();
+    let both = e.query_full(&Query::And(vec![Query::has_tag(photo), Query::has_tag(travel)])).unwrap();
     assert_eq!(both, [far[0], far[2]]);
 
     let executor = mimisbrunnr_query::QueryExecutor::new(&e.terms, &e.forward_index, &e.ontology);
-    let facets = mimisbrunnr_query::FacetedExplorer::new(&executor).explore(&Query::HasTag(travel), 10).unwrap();
+    let facets = mimisbrunnr_query::FacetedExplorer::new(&executor).explore(&Query::has_tag(travel), 10).unwrap();
     let photo_facet = facets.iter().find(|facet| facet.tag == photo).unwrap();
     assert_eq!(photo_facet.count, 2);
 
-    let id = e.subscribe("far".into(), Query::HasTag(travel), ChangeInterest::ALL, Retention::default()).unwrap();
+    let id = e.subscribe("far".into(), Query::has_tag(travel), ChangeInterest::ALL, Retention::default()).unwrap();
     e.add_tag(far[1], travel).unwrap();
     let members = &e.subscriptions.subscriptions[&id].cached_result;
     assert_eq!(members.iter().collect::<Vec<_>>(), far.iter().map(|oid| oid.to_u64()).collect::<Vec<_>>());
@@ -621,7 +621,7 @@ fn disk_engine_create_open_round_trip_preserves_tag() {
     let de2 = DiskEngine::open(&cfg_path).unwrap();
     let tag2 = de2.engine.resolve_tag_name("persistent").unwrap();
     assert_eq!(tag2, tag);
-    let bm = de2.engine.query(&Query::HasTag(tag2)).unwrap();
+    let bm = de2.engine.query(&Query::has_tag(tag2)).unwrap();
     assert_eq!(bm.len(), 1);
 }
 
@@ -650,7 +650,7 @@ fn one_change_to_populated_trees_appends_one_run_each_and_pins_hold_until_commit
     let before = runs(&de);
     let (Some(dictionary_runs), Some(forward_runs)) = before else { panic!("trees read at mount: {before:?}") };
     for _ in 0..100 {
-        assert_eq!(de.engine.query(&Query::HasTag(bulk)).unwrap().len(), 200);
+        assert_eq!(de.engine.query(&Query::has_tag(bulk)).unwrap().len(), 200);
     }
     de.checkpoint().unwrap();
     assert_eq!(runs(&de), before, "lookups and an empty commit write no run");
@@ -661,8 +661,8 @@ fn one_change_to_populated_trees_appends_one_run_each_and_pins_hold_until_commit
     drop(de);
 
     let de = DiskEngine::open(&cfg_path).unwrap();
-    assert_eq!(de.engine.query(&Query::HasTag(extra)).unwrap().iter().collect::<Vec<_>>(), [objects[7].to_u64()]);
-    assert_eq!(de.engine.query(&Query::HasTag(bulk)).unwrap().len(), 200);
+    assert_eq!(de.engine.query(&Query::has_tag(extra)).unwrap().iter().collect::<Vec<_>>(), [objects[7].to_u64()]);
+    assert_eq!(de.engine.query(&Query::has_tag(bulk)).unwrap().len(), 200);
     assert_eq!(de.engine.terms.values_for(year, &Value::Int(2007)).len(), 10);
 }
 
@@ -743,8 +743,8 @@ fn placement_rules_commit_with_a_checkpoint_and_survive_reopen() {
 
     let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
     let (car, vehicle) = install_car_vehicle(&mut de.engine);
-    let pin = PlacementRule::Pin { query: Query::HasTag(car), tier: StorageTier::Cold };
-    let colocate = PlacementRule::Colocate { query: Query::Not(Box::new(Query::HasTag(vehicle))) };
+    let pin = PlacementRule::Pin { query: Query::has_tag(car), tier: StorageTier::Cold };
+    let colocate = PlacementRule::Colocate { query: Query::Not(Box::new(Query::has_tag(vehicle))) };
     let pin_id = de.add_placement_rule(pin.clone()).unwrap();
     let colocate_id = de.add_placement_rule(colocate.clone()).unwrap();
     drop(de); // each add committed its own checkpoint
@@ -845,7 +845,7 @@ fn disk_engine_replays_wal_past_last_checkpoint() {
 
     let de2 = DiskEngine::open(&cfg_path).unwrap();
     let tag2 = de2.engine.resolve_tag_name("checkpoint-tag").unwrap();
-    let bm = de2.engine.query(&Query::HasTag(tag2)).unwrap();
+    let bm = de2.engine.query(&Query::has_tag(tag2)).unwrap();
     // Both objects survived: one via index blob, one via WAL replay.
     assert_eq!(bm.len(), 2, "expected both oids; got {bm:?}");
 }
@@ -864,7 +864,7 @@ fn buffered_mutations_are_lost_without_a_seal_and_kept_by_a_later_sync() {
     drop(de); // a crash before any seal
 
     let mut de = DiskEngine::open(&cfg_path).unwrap();
-    assert!(de.engine.query(&Query::HasTag(tag)).unwrap().is_empty(), "never durable");
+    assert!(de.engine.query(&Query::has_tag(tag)).unwrap().is_empty(), "never durable");
     let objects: Vec<ObjectId> = (0..100).map(|_| de.create_object(BUFFERED).unwrap()).collect();
     for oid in &objects {
         de.add_tag(*oid, tag, BUFFERED).unwrap();
@@ -873,7 +873,7 @@ fn buffered_mutations_are_lost_without_a_seal_and_kept_by_a_later_sync() {
     drop(de);
 
     let de = DiskEngine::open(&cfg_path).unwrap();
-    assert_eq!(de.engine.query(&Query::HasTag(tag)).unwrap().len(), 100);
+    assert_eq!(de.engine.query(&Query::has_tag(tag)).unwrap().len(), 100);
     assert!(de.engine.object_table.get(last.to_u64()).is_some());
 }
 
@@ -1488,7 +1488,7 @@ fn engine_subscriptions_field_exposes_pending_events() {
     let id = e
         .subscribe(
             "x".into(),
-            Query::HasTag(tag),
+            Query::has_tag(tag),
             ChangeInterest::ALL,
             Retention::default(),
         )
@@ -1529,7 +1529,7 @@ fn open_read_only_round_trip_preserves_state() {
     assert!(de_ro.is_read_only());
     let tag2 = de_ro.engine.resolve_tag_name("ro_tag").unwrap();
     assert_eq!(tag2, tag);
-    let bm = de_ro.engine.query(&Query::HasTag(tag2)).unwrap();
+    let bm = de_ro.engine.query(&Query::has_tag(tag2)).unwrap();
     assert_eq!(bm.len(), 1);
 }
 
@@ -2042,7 +2042,7 @@ fn all_ten_migrated_structures_round_trip_together() {
     let _sub = de
         .subscribe(
             "watch-red".into(),
-            Query::HasTag(red),
+            Query::has_tag(red),
             ChangeInterest::ALL,
             Retention::default(),
         )
@@ -2220,7 +2220,7 @@ fn all_twelve_migrated_structures_round_trip_together() {
     let _sub = de
         .subscribe(
             "watch-red".into(),
-            Query::HasTag(red),
+            Query::has_tag(red),
             ChangeInterest::ALL,
             Retention::default(),
         )
@@ -2458,7 +2458,7 @@ fn a_reopened_pool_reads_its_disk_through_the_bounded_block_cache() {
     let stats = de.primary_device.stats();
     assert!(stats.misses > 0, "the mount read the disk through the cache");
     assert!(stats.resident_blocks <= de.primary_device.budget_blocks());
-    assert!(de.engine.query_full(&Query::HasTag(color)).unwrap().contains(&oid));
+    assert!(de.engine.query_full(&Query::has_tag(color)).unwrap().contains(&oid));
 }
 
 #[test]
@@ -2483,9 +2483,9 @@ fn postings_stay_on_disk_after_mount_and_a_bounded_cache_answers_as_an_unbounded
     drop(de);
 
     let query = Query::And(vec![
-        Query::HasTag(tags[0]),
-        Query::Or(vec![Query::HasTag(tags[3]), Query::HasAttr { key: year, op: mimisbrunnr_types::CmpOp::Ge, value: Value::Int(2025) }]),
-        Query::Not(Box::new(Query::HasTag(tags[5]))),
+        Query::has_tag(tags[0]),
+        Query::Or(vec![Query::has_tag(tags[3]), Query::HasAttr { key: year, op: mimisbrunnr_types::CmpOp::Ge, value: Value::Int(2025) }]),
+        Query::Not(Box::new(Query::has_tag(tags[5]))),
     ]);
     let unbounded = DiskEngine::open(&cfg_path).unwrap();
     assert_eq!(unbounded.engine.terms.held_entries(), 0, "no dictionary entry, term record or posting list is read at mount");
@@ -2604,7 +2604,7 @@ fn a_new_implication_is_posted_for_objects_already_tagged_in_its_install_and_aft
     assert_eq!(de.engine.closure_builds, builds);
     de.upgrade_ontology_module(parse(&media_v2()).unwrap(), SYNC).unwrap();
     assert_eq!(de.engine.closure_builds, builds + 1, "the rules changed once");
-    let audio_members = |engine: &Engine| engine.query(&Query::HasTag(audio)).unwrap().len();
+    let audio_members = |engine: &Engine| engine.query(&Query::has_tag(audio)).unwrap().len();
     assert_eq!(audio_members(&de.engine), 3);
     drop(de);
 
@@ -3084,6 +3084,30 @@ fn deleting_a_whole_deletes_its_parts_each_journaled_and_replay_repeats_them() {
     // The deletions are journaled only, one `DeleteObject` each: replay repeats all three.
     let de = DiskEngine::open(&cfg_path).unwrap();
     expect(&de.engine);
+}
+
+// ----------------------------------------------------------------------
+// The query algebra (SPECIFICATION-DESIGN§2.3)
+// ----------------------------------------------------------------------
+
+#[test]
+fn not_is_the_complement_within_the_live_objects_and_system_labels_stay_out_of_forward_entries() {
+    let tmp = TempDir::new().unwrap();
+    let (cfg, cfg_path) = small_pool(&tmp);
+    let mut de = DiskEngine::create(cfg, cfg_path).unwrap();
+    let flagged = de.engine.register_tag("flagged");
+    let (tagged, plain, doomed) = (de.create_object(SYNC).unwrap(), de.create_object(SYNC).unwrap(), de.create_object(SYNC).unwrap());
+    de.add_tag(tagged, flagged, SYNC).unwrap();
+    de.delete_object(doomed, SYNC).unwrap();
+    let not_flagged = Query::Not(Box::new(Query::has_tag(flagged)));
+    assert_eq!(de.engine.query_full(&not_flagged).unwrap(), [plain], "untagged and live: never the tombstone");
+
+    let object_label = de.engine.resolve_tag_name("_object").unwrap();
+    for oid in [tagged, plain] {
+        assert!(!de.engine.forward_index.tags_of(oid).contains(&object_label), "a system label lives in postings only");
+    }
+    assert_eq!(de.engine.query_full(&Query::has_tag(object_label)).unwrap(), [tagged, plain]);
+    assert!(de.engine.query_full(&Query::HasTag { tag: object_label, direct: true }).unwrap().is_empty());
 }
 
 // ----------------------------------------------------------------------

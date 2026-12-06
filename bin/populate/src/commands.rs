@@ -463,7 +463,7 @@ mod tests {
         let mut total = 0u64;
         for name in &cfg.tag_pool {
             let tag = de.engine.resolve_tag_name(name).expect("tag");
-            let bm = de.engine.query(&Query::HasTag(tag)).unwrap();
+            let bm = de.engine.query(&Query::has_tag(tag)).unwrap();
             total += bm.len();
         }
         assert_eq!(total, 20);
@@ -493,8 +493,8 @@ mod tests {
         for name in &cfg1.tag_pool {
             let t1 = de1.engine.resolve_tag_name(name).unwrap();
             let t2 = de2.engine.resolve_tag_name(name).unwrap();
-            let n1 = de1.engine.query(&Query::HasTag(t1)).unwrap().len();
-            let n2 = de2.engine.query(&Query::HasTag(t2)).unwrap().len();
+            let n1 = de1.engine.query(&Query::has_tag(t1)).unwrap().len();
+            let n2 = de2.engine.query(&Query::has_tag(t2)).unwrap().len();
             assert_eq!(n1, n2, "tag '{name}' membership differs between runs");
         }
     }
@@ -541,7 +541,7 @@ to = "vehicle"
         // Reopen, verify `vehicle` materialises to the same 5 oids.
         let de = DiskEngine::open(&pool).unwrap();
         let vehicle = de.engine.resolve_tag_name("vehicle").unwrap();
-        let bm = de.engine.query(&Query::HasTag(vehicle)).unwrap();
+        let bm = de.engine.query(&Query::has_tag(vehicle)).unwrap();
         assert_eq!(bm.len(), 5);
     }
 

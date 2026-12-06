@@ -5,14 +5,14 @@
 //! Translation rules (`doc/agentic/operations-design.md` (type ownership) + the prompt
 //! describing the surface):
 //!
-//! - `WHERE tag = 'X'` → `Query::HasTag(resolve_tag(X))`.
+//! - `WHERE tag = 'X'` → `Query::has_tag(resolve_tag(X))`.
 //! - `WHERE tag IN ('X','Y')` → `Query::Or(vec![HasTag(X), HasTag(Y)])`.
 //! - `WHERE attr = lit` → `Query::HasAttr { key, op: Eq, value }`.
 //! - `<, <=, >, >=, !=` → `CmpOp::{Lt, Le, Gt, Ge, Ne}`.
 //! - `WHERE name LIKE 'foo%'` → `HasAttr { key, op: Prefix, value: Text("foo") }`.
 //! - `WHERE name LIKE '%foo'` or `'%foo%'` → `HasAttr { key, op: Contains, value: Text("foo") }`.
 //! - `AND` / `OR` / `NOT` → `Query::And` / `Or` / `Not`. AND/OR are flattened.
-//! - `isa('X')` (function-style) → `Query::IsA(resolve_tag(X))`.
+//! - `isa('X')` (function-style) → `Query::has_tag(resolve_tag(X))`, as `tag = 'X'`.
 //! - `related('pred', N)` → `Query::Related { predicate, target: ObjectId::from_u64(N) }`.
 //! - `LIMIT N` / `OFFSET M` extracted into [`PlannedQuery::limit`] /
 //!   [`PlannedQuery::offset`]; not folded into the `Query`.
@@ -563,7 +563,7 @@ fn plan_binary_op(
                 }
                 let name = literal_text(right)?;
                 let id = resolve_tag(&name, ontology)?;
-                return Ok(Query::HasTag(id));
+                return Ok(Query::has_tag(id));
             }
 
             let value = expr_to_value(right)?;
@@ -647,7 +647,7 @@ fn plan_in_list(
         for expr in list {
             let name = literal_text(expr)?;
             let id = resolve_tag(&name, ontology)?;
-            terms.push(Query::HasTag(id));
+            terms.push(Query::has_tag(id));
         }
         return Ok(Query::Or(terms));
     }
@@ -683,9 +683,10 @@ fn plan_function(func: &sp::Function, ontology: &OntologyState) -> Result<Query,
                 args.len()
             )));
         }
+        // `isa('X')` reads as `tag = 'X'`: postings hold every member a rule derives.
         let tag_name = arg_as_text(&args[0])?;
         let id = resolve_tag(&tag_name, ontology)?;
-        return Ok(Query::IsA(id));
+        return Ok(Query::has_tag(id));
     }
 
     if name.eq_ignore_ascii_case("related") {
@@ -878,7 +879,7 @@ mod tests {
     fn tag_eq() {
         let ont = ontology_with(&["electronic"]);
         let p = plan("SELECT * FROM objects WHERE tag = 'electronic'", &ont).unwrap();
-        assert_eq!(p.query, Query::HasTag(ont.names["electronic"]));
+        assert_eq!(p.query, Query::has_tag(ont.names["electronic"]));
         assert_eq!(p.projection, Projection::Star);
         assert_eq!(p.aggregate, Aggregate::None);
         assert_eq!(p.limit, None);
@@ -897,7 +898,7 @@ mod tests {
         let pt = ont.names["portable"];
         assert_eq!(
             p.query,
-            Query::Or(vec![Query::HasTag(e), Query::HasTag(pt)])
+            Query::Or(vec![Query::has_tag(e), Query::has_tag(pt)])
         );
     }
 
@@ -1036,9 +1037,9 @@ mod tests {
         let c = ont.names["c"];
         // AND-flattening pulls all three children up.
         let expected = Query::And(vec![
-            Query::HasTag(a),
-            Query::HasTag(b),
-            Query::Not(Box::new(Query::HasTag(c))),
+            Query::has_tag(a),
+            Query::has_tag(b),
+            Query::Not(Box::new(Query::has_tag(c))),
         ]);
         assert_eq!(p.query, expected);
     }
@@ -1047,7 +1048,7 @@ mod tests {
     fn isa_function() {
         let ont = ontology_with(&["vehicle"]);
         let p = plan("SELECT * FROM objects WHERE isa('vehicle')", &ont).unwrap();
-        assert_eq!(p.query, Query::IsA(ont.names["vehicle"]));
+        assert_eq!(p.query, Query::has_tag(ont.names["vehicle"]));
     }
 
     #[test]
@@ -1089,7 +1090,7 @@ mod tests {
         .unwrap();
         assert_eq!(p.projection, Projection::Count);
         assert_eq!(p.aggregate, Aggregate::Count);
-        assert_eq!(p.query, Query::HasTag(ont.names["song"]));
+        assert_eq!(p.query, Query::has_tag(ont.names["song"]));
     }
 
     #[test]

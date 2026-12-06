@@ -325,19 +325,19 @@ mod tests {
         let params = ChunkParams { algo: ChunkingAlgo::FastCDC, min_size: 1, avg_size: 2, max_size: 3 };
         vec![
             (
-                PlacementRule::Pin { query: Query::HasTag(TagId::new(1)), tier: StorageTier::Cold },
+                PlacementRule::Pin { query: Query::has_tag(TagId::new(1)), tier: StorageTier::Cold },
                 [vec![0x84, 0x01, 0x00], has_tag(1), vec![0x02]].concat(),
             ),
             (
-                PlacementRule::Prefer { query: Query::HasTag(TagId::new(2)), tier: StorageTier::Hot, priority: 200 },
+                PlacementRule::Prefer { query: Query::has_tag(TagId::new(2)), tier: StorageTier::Hot, priority: 200 },
                 [vec![0x85, 0x01, 0x01], has_tag(2), vec![0x00, 0x18, 200]].concat(),
             ),
             (
-                PlacementRule::Replicate { query: Query::HasTag(TagId::new(3)), min_replicas: 2, across_disks: true },
+                PlacementRule::Replicate { query: Query::has_tag(TagId::new(3)), min_replicas: 2, across_disks: true },
                 [vec![0x85, 0x01, 0x02], has_tag(3), vec![0x02, 0xf5]].concat(),
             ),
             (
-                PlacementRule::Colocate { query: Query::HasTag(TagId::new(4)) },
+                PlacementRule::Colocate { query: Query::has_tag(TagId::new(4)) },
                 [vec![0x83, 0x01, 0x03], has_tag(4)].concat(),
             ),
             (
@@ -345,7 +345,7 @@ mod tests {
                 vec![0x85, 0x01, 0x04, 0x07, 0x18, 30, 0x18, 90],
             ),
             (
-                PlacementRule::Chunk { query: Query::HasTag(TagId::new(5)), params },
+                PlacementRule::Chunk { query: Query::has_tag(TagId::new(5)), params },
                 [vec![0x84, 0x01, 0x05], has_tag(5), vec![0x50], params.to_record().to_vec()].concat(),
             ),
         ]
@@ -403,7 +403,7 @@ mod tests {
         let mut reopened = PlacementRuleSet::load_from_region(&dev, 0, &tag_of).unwrap();
         let rules: Vec<PlacementRule> = reopened.iter().map(|(_, rule)| rule.clone()).collect();
         assert_eq!(rules, every_kind().into_iter().map(|(rule, _)| rule).collect::<Vec<_>>());
-        let added = reopened.add(PlacementRule::Colocate { query: Query::HasTag(TagId::new(7)) });
+        let added = reopened.add(PlacementRule::Colocate { query: Query::has_tag(TagId::new(7)) });
         assert_eq!(added, 7);
         assert_eq!(reopened.flush_to_region(&dev, 0, &uid_of).unwrap(), 1);
 
@@ -411,7 +411,7 @@ mod tests {
         // again in this session.
         reopened.remove(added).unwrap();
         assert_eq!(reopened.flush_to_region(&dev, 0, &uid_of).unwrap(), 1);
-        assert_eq!(reopened.add(PlacementRule::Colocate { query: Query::HasTag(TagId::new(8)) }), 8);
+        assert_eq!(reopened.add(PlacementRule::Colocate { query: Query::has_tag(TagId::new(8)) }), 8);
         let back = PlacementRuleSet::load_from_region(&dev, 0, &tag_of).unwrap();
         assert_eq!(back.len(), 6);
     }

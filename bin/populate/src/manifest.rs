@@ -511,9 +511,9 @@ artist = "Artist {seq}"
         let artist = reopened.engine.resolve_tag_name("artist").unwrap();
         let year = reopened.engine.resolve_tag_name("year").unwrap();
         let media = reopened.engine.resolve_tag_name("media").unwrap();
-        assert_eq!(reopened.engine.query_full(&Query::HasTag(electronic)).unwrap().len(), 3);
+        assert_eq!(reopened.engine.query_full(&Query::has_tag(electronic)).unwrap().len(), 3);
         // Implication electronic → media plus the explicit media object.
-        assert_eq!(reopened.engine.query_full(&Query::IsA(media)).unwrap().len(), 4);
+        assert_eq!(reopened.engine.query_full(&Query::has_tag(media)).unwrap().len(), 4);
         let aphex = Query::HasAttr {
             key: artist,
             op: mimisbrunnr::types::CmpOp::Eq,

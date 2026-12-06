@@ -61,10 +61,6 @@ pub enum TypesError {
     #[error("tag {0} has no uid")]
     TagWithoutUid(u32),
 
-    /// A stored query operator the in-memory algebra cannot hold yet.
-    #[error("stored query variant {index} is not supported yet")]
-    QueryVariantUnsupported { index: u64 },
-
     /// NaN is not an attribute value (INDEX-DESIGN§1.1).
     #[error("NaN is not a valid attribute value")]
     NanValue,
