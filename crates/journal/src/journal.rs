@@ -56,6 +56,19 @@ pub struct Wal {
     bytes_since_checkpoint: u64,
     /// Physical time (ns) of the first entry journaled since the newest checkpoint.
     first_entry_since_checkpoint_ns: Option<i64>,
+    /// Where the newest jset written or recovered (seq `next_seq - 1`) starts: bucket index
+    /// and sector.
+    last_written: Option<(usize, u32)>,
+}
+
+/// A journal opened at the jset a checkpoint hint names (ENGINE-DESIGN§1.1), with every entry
+/// from that jset on.
+pub struct HintedJournal {
+    pub wal: Wal,
+    /// The entries of the hinted jset and of every valid consecutive one after it.
+    pub entries: Vec<WalEntry>,
+    /// Valid jsets read: 1 after a clean unmount.
+    pub jsets_read: usize,
 }
 
 /// How durable a mutation is when its call returns (JOURNAL-DESIGN§1.5).
@@ -94,6 +107,7 @@ impl Wal {
             open_deadline_ns: None,
             bytes_since_checkpoint: 0,
             first_entry_since_checkpoint_ns: None,
+            last_written: None,
         })
     }
 
@@ -167,7 +181,7 @@ impl Wal {
             .expect("a valid first jset exists");
 
         let mut chain = Vec::new();
-        let (tail_bucket, tail_sector, next_seq) = wal.walk(device, start, |index, sector, header, _| {
+        let (tail_bucket, tail_sector, next_seq) = wal.walk(device, start, 0, |index, sector, header, _| {
             chain.push((index, sector, *header));
             Ok(())
         })?;
@@ -176,7 +190,8 @@ impl Wal {
             let first = if sector == 0 { header.seq } else { seqs.map_or(header.seq, |(first, _)| first) };
             *seqs = Some((first, header.seq));
         }
-        let (_, _, last_header) = *chain.last().expect("the start jset is valid");
+        let (last_index, last_sector, last_header) = *chain.last().expect("the start jset is valid");
+        wal.last_written = Some((last_index, last_sector));
         wal.current = tail_bucket;
         wal.next_sector = tail_sector;
         wal.next_seq = next_seq;
@@ -189,18 +204,69 @@ impl Wal {
         Ok(wal)
     }
 
-    /// Walk valid consecutive jsets from the start of bucket `start`, calling `visit` for each,
-    /// and return the position after the last one and the seq the next would carry. A set
-    /// that does not fit the rest of a bucket begins the next bucket in list order.
+    /// Open the journal at the jset `hint` names — `journal_index`, `sector` and the LSN of
+    /// the checkpoint entry in it — and walk the valid consecutive jsets after it (ENGINE-DESIGN
+    /// §1.2). `None` when no jset with that seq is there any longer: recover with
+    /// [`Self::open`]. Nothing before the hinted jset is read or kept live.
+    pub fn open_at(
+        device: &dyn BlockDevice,
+        bucket_size_log2: u8,
+        bucket_numbers: &[u32],
+        hint: (u16, u16, u64),
+        read_only: bool,
+    ) -> Result<Option<HintedJournal>, WalError> {
+        let (journal_index, sector, lsn) = hint;
+        let mut wal = Self::new(bucket_size_log2, bucket_numbers, read_only)?;
+        let (index, sector, seq) = (usize::from(journal_index), u32::from(sector), lsn >> 16);
+        if index >= wal.buckets.len()
+            || wal.read_jset(device, index, sector)?.is_none_or(|(header, _)| header.seq != seq)
+        {
+            return Ok(None);
+        }
+        let mut chain = Vec::new();
+        let mut entries = Vec::new();
+        let (tail_bucket, tail_sector, next_seq) = wal.walk(device, index, sector, |index, sector, header, bytes| {
+            chain.push((index, sector, header.seq));
+            entries.extend(jset::decode_entries(header, bytes)?);
+            Ok(())
+        })?;
+        for &(index, _, jset_seq) in &chain {
+            let seqs = &mut wal.buckets[index].seqs;
+            *seqs = Some((seqs.map_or(jset_seq, |(first, _)| first), jset_seq));
+        }
+        let (last_index, last_sector, _) = *chain.last().expect("the hinted jset is valid");
+        wal.last_written = Some((last_index, last_sector));
+        wal.current = tail_bucket;
+        wal.next_sector = tail_sector;
+        wal.next_seq = next_seq;
+        wal.checkpoint_seq = seq;
+        wal.durable_last_seq = seq;
+        trace!("journal::open_at hint=({journal_index}, {sector}) seq={seq} jsets={}", chain.len());
+        Ok(Some(HintedJournal { wal, entries, jsets_read: chain.len() }))
+    }
+
+    /// Where the jset holding `lsn` starts — journal index and sector — when it is the newest
+    /// written: what a checkpoint hint names (ENGINE-DESIGN§1.1).
+    pub fn jset_position(&self, lsn: u64) -> Option<(u16, u16)> {
+        let (index, sector) = self.last_written?;
+        (self.next_seq.checked_sub(1) == Some(lsn >> 16))
+            .then(|| Some((u16::try_from(index).ok()?, u16::try_from(sector).ok()?)))
+            .flatten()
+    }
+
+    /// Walk valid consecutive jsets from `start_sector` of bucket `start`, calling `visit` for
+    /// each, and return the position after the last one and the seq the next would carry. A
+    /// set that does not fit the rest of a bucket begins the next bucket in list order.
     fn walk(
         &self,
         device: &dyn BlockDevice,
         start: usize,
+        start_sector: u32,
         mut visit: impl FnMut(usize, u32, &JsetHeader, &[u8]) -> Result<(), WalError>,
     ) -> Result<(usize, u32, u64), WalError> {
-        let (mut index, mut sector) = (start, 0);
-        let Some((first, _)) = self.read_jset(device, start, 0)? else {
-            return Ok((start, 0, self.next_seq));
+        let (mut index, mut sector) = (start, start_sector);
+        let Some((first, _)) = self.read_jset(device, start, start_sector)? else {
+            return Ok((start, start_sector, self.next_seq));
         };
         let mut expected = first.seq;
         loop {
@@ -467,6 +533,7 @@ impl Wal {
 
         let bucket = &mut self.buckets[self.current];
         bucket.seqs = Some((bucket.seqs.map_or(seq, |(first, _)| first), seq));
+        self.last_written = Some((self.current, self.next_sector));
         self.next_sector += sectors;
         self.next_seq = seq + 1;
         self.durable_last_seq = trim_seq;
@@ -499,7 +566,7 @@ impl Wal {
             return Ok(Vec::new());
         };
         let mut entries = Vec::new();
-        self.walk(device, start, |_, _, header, bytes| {
+        self.walk(device, start, 0, |_, _, header, bytes| {
             if jset::lsn(header.seq, u16::MAX) >= start_lsn {
                 entries.extend(jset::decode_entries(header, bytes)?.into_iter().filter(|entry| entry.lsn >= start_lsn));
             }
@@ -678,6 +745,37 @@ mod tests {
                 other => panic!("unexpected {other:?}"),
             })
             .collect()
+    }
+
+    #[test]
+    fn opening_at_a_hint_reads_its_jset_and_what_follows_and_a_stale_hint_falls_back() {
+        let (_file, device) = device();
+        let mut wal = format(&device);
+        for oid in 0..5 {
+            wal.append(&device, &create_object(oid), timestamp()).unwrap();
+        }
+        let hinted = wal.append(&device, &create_object(5), timestamp()).unwrap();
+        let (journal_index, sector) = wal.jset_position(hinted).unwrap();
+        let hint = (journal_index, sector, hinted);
+
+        // Nothing after the hinted jset: one jset read, the rest of the journal untouched.
+        let clean = Wal::open_at(&device, BUCKET_LOG2, &BUCKETS, hint, false).unwrap().unwrap();
+        assert_eq!(clean.jsets_read, 1);
+        assert_eq!(clean.entries.iter().map(|entry| entry.lsn).collect::<Vec<_>>(), [hinted]);
+        assert_eq!(clean.wal.next_lsn(), wal.next_lsn());
+
+        // Entries after it are walked; a journal opened there appends after them.
+        wal.append(&device, &create_object(6), timestamp()).unwrap();
+        let mut after = Wal::open_at(&device, BUCKET_LOG2, &BUCKETS, hint, false).unwrap().unwrap();
+        assert_eq!(after.jsets_read, 2);
+        assert_eq!(after.entries.len(), 2);
+        let next = after.wal.append(&device, &create_object(7), timestamp()).unwrap();
+        assert_eq!(next >> 16, (hinted >> 16) + 2);
+        assert_eq!(oids(&reopen(&device), &device), (0..=7).collect::<Vec<_>>());
+
+        // A hint naming a seq no longer there opens nothing.
+        let stale = (journal_index, sector, hinted - (1 << 16));
+        assert!(Wal::open_at(&device, BUCKET_LOG2, &BUCKETS, stale, false).unwrap().is_none());
     }
 
     #[test]

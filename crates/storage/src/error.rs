@@ -121,6 +121,10 @@ pub enum StorageError {
     #[error("node pointer replica count {replicas} is outside 1..=4")]
     InvalidReplicaCount { replicas: usize },
 
+    /// An encoded root list (ENGINE-DESIGN§1.2) is malformed at byte `at`.
+    #[error("root list invalid at byte {at}: {reason}")]
+    RootListInvalid { reason: &'static str, at: usize },
+
     /// Two copies of one `NodePtr` name the same disk.
     #[error("node pointer names disk {disk_id} twice")]
     DuplicateReplicaDisk { disk_id: u16 },

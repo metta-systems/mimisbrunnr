@@ -4,7 +4,7 @@
 
 use {
     bytemuck::{Pod, Zeroable},
-    mimisbrunnr_storage::{BlockRef, ChunkParamsRecord, RootPointer},
+    mimisbrunnr_storage::{BlockRef, ChunkParamsRecord, RootList},
     mimisbrunnr_types::{HybridTimestamp as LogicalHybridTimestamp, NodeId, Value},
     static_assertions::const_assert_eq,
 };
@@ -160,12 +160,32 @@ record! {
 
 // ---------- Op payloads (JOURNAL-DESIGN§1.3) ----------
 
-op! {
-    /// Commits a root (JOURNAL-DESIGN§1.5).
-    Checkpoint {
-        gc_reserve_buckets: u32,
-        // TODO(ENGINE12): `roots: RootList` (RootListHead + RootEntry × N).
-        root_pointer: RootPointer,
+/// Commits a root (JOURNAL-DESIGN§1.5): `gc_reserve_buckets`, then from the next 8-byte
+/// boundary the root list, `RootListHead` + `RootEntry` × `entry_count` (ENGINE-DESIGN§1.2),
+/// whose head sizes it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Checkpoint {
+    pub gc_reserve_buckets: u32,
+    pub roots: RootList,
+}
+
+impl Checkpoint {
+    /// The payload record's bytes.
+    pub fn encode(&self) -> Result<Vec<u8>, WalError> {
+        let mut writer = PayloadWriter::default();
+        Field::write(&self.gc_reserve_buckets, &mut writer);
+        writer.tail(&self.roots.encode());
+        Ok(writer.finish())
+    }
+
+    /// Read the payload record from `reader`, padding included.
+    pub(crate) fn decode(mut reader: PayloadReader<'_>) -> Result<Self, WalError> {
+        let gc_reserve_buckets = <u32 as Field>::read(&mut reader)?;
+        reader.skip_to(8)?;
+        let (roots, length) = RootList::decode(reader.remaining())?;
+        reader.tail(length)?;
+        reader.finish()?;
+        Ok(Self { gc_reserve_buckets, roots })
     }
 }
 
@@ -358,7 +378,7 @@ macro_rules! op_kinds {
         }
 
         /// A decoded journal op: its kind and its payload record.
-        // Ops are decoded one at a time, so the 412-byte `Checkpoint` costs nothing.
+        // Ops are decoded one at a time, so the largest payload record costs nothing.
         #[allow(clippy::large_enum_variant)]
         #[derive(Debug, Clone, PartialEq)]
         pub enum WalOp {
@@ -481,16 +501,15 @@ pub(crate) mod tests {
 
     /// One op of every kind, in op-kind order.
     fn every_op() -> Vec<WalOp> {
-        let mut root_pointer = RootPointer {
-            seq: 9,
-            lsn: 42,
-            ..Default::default()
-        };
-        root_pointer.recompute_crc();
+        let mut roots = RootList::new(1).unwrap();
+        roots.lsn = 42;
+        roots.set_id_counter(mimisbrunnr_storage::IdKind::Term, 1 << 32);
+        let root = mimisbrunnr_storage::NodePtr::new(&[BlockRef::new(0, 7, 2, 3)]).unwrap();
+        roots.set(mimisbrunnr_storage::BtreeKind::Ontology, root).unwrap();
         vec![
             WalOp::Checkpoint(Checkpoint {
                 gc_reserve_buckets: 8,
-                root_pointer,
+                roots,
             }),
             WalOp::CreateObject(CreateObject {
                 oid: 0xdead_beef,

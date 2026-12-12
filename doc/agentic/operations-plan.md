@@ -38,7 +38,7 @@ Independent of each other unless an order is given.
 
 ### 4. Copy-on-write allocation
 
-1. [ENGINE12](engine-implementation-plan.md) — superblock and root list; then [POOL1](pool-implementation-plan.md) — one disk-descriptor tree, [POOL3](pool-implementation-plan.md) — pool state record, [ENGINE11](engine-implementation-plan.md) — typed chunking defaults in pool state, and [POOL7](pool-implementation-plan.md) — pool assembled from its devices, no `pool.toml` (after POOL1); then [POOL12](pool-implementation-plan.md) — disk ids from the counter, journal found by superblock, and [TOOLING13](tooling-implementation-plan.md) — engine tests on an in-memory device; then [POOL8](pool-implementation-plan.md) — administrative changes commit by checkpoint.
+1. [POOL1](pool-implementation-plan.md) — one disk-descriptor tree, [POOL3](pool-implementation-plan.md) — pool state record, [ENGINE11](engine-implementation-plan.md) — typed chunking defaults in pool state, and [POOL7](pool-implementation-plan.md) — pool assembled from its devices, no `pool.toml` (after POOL1); then [POOL12](pool-implementation-plan.md) — disk ids from the counter, journal found by superblock, and [TOOLING13](tooling-implementation-plan.md) — engine tests on an in-memory device; then [POOL8](pool-implementation-plan.md) — administrative changes commit by checkpoint.
 2. [ALLOCATION3](allocation-implementation-plan.md) — resident generations and the dereference check.
 3. [BTREE7](btree-implementation-plan.md), then [ENGINE2](engine-implementation-plan.md) — compaction.
 4. [METADATA1](metadata-implementation-plan.md) — multi-level radix per origin node.

@@ -2188,6 +2188,8 @@ fn all_twelve_migrated_structures_round_trip_together() {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
     let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    // First: an install drops ad-hoc tags nothing carries yet.
+    de.install_ontology_module(parse(COLLECTIONS).unwrap(), SYNC).unwrap();
 
     // ChunkIndex.
     let blob_ref = mimisbrunnr_storage::BlobRef::new(0, 5050, 0, 4096);
@@ -2226,10 +2228,30 @@ fn all_twelve_migrated_structures_round_trip_together() {
         )
         .unwrap();
 
+    // Sequences and placement rules.
+    let playlist = de.engine.resolve_tag_name("playlist").unwrap();
+    de.set_attr(oid, playlist, Value::Text("workout".into()), SYNC).unwrap();
+    let list_term = de.engine.terms.id_of(playlist, &Value::Text("workout".into())).unwrap();
+    de.append_to_collection(oid, list_term, SYNC).unwrap();
+    de.add_placement_rule(mimisbrunnr_types::PlacementRule::Pin {
+        query: Query::has_tag(red),
+        tier: mimisbrunnr_types::StorageTier::Cold,
+    })
+    .unwrap();
+
     de.checkpoint().unwrap();
+    let committed = de.committed_root().clone();
     drop(de);
 
     let de2 = DiskEngine::open(&cfg_path).unwrap();
+    // Every tree is in the root list, which round-trips through the `Checkpoint` entry.
+    assert_eq!(de2.committed_root(), &committed);
+    use mimisbrunnr_storage::BtreeKind::*;
+    let trees: Vec<_> = committed.entries().iter().map(|entry| entry.tree).collect();
+    let mut every_tree =
+        [ObjectTable, Forward, TermDictionary, TermTable, Ontology, Subscriptions, Sequences, ChunkIndex, Backpointer, PlacementRules];
+    every_tree.sort_by_key(|tree| *tree as u16);
+    assert_eq!(trees, every_tree);
     assert_eq!(de2.engine.chunk_index.chunk_count(), 1);
     assert!(de2.engine.object_table.get(oid.to_u64()).is_some());
     let asserts = de2.engine.assertions(oid);
@@ -2254,30 +2276,28 @@ fn all_twelve_migrated_structures_round_trip_together() {
     assert_eq!(de2.engine.subscriptions.subscriptions.len(), 1);
 }
 
-// ----- RootPointer.*_root slots populated -----
+// ----- the root list names each tree at its region -----
 
 #[test]
 fn a_checkpoint_names_each_written_tree_at_a_live_node_bucket_past_the_fixed_areas() {
-    use mimisbrunnr_storage::BucketKind;
+    use mimisbrunnr_storage::{BtreeKind, BucketKind};
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
     let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
-    let fresh = *de.committed_root();
-    assert!(fresh.object_table_root.is_null(), "an empty tree has no region before a checkpoint");
-    assert!(!fresh.postings_root.is_null(), "the postings area stays fixed");
+    assert!(de.committed_root().entries().is_empty(), "no tree has a region before a checkpoint");
 
     let tag = de.engine.register_tag("red");
     let oid = de.create_object(SYNC).unwrap();
     de.add_tag(oid, tag, SYNC).unwrap();
     de.checkpoint().unwrap();
-    let root = *de.committed_root();
-    let fixed_areas_end = de.superblock.index_zone.offset + 16 * 1024 * 1024;
+    let root = de.committed_root().clone();
+    let fixed_areas_end = mimisbrunnr_pool::INDEX_AREA_OFFSET + 16 * 1024 * 1024;
     for (name, slot) in [
-        ("term_dictionary", root.term_dictionary_root),
-        ("term_table", root.term_table_root),
-        ("forward_index", root.forward_index_root),
-        ("object_table", root.object_table_root),
-        ("ontology", root.ontology_root),
+        ("term_dictionary", root.first_copy(BtreeKind::TermDictionary)),
+        ("term_table", root.first_copy(BtreeKind::TermTable)),
+        ("forward_index", root.first_copy(BtreeKind::Forward)),
+        ("object_table", root.first_copy(BtreeKind::ObjectTable)),
+        ("ontology", root.first_copy(BtreeKind::Ontology)),
     ] {
         assert!(!slot.is_null(), "{name} has a region");
         assert!(slot.byte_offset(de.superblock.bucket_size_log2) >= fixed_areas_end, "{name} past the fixed areas");
@@ -2300,17 +2320,18 @@ fn an_appended_tree_keeps_its_region_and_a_rewritten_one_moves_freeing_the_old_a
     let first = de.create_object(SYNC).unwrap();
     de.add_tag(first, tag, SYNC).unwrap();
     de.checkpoint().unwrap();
-    let before = *de.committed_root();
-    let left_bucket = before.object_table_root.bucket_no;
+    use mimisbrunnr_storage::BtreeKind::{ObjectTable, TermTable};
+    let before = de.committed_root().clone();
+    let left_bucket = before.first_copy(ObjectTable).bucket_no;
     let live_before = de.engine.bucket_alloc.get(left_bucket).unwrap().live_sectors();
 
     // A new object rewrites the object table whole; its tag appends a run to the term table.
     let second = de.create_object(SYNC).unwrap();
     de.add_tag(second, tag, SYNC).unwrap();
     de.checkpoint().unwrap();
-    let after = *de.committed_root();
-    assert_eq!(after.term_table_root, before.term_table_root, "an append keeps the region");
-    assert_ne!(after.object_table_root, before.object_table_root, "a rewrite moves");
+    let after = de.committed_root().clone();
+    assert_eq!(after.first_copy(TermTable), before.first_copy(TermTable), "an append keeps the region");
+    assert_ne!(after.first_copy(ObjectTable), before.first_copy(ObjectTable), "a rewrite moves");
     let left = de.engine.bucket_alloc.get(left_bucket).unwrap();
     let freed = left.kind().unwrap() == mimisbrunnr_storage::BucketKind::Free;
     assert!(
@@ -2333,7 +2354,7 @@ fn trees_written_without_a_committed_root_reopen_on_the_previous_root_intact() {
     let first = de.create_object(SYNC).unwrap();
     de.add_tag(first, tag, SYNC).unwrap();
     de.checkpoint().unwrap();
-    let committed = *de.committed_root();
+    let committed = de.committed_root().clone();
 
     let second = de.create_object(SYNC).unwrap();
     de.add_tag(second, tag, SYNC).unwrap();
@@ -2342,7 +2363,7 @@ fn trees_written_without_a_committed_root_reopen_on_the_previous_root_intact() {
     drop(de);
 
     let reopened = DiskEngine::open(&cfg_path).unwrap();
-    assert_eq!(reopened.committed_root().object_table_root, committed.object_table_root);
+    assert_eq!(reopened.committed_root(), &committed);
     assert!(reopened.engine.object_table.get(first.to_u64()).is_some());
     assert!(reopened.engine.object_table.get(second.to_u64()).is_some(), "replayed from the journal");
     assert!(reopened.engine.terms.has(tag, first));
@@ -2366,7 +2387,7 @@ fn object_table_on_disk_is_a_region_of_records() {
     de.checkpoint().unwrap();
     let written = *de.engine.object_table.get(oid.to_u64()).unwrap();
 
-    let object_table_root = de.committed_root().object_table_root;
+    let object_table_root = de.committed_root().first_copy(BtreeKind::ObjectTable);
     let offset = object_table_root.byte_offset(de.superblock.bucket_size_log2);
     drop(de);
 
@@ -2399,21 +2420,22 @@ fn term_regions_carry_their_tree_kinds_and_the_root_carries_the_counter() {
     let oid = de.create_object(SYNC).unwrap();
     de.set_attr(oid, key, Value::Int(2025), SYNC).unwrap();
     de.checkpoint().unwrap();
-    let root = *de.committed_root();
+    let root = de.committed_root().clone();
     let bucket_size_log2 = de.superblock.bucket_size_log2;
     drop(de);
 
-    assert_eq!(root.next_term_id, FIRST_ALLOCATED_TERM_ID + 1);
+    assert_eq!(root.id_counter(mimisbrunnr_storage::IdKind::Term), FIRST_ALLOCATED_TERM_ID + 1);
     let dev = mimisbrunnr_storage::FileBlockDevice::open_read_only(small_pool_disk_path(&tmp)).unwrap();
-    Region::open(&dev, root.term_dictionary_root.byte_offset(bucket_size_log2), BtreeKind::TermDictionary)
-        .unwrap();
-    Region::open(&dev, root.term_table_root.byte_offset(bucket_size_log2), BtreeKind::TermTable).unwrap();
+    let dictionary = root.first_copy(BtreeKind::TermDictionary);
+    Region::open(&dev, dictionary.byte_offset(bucket_size_log2), BtreeKind::TermDictionary).unwrap();
+    let table = root.first_copy(BtreeKind::TermTable);
+    Region::open(&dev, table.byte_offset(bucket_size_log2), BtreeKind::TermTable).unwrap();
 }
 
-/// The root the superblock on disk holds, read through a device of its own.
-fn superblock_root_on_disk(tmp: &TempDir) -> mimisbrunnr_storage::RootPointer {
+/// The checkpoint hint the superblock on disk holds, read through a device of its own.
+fn superblock_hint_on_disk(tmp: &TempDir) -> mimisbrunnr_storage::CheckpointHint {
     let device = mimisbrunnr_storage::FileBlockDevice::open(&small_pool_disk_path(tmp), 0).unwrap();
-    *mimisbrunnr_storage::Superblock::open(&device).unwrap().active_root_pointer()
+    mimisbrunnr_storage::Superblock::open(&device).unwrap().checkpoint_hint
 }
 
 #[test]
@@ -2421,25 +2443,24 @@ fn a_hundred_checkpoints_write_no_superblock_and_a_crash_after_one_mounts_at_it(
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
     let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
-    let at_create = superblock_root_on_disk(&tmp);
+    let at_create = superblock_hint_on_disk(&tmp);
     for _ in 0..100 {
         de.create_object(SYNC).unwrap();
         de.checkpoint().unwrap();
     }
-    assert_eq!(superblock_root_on_disk(&tmp).seq, at_create.seq, "no checkpoint wrote the superblock");
-    let last = *de.committed_root();
-    assert!(last.seq >= at_create.seq + 100);
+    assert_eq!(superblock_hint_on_disk(&tmp), at_create, "no checkpoint wrote the superblock");
+    let last = de.committed_root().clone();
     de.create_object(SYNC).unwrap();
     drop(de); // the crash: no clean unmount
 
     let reopened = DiskEngine::open(&cfg_path).unwrap();
-    assert_eq!(reopened.committed_root().seq, last.seq, "mounts at the newest checkpoint");
-    assert_eq!(reopened.committed_root().lsn, last.lsn);
+    assert_eq!(reopened.jsets_read_at_mount(), None, "no hint: the journal is recovered whole");
+    assert_eq!(reopened.committed_root(), &last, "mounts at the newest checkpoint");
     assert_eq!(reopened.engine.object_count(), 101, "and replays what followed it");
 }
 
 #[test]
-fn a_clean_unmount_writes_the_hint_and_leaves_no_journal_tail() {
+fn a_clean_unmount_writes_the_hint_and_a_clean_mount_reads_one_jset() {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
     let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
@@ -2448,32 +2469,22 @@ fn a_clean_unmount_writes_the_hint_and_leaves_no_journal_tail() {
     de.add_tag(oid, tag, SYNC).unwrap();
     de.close().unwrap();
 
-    let hint = superblock_root_on_disk(&tmp);
+    let hint = superblock_hint_on_disk(&tmp);
     let reopened = DiskEngine::open(&cfg_path).unwrap();
-    assert_eq!(*reopened.committed_root(), hint, "the hint is the newest checkpoint");
-    let tail = reopened.wal.entries_from(reopened.primary_device.as_ref(), hint.lsn + 1).unwrap();
-    assert!(tail.is_empty(), "nothing after it to replay");
+    assert_eq!(reopened.jsets_read_at_mount(), Some(1), "the hinted jset alone");
+    assert_eq!(reopened.committed_root().lsn, hint.lsn, "the hint is the newest checkpoint");
     assert!(reopened.engine.terms.has(tag, oid));
-}
 
-#[test]
-fn rootpointer_survives_open_cycle() {
-    let tmp = TempDir::new().unwrap();
-    let (cfg, cfg_path) = small_pool(&tmp);
-    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
-    let _ = de.engine.register_tag("color");
-    de.checkpoint().unwrap();
-    let pre_drop = *de.committed_root();
-    drop(de);
-
-    let de2 = DiskEngine::open(&cfg_path).unwrap();
-    let post_open = *de2.committed_root();
-
-    // The slot is preserved across drop/open.
-    assert_eq!(pre_drop.postings_root, post_open.postings_root);
-    // The tag we registered is still resolvable, proving the load
-    // path went through the RootPointer slot.
-    assert!(de2.engine.resolve_tag_name("color").is_some());
+    // A crash after more checkpoints mounts at the newest, walking on from the stale hint.
+    let mut reopened = reopened;
+    let later = reopened.create_object(SYNC).unwrap();
+    reopened.checkpoint().unwrap();
+    let newest = reopened.committed_root().clone();
+    drop(reopened);
+    let again = DiskEngine::open(&cfg_path).unwrap();
+    assert_eq!(again.jsets_read_at_mount(), Some(3), "the hinted jset, the object's and the checkpoint's");
+    assert_eq!(again.committed_root(), &newest);
+    assert!(again.engine.object_table.get(later.to_u64()).is_some());
 }
 
 #[test]

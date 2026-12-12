@@ -5,8 +5,8 @@
 //!
 //! Structures whose layout still has a 32-bit checksum field store
 //! `checksum64(..) as u32` until the item rewriting each gives it the 64-bit
-//! slot (keyed and positional regions already have it): the superblock and
-//! root pointer in ENGINE12, the pool state root in POOL3, the zone map in ENGINE4.
+//! slot (keyed and positional regions and the superblock already have it): the
+//! pool state root in POOL3, the zone map in ENGINE4.
 
 use xxhash_rust::xxh3::Xxh3;
 

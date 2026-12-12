@@ -7,7 +7,7 @@
 //! [`Tail`] give each field type its image.
 
 use {
-    mimisbrunnr_storage::{BlockRef, ChunkParamsRecord, RootPointer},
+    mimisbrunnr_storage::{BlockRef, ChunkParamsRecord},
     mimisbrunnr_types::{Value, decode_value_cbor, encode_value_cbor},
 };
 
@@ -102,6 +102,11 @@ impl<'a> PayloadReader<'a> {
         let mut out = [0u8; N];
         out.copy_from_slice(self.take(N)?);
         Ok(out)
+    }
+
+    /// Every byte not yet read.
+    pub(crate) fn remaining(&self) -> &'a [u8] {
+        &self.bytes[self.position..]
     }
 
     /// The variable part's bytes, from the next 8-byte boundary.
@@ -218,21 +223,6 @@ impl Field for ChunkParamsRecord {
         Ok(Self {
             bytes: reader.get(Self::ALIGN)?,
         })
-    }
-}
-
-/// `RootPointer`: its image.
-// TODO(ENGINE12): the root list (`RootListHead` + `RootEntry` × N) replaces it.
-impl Field for RootPointer {
-    const ALIGN: usize = 8;
-    fn write(&self, writer: &mut PayloadWriter) {
-        writer.put(Self::ALIGN, bytemuck::bytes_of(self));
-    }
-    fn read(reader: &mut PayloadReader<'_>) -> Result<Self, WalError> {
-        let image: [u8; core::mem::size_of::<RootPointer>()] = reader.get(Self::ALIGN)?;
-        let mut root_pointer = RootPointer::default();
-        bytemuck::bytes_of_mut(&mut root_pointer).copy_from_slice(&image);
-        Ok(root_pointer)
     }
 }
 

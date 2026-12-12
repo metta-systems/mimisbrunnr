@@ -34,9 +34,8 @@
 //! are one pool-scoped region in the index zone; the wire
 //! keys already carry `disk_id` so the per-disk split (ALLOCATION4,
 //! ALLOCATION5) is a layout-only change with no on-disk format break. The
-//! `RootPointer` does **not** gain `bucket_alloc_root` /
-//! `freespace_lru_root` slots — per spec those fields live on the
-//! per-disk descriptor, not on the pool-wide root pointer.
+//! root list does **not** name them — per spec those roots live on the
+//! per-disk descriptor, not in the pool-wide root list.
 //!
 //! The legacy blob now carries only:
 //!
@@ -81,19 +80,15 @@ pub(crate) const POSTINGS_LEAF_AREA_OFFSET: u64 = 4 * 1024 * 1024;
 /// Number of 256 KiB leaf regions in the postings leaf area (3.75 MiB).
 pub(crate) const POSTINGS_LEAF_AREA_REGIONS: usize = 15;
 
-/// Where the postings tree lives: its root at `postings_root`, its leaves in
-/// the fixed leaf area.
-fn postings_area(
-    addressing: DiskAddressing,
-    zone_offset: u64,
-    root: &mimisbrunnr_storage::RootPointer,
-) -> Result<PostingsArea, EngineError> {
-    Ok(PostingsArea {
+/// Where the postings tree lives: its root and its leaves in the fixed areas, which the root
+/// list does not name. TODO(ENGINE4): an allocated tree named by the `Postings` root entry.
+fn postings_area(addressing: DiskAddressing) -> PostingsArea {
+    PostingsArea {
         addressing,
-        root_offset: block_ref_offset(root.postings_root, addressing)?,
-        leaf_area_offset: zone_offset + POSTINGS_LEAF_AREA_OFFSET,
+        root_offset: INDEX_AREA_OFFSET + POSTINGS_ROOT_REGION_OFFSET,
+        leaf_area_offset: INDEX_AREA_OFFSET + POSTINGS_LEAF_AREA_OFFSET,
         leaf_area_regions: POSTINGS_LEAF_AREA_REGIONS,
-    })
+    }
 }
 /// ForwardIndex per-object `ForwardOverflowRegion` chains
 /// live in this area. Sits after the tag bitmap area. Each slot holds
@@ -115,10 +110,10 @@ fn primary_addressing(superblock: &Superblock) -> DiskAddressing {
     DiskAddressing::new(superblock.disk_id, superblock.bucket_size_log2)
 }
 
-/// Where trees' regions are allocated on the primary disk: the buckets after the index zone's
+/// Where trees' regions are allocated on the primary disk: the buckets after the index area's
 /// fixed areas (the journal and those areas precede them), short of the last bucket, which
-/// holds a superblock copy. Nothing else writes there: the metadata and blob zones are unused.
-// TODO(ENGINE4): every bucket past the bootstrap ones, once the zones retire.
+/// holds a superblock copy.
+// TODO(ENGINE4): every bucket past the first usable one, once the fixed areas retire.
 #[derive(Clone, Copy)]
 struct RegionGeometry {
     addressing: DiskAddressing,
@@ -129,7 +124,7 @@ struct RegionGeometry {
 impl RegionGeometry {
     fn of(superblock: &Superblock) -> Self {
         let bucket_size = 1u64 << superblock.bucket_size_log2;
-        let fixed_areas_end = superblock.index_zone.offset + FIXED_AREAS_END;
+        let fixed_areas_end = INDEX_AREA_OFFSET + FIXED_AREAS_END;
         let last_bucket = superblock.device_capacity.saturating_sub(BLOCK_SIZE as u64) / bucket_size;
         Self {
             addressing: primary_addressing(superblock),
@@ -169,24 +164,6 @@ struct PlacedRegion {
     size_log2: u8,
 }
 
-/// The root slot naming the tree of `kind`, for the trees whose regions are allocated.
-fn root_slot(root: &mut mimisbrunnr_storage::RootPointer, kind: u16) -> Option<&mut BlockRef> {
-    use mimisbrunnr_storage::BtreeKind;
-    Some(match kind {
-        kind if kind == BtreeKind::ChunkIndex as u16 => &mut root.chunk_index_root,
-        kind if kind == BtreeKind::TermDictionary as u16 => &mut root.term_dictionary_root,
-        kind if kind == BtreeKind::TermTable as u16 => &mut root.term_table_root,
-        kind if kind == BtreeKind::Forward as u16 => &mut root.forward_index_root,
-        kind if kind == BtreeKind::Sequences as u16 => &mut root.sequences_root,
-        kind if kind == BtreeKind::ObjectTable as u16 => &mut root.object_table_root,
-        kind if kind == BtreeKind::Ontology as u16 => &mut root.ontology_root,
-        kind if kind == BtreeKind::Subscriptions as u16 => &mut root.subscriptions_root,
-        kind if kind == BtreeKind::Backpointer as u16 => &mut root.backpointer_root,
-        kind if kind == BtreeKind::PlacementRules as u16 => &mut root.placement_rules_root,
-        _ => return None,
-    })
-}
-
 /// Byte offset on the primary disk of the tree a root slot names. A slot
 /// naming another disk fails with [`StorageError::CrossDiskBlockRef`].
 ///
@@ -195,52 +172,58 @@ fn block_ref_offset(block_ref: BlockRef, addressing: DiskAddressing) -> Result<u
     Ok(addressing.block_offset(&block_ref)?)
 }
 
-/// The committed root (JOURNAL-DESIGN§1.5): the newest `Checkpoint` entry the journal holds at
-/// or after the superblock's `hint`, or the hint itself when there is none. A clean unmount
-/// leaves the hint at the newest checkpoint and no entries after it.
-// TODO(ENGINE12): the hint names the checkpoint's jset, read alone on a clean mount.
-fn find_committed_root(
-    wal: &Wal,
+/// Copies of every tree node. TODO(ENGINE15): R from the pool's disks.
+const METADATA_REPLICAS: u8 = 1;
+
+/// The primary disk's journal at mount (ENGINE-DESIGN§1.2): opened at the jset the superblock's
+/// checkpoint hint names when that jset is still there — the only one read after a clean
+/// unmount — else recovered whole; with the entries from there on and the valid jsets read
+/// from the hint (`None` for a whole recovery).
+fn mount_journal(
     device: &dyn BlockDevice,
-    hint: &mimisbrunnr_storage::RootPointer,
-) -> Result<mimisbrunnr_storage::RootPointer, EngineError> {
-    let mut root = *hint;
-    for entry in wal.entries_from(device, hint.lsn)? {
-        if entry.op_kind != WalOpKind::Checkpoint as u8 {
-            continue;
-        }
+    superblock: &Superblock,
+    read_only: bool,
+) -> Result<(Wal, Vec<WalEntry>, Option<usize>), EngineError> {
+    let hint = superblock.checkpoint_hint;
+    let (log2, buckets) = (superblock.bucket_size_log2, superblock.journal_buckets());
+    if hint.lsn != 0
+        && let Some(hinted) = Wal::open_at(device, log2, buckets, (hint.journal_index, hint.sector, hint.lsn), read_only)?
+    {
+        return Ok((hinted.wal, hinted.entries, Some(hinted.jsets_read)));
+    }
+    let wal = if read_only { Wal::open_read_only(device, log2, buckets)? } else { Wal::open(device, log2, buckets)? };
+    let entries = wal.entries_from(device, 0)?;
+    Ok((wal, entries, None))
+}
+
+/// The committed root (JOURNAL-DESIGN§1.5): the newest `Checkpoint` entry among `entries`, its
+/// `lsn` that entry's; an empty list when there is none.
+fn find_committed_root(entries: &[WalEntry]) -> Result<RootList, EngineError> {
+    let mut root = RootList::new(METADATA_REPLICAS)?;
+    for entry in entries.iter().filter(|entry| entry.op_kind == WalOpKind::Checkpoint as u8) {
         if let WalOp::Checkpoint(checkpoint) = WalOp::decode(WalOpKind::Checkpoint, &entry.payload)? {
-            root = checkpoint.root_pointer;
+            root = checkpoint.roots;
             root.lsn = entry.lsn;
-            root.recompute_crc();
         }
     }
     Ok(root)
 }
-
-/// Name the fixed postings area in `root`; every other tree slot is the `BlockRef` of a region
-/// allocated for it, or zero for a tree not yet written.
-fn seed_root_pointer(
-    root: &mut mimisbrunnr_storage::RootPointer,
-    addressing: DiskAddressing,
-    zone_offset: u64,
-) -> Result<(), EngineError> {
-    root.postings_root = addressing.block_ref(zone_offset + POSTINGS_ROOT_REGION_OFFSET, 1)?;
-    Ok(())
-}
 use mimisbrunnr_cache::BlockCache;
 use mimisbrunnr_ontology::{CompiledModule, InstallResult, OntologyModule, OntologyState, ScrubPolicy};
-use mimisbrunnr_pool::{DiskConfigEntry, PlacementRuleSet, PoolConfig, PoolManager, PoolStatus};
+use mimisbrunnr_pool::{
+    DiskConfigEntry, INDEX_AREA_LENGTH, INDEX_AREA_OFFSET, PlacementRuleSet, PoolConfig, PoolManager, PoolStatus,
+};
 use mimisbrunnr_storage::{
-    BLOCK_SIZE, BlockDevice, BlockRef, BucketAllocTable, BucketAllocator, BucketKind, DiskAddressing, FileBlockDevice, FreespaceLru,
-    Superblock, WritePoints, region::RegionParams,
+    BLOCK_SIZE, BlockDevice, BlockRef, BtreeKind, BucketAllocTable, BucketAllocator, BucketKind, CheckpointHint,
+    DiskAddressing, FileBlockDevice, FreespaceLru, IdKind, NodePtr, RootList, Superblock, WritePoints,
+    region::RegionParams,
 };
 use std::collections::BTreeMap;
 use mimisbrunnr_types::{
     ChangeInterest, DiskId, ObjectId, Query, SubscriptionId, TagId, Value,
 };
 use mimisbrunnr_unix::PathProjection;
-use mimisbrunnr_journal::{Checkpoint, Durability, OntologyDelete, OntologyPut, Wal, WalOp, WalOpKind};
+use mimisbrunnr_journal::{Checkpoint, Durability, OntologyDelete, OntologyPut, Wal, WalEntry, WalOp, WalOpKind};
 use mimisbrunnr_watch::{Retention, SubscriptionEngine};
 use serde::{Deserialize, Serialize};
 
@@ -307,9 +290,13 @@ pub struct DiskEngine {
     write_points: WritePoints,
     /// The regions trees moved to since the last checkpoint, by tree kind: the next root's.
     placed: BTreeMap<u16, PlacedRegion>,
-    /// The committed root: the newest durable `Checkpoint` entry's (JOURNAL-DESIGN§1.5). The
-    /// superblock holds it only as of the last clean unmount, as the hint mount starts from.
-    root: mimisbrunnr_storage::RootPointer,
+    /// The committed root list: the newest durable `Checkpoint` entry's (JOURNAL-DESIGN§1.5).
+    root: RootList,
+    /// Where that entry's jset is: the hint [`Self::close`] writes into the superblock.
+    hint: CheckpointHint,
+    /// Valid jsets mount read from the superblock's hint; `None` when it recovered the journal
+    /// whole.
+    jsets_read_at_mount: Option<usize>,
 }
 
 // ---------- Index-zone CBOR blob shape ----------
@@ -351,7 +338,7 @@ impl DiskEngine {
         );
 
         // 3. Read the superblock written by `PoolManager::create`.
-        let mut superblock = Superblock::open(primary_dev.as_ref())?;
+        let superblock = Superblock::open(primary_dev.as_ref())?;
         // 4. Start the journal in the superblock's journal buckets.
         let wal = Wal::format(
             primary_dev.as_ref(),
@@ -362,18 +349,9 @@ impl DiskEngine {
         // 5. Build empty engine.
         let engine = Engine::new(config.node_id);
 
-        // 6. Populate the initial `RootPointer`.
-        //
-        // Per ENGINE-DESIGN§1.2, every B+ tree root is anchored as a `BlockRef`
-        // in the active `RootPointer`. The trees are empty: their slots stay
-        // zero until a checkpoint writes each to a region allocated for it.
-        let zone_offset = superblock.index_zone.offset;
-        let active = *superblock.active_root_pointer();
-        let mut new_root = active;
-        new_root.seq = active.seq.saturating_add(1);
-        new_root.lsn = 0; // no journal entry is reflected yet: replay takes every one
-        seed_root_pointer(&mut new_root, primary_addressing(&superblock), zone_offset)?;
-        superblock.commit_root(primary_dev.as_ref(), new_root)?;
+        // 6. The root list is empty until a checkpoint names each tree written (ENGINE-DESIGN
+        //    §1.2); the superblock's hint names no checkpoint, so mount recovers the journal.
+        let root = RootList::new(METADATA_REPLICAS)?;
 
         // 7. Persist the pool config to TOML.
         config.save_toml(&config_path)?;
@@ -392,7 +370,9 @@ impl DiskEngine {
             flushed_bytes_since_checkpoint: 0,
             write_points: WritePoints::new(),
             placed: BTreeMap::new(),
-            root: new_root,
+            root,
+            hint: CheckpointHint::default(),
+            jsets_read_at_mount: None,
         };
         // 8. Every pool starts with the core ontology (ONTOLOGY-DESIGN "Modules").
         disk_engine.install_compiled_module(mimisbrunnr_ontology::core_module()?, CORE_INSTALLER, Durability::Sync)?;
@@ -416,24 +396,18 @@ impl DiskEngine {
         );
 
         let superblock = Superblock::open(primary_dev.as_ref())?;
-        let mut wal = Wal::open(
-            primary_dev.as_ref(),
-            superblock.bucket_size_log2,
-            superblock.journal_buckets(),
-        )?;
-        let root = find_committed_root(&wal, primary_dev.as_ref(), superblock.active_root_pointer())?;
+        let (mut wal, entries, jsets_read_at_mount) = mount_journal(primary_dev.as_ref(), &superblock, false)?;
+        let root = find_committed_root(&entries)?;
         // Later jsets name it as the oldest replay needs, though the journal's last ones may not.
         wal.checkpoint(root.lsn)?;
 
         let mut engine = Engine::new(config.node_id);
 
-        let zone_offset = superblock.index_zone.offset;
-
         // 1a. The trees the committed root names.
-        load_all_regions(&mut engine, &primary_dev, primary_addressing(&superblock), zone_offset, &root)?;
+        load_all_regions(&mut engine, &primary_dev, primary_addressing(&superblock), &root)?;
 
         // 1b. Restore everything else from the legacy CBOR blob (if any).
-        let index_blob = read_index_blob(primary_dev.as_ref(), &superblock)?;
+        let index_blob = read_index_blob(primary_dev.as_ref())?;
         let mut blobs: HashMap<u64, Vec<u8>> = HashMap::new();
         if let Some(blob) = index_blob {
             blobs = blob.blobs.clone();
@@ -454,11 +428,13 @@ impl DiskEngine {
             flushed_bytes_since_checkpoint: 0,
             write_points: WritePoints::new(),
             placed: BTreeMap::new(),
+            hint: superblock.checkpoint_hint,
             root,
+            jsets_read_at_mount,
         };
 
         // 2. Replay WAL entries past the last applied LSN.
-        de.replay_wal()?;
+        de.replay_wal(entries)?;
         de.load_placement_rules()?;
         Ok(de)
     }
@@ -504,22 +480,16 @@ impl DiskEngine {
         let primary_dev = cached(Arc::new(FileBlockDevice::open_read_only(&primary_entry.path)?));
 
         let superblock = Superblock::open(primary_dev.as_ref())?;
-        let wal = Wal::open_read_only(
-            primary_dev.as_ref(),
-            superblock.bucket_size_log2,
-            superblock.journal_buckets(),
-        )?;
-        let root = find_committed_root(&wal, primary_dev.as_ref(), superblock.active_root_pointer())?;
+        let (wal, entries, jsets_read_at_mount) = mount_journal(primary_dev.as_ref(), &superblock, true)?;
+        let root = find_committed_root(&entries)?;
 
         let mut engine = Engine::new(config.node_id);
 
-        let zone_offset = superblock.index_zone.offset;
-
         // The trees the committed root names.
-        load_all_regions(&mut engine, &primary_dev, primary_addressing(&superblock), zone_offset, &root)?;
+        load_all_regions(&mut engine, &primary_dev, primary_addressing(&superblock), &root)?;
 
         // Restore everything else from the legacy CBOR blob (if any).
-        let index_blob = read_index_blob(primary_dev.as_ref(), &superblock)?;
+        let index_blob = read_index_blob(primary_dev.as_ref())?;
         let mut blobs: HashMap<u64, Vec<u8>> = HashMap::new();
         if let Some(blob) = index_blob {
             blobs = blob.blobs.clone();
@@ -540,12 +510,14 @@ impl DiskEngine {
             flushed_bytes_since_checkpoint: 0,
             write_points: WritePoints::new(),
             placed: BTreeMap::new(),
+            hint: superblock.checkpoint_hint,
             root,
+            jsets_read_at_mount,
         };
 
         // Replay WAL entries past last_applied_lsn — purely in-memory; the
         // WAL is read-only so no on-disk side effects occur.
-        de.replay_wal()?;
+        de.replay_wal(entries)?;
         de.load_placement_rules()?;
         Ok(de)
     }
@@ -562,8 +534,7 @@ impl DiskEngine {
     /// Append `node`'s pending changes to its region, or move it to a freshly allocated one
     /// (ENGINE-DESIGN§1.2); a move is recorded for the next checkpoint's root.
     fn write_node(&mut self, node: IndexNode) -> Result<(), EngineError> {
-        let zone_offset = self.superblock.index_zone.offset;
-        let active = self.root;
+        let zone_offset = INDEX_AREA_OFFSET;
         let addressing = primary_addressing(&self.superblock);
         let shared: Arc<dyn BlockDevice> = Arc::clone(&self.primary_device) as _;
         let mut place = region_placer(
@@ -578,7 +549,7 @@ impl DiskEngine {
                 self.engine.chunk_index.flush_to_region(&shared, &mut place)?;
             }
             IndexNode::Terms => {
-                self.engine.terms.flush_to_regions(&shared, &mut place, postings_area(addressing, zone_offset, &active)?)?;
+                self.engine.terms.flush_to_regions(&shared, &mut place, postings_area(addressing))?;
             }
             IndexNode::Forward => {
                 self.engine.forward_index.flush_to_region(
@@ -632,15 +603,11 @@ impl DiskEngine {
             return Err(EngineError::ReadOnly);
         }
 
-        let zone_offset = self.superblock.index_zone.offset;
-        let zone_length = self.superblock.index_zone.length;
+        let zone_offset = INDEX_AREA_OFFSET;
+        let zone_length = INDEX_AREA_LENGTH;
 
-        // The forward-overflow area is the last of the zone's fixed areas.
-        if zone_length < FIXED_AREAS_END {
-            return Err(EngineError::NotImplemented(
-                "index zone too small for the fixed-offset layout (needs ≥ 16 MiB for the postings and forward overflow areas)",
-            ));
-        }
+        // The forward-overflow area is the last of the index area's fixed areas.
+        const _: () = assert!(INDEX_AREA_LENGTH >= FIXED_AREAS_END);
 
         // 1. Flush every tree: an append to its region, or a move to a freshly allocated one
         //    whose `BlockRef` the next root takes (ENGINE-DESIGN§1.2).
@@ -663,7 +630,7 @@ impl DiskEngine {
         self.engine.ontology.flush_to_region(dev, &mut place)?;
         self.engine.subscriptions.flush_to_region(&shared, &mut place)?;
         // TODO(ENGINE5): written only once backpointers change.
-        if !self.engine.backpointer_table.is_empty() || !self.root.backpointer_root.is_null() {
+        if !self.engine.backpointer_table.is_empty() || self.root.get(BtreeKind::Backpointer).is_some() {
             self.engine.backpointer_table.flush_to_region(dev, &mut place)?;
         }
         // Placement rules name tags by uid (QUERY-DESIGN§1.2).
@@ -717,25 +684,14 @@ impl DiskEngine {
 
     /// Reload the index state from disk (overwrites in-memory state).
     pub fn load_index_state(&mut self) -> Result<(), EngineError> {
-        let zone_offset = self.superblock.index_zone.offset;
-        let root = self.root;
-
         // Migrated indices and tables first.
-        load_all_regions(
-            &mut self.engine,
-            &self.primary_device,
-            primary_addressing(&self.superblock),
-            zone_offset,
-            &root,
-        )?;
+        load_all_regions(&mut self.engine, &self.primary_device, primary_addressing(&self.superblock), &self.root)?;
 
         // Legacy CBOR blob (oplog + unix_paths + scalars + transient
         // blob map). Object/location/ontology/subscriptions/backpointer
         // fields already loaded from their dedicated regions; the
         // legacy-blob applier no longer touches them.
-        if let Some(blob) =
-            read_index_blob(self.primary_device.as_ref(), &self.superblock)?
-        {
+        if let Some(blob) = read_index_blob(self.primary_device.as_ref())? {
             self.blobs = blob.blobs.clone();
             apply_index_blob(&mut self.engine, blob);
         }
@@ -746,7 +702,7 @@ impl DiskEngine {
     /// queries' tag uids through the ontology; a root without the slot
     /// leaves the rule set empty.
     fn load_placement_rules(&mut self) -> Result<(), EngineError> {
-        let root = self.root.placement_rules_root;
+        let root = self.root.first_copy(BtreeKind::PlacementRules);
         if root.is_null() {
             return Ok(());
         }
@@ -792,11 +748,9 @@ impl DiskEngine {
 
     /// Replay every journal entry after the committed root's LSN (JOURNAL-DESIGN§1.5) and past
     /// `last_applied_lsn` against the engine.
-    fn replay_wal(&mut self) -> Result<(), EngineError> {
-        let root_lsn = self.root.lsn;
-        let start = self.engine.last_applied_lsn.max(root_lsn).saturating_add(1);
-        let entries = self.wal.entries_from(self.primary_device.as_ref(), start)?;
-        for entry in entries {
+    fn replay_wal(&mut self, entries: Vec<WalEntry>) -> Result<(), EngineError> {
+        let start = self.engine.last_applied_lsn.max(self.root.lsn).saturating_add(1);
+        for entry in entries.into_iter().filter(|entry| entry.lsn >= start) {
             let kind = WalOpKind::from_u8(entry.op_kind)?;
             let lsn = entry.lsn;
             // Engine-only ops; checkpoint and others are handled separately.
@@ -849,51 +803,34 @@ impl DiskEngine {
         self.flushed_bytes_since_checkpoint = 0;
         self.wal.set_pins(self.engine.journal_pins());
 
-        // 2. Build a fresh root pointer carrying the LSN we're about to
-        //    checkpoint at. Slots for trees that don't exist yet stay
-        //    `BlockRef::ZERO` (see `create`).
-        //
-        // Note: `bucket_alloc_root` / `freespace_lru_root` are
-        // **not** RootPointer fields — per ALLOCATION-DESIGN§1.2 / ALLOCATION-DESIGN§1.4 those
-        // roots live on `DiskDescriptorOnDisk.{buckets_root,
-        // freespace_root}`, not on the pool-wide root pointer. The
-        // pool-scoped simplification keeps both regions in the
-        // index zone instead, so the per-disk root fields stay
-        // zeroed until ALLOCATION4 / ALLOCATION5 split the trees per disk.
-        let next_lsn = self.wal.next_lsn();
-        let mut new_root = self.root;
-        new_root.seq = new_root.seq.saturating_add(1);
-        new_root.lsn = next_lsn;
-        // Trees that moved take their new regions; the regions they left are freed once the
-        // root commits.
+        // 2. The new root list (ENGINE-DESIGN§1.2): trees that moved take their new regions,
+        //    the regions they left are freed once it commits. The allocation tables are not in
+        //    it: they are rooted per disk (ALLOCATION4, ALLOCATION5).
+        let mut new_root = self.root.clone();
+        new_root.lsn = self.wal.next_lsn();
         let mut replaced = Vec::new();
         for (kind, placed) in &self.placed {
-            if let Some(slot) = root_slot(&mut new_root, *kind) {
-                if !slot.is_null() {
-                    replaced.push(PlacedRegion { block_ref: *slot, size_log2: placed.size_log2 });
-                }
-                *slot = placed.block_ref;
+            let tree = BtreeKind::from_u16(*kind)?;
+            if let Some(left) = new_root.get(tree) {
+                replaced.extend(left.copies().iter().map(|&block_ref| PlacedRegion { block_ref, size_log2: placed.size_log2 }));
             }
+            new_root.set(tree, NodePtr::new(&[placed.block_ref])?)?;
         }
-        new_root.next_term_id = self.engine.terms.next_term_id();
-        new_root.recompute_crc();
+        new_root.set_id_counter(IdKind::Term, self.engine.terms.next_term_id());
+        // TODO(ENGINE7): every other id counter.
 
         // 3. Commit: the root is committed once the jset holding its `Checkpoint` entry is
         //    durable (JOURNAL-DESIGN§1.5); the superblock is not written.
-        let checkpoint = WalOp::Checkpoint(Checkpoint {
-            gc_reserve_buckets: 0,
-            root_pointer: new_root,
-        });
-        let lsn = self.wal.append(
-            self.primary_device.as_ref(),
-            &checkpoint,
-            self.engine.clock.now(),
-        )?;
+        let checkpoint = WalOp::Checkpoint(Checkpoint { gc_reserve_buckets: 0, roots: new_root.clone() });
+        let lsn = self.wal.append(self.primary_device.as_ref(), &checkpoint, self.engine.clock.now())?;
+        let (journal_index, sector) = self.wal.jset_position(lsn).ok_or(EngineError::NotImplemented(
+            "the checkpoint entry's jset is not the newest written",
+        ))?;
+        self.hint = CheckpointHint { lsn, journal_index, sector, _reserved: 0 };
 
         // 4. Later jsets name this checkpoint's as the oldest replay needs.
         self.wal.checkpoint(lsn)?;
         new_root.lsn = lsn;
-        new_root.recompute_crc();
         self.root = new_root;
         self.placed.clear();
         // The table on disk still counts them until the next checkpoint writes it: a leak on
@@ -908,22 +845,28 @@ impl DiskEngine {
         Ok(())
     }
 
-    /// Clean unmount (JOURNAL-DESIGN§1.5): checkpoint, then write the committed root into
-    /// every superblock copy as the hint the next mount starts from, with nothing after it to
+    /// Clean unmount (JOURNAL-DESIGN§1.5): checkpoint, then write where its entry's jset is into
+    /// every superblock copy as the hint the next mount reads alone, with nothing after it to
     /// replay. A read-only engine just closes.
     pub fn close(mut self) -> Result<(), EngineError> {
         if self.read_only {
             return Ok(());
         }
         self.checkpoint()?;
-        let root = self.root;
-        self.superblock.commit_root(self.primary_device.as_ref(), root)?;
+        let hint = self.hint;
+        self.superblock.write_hint(self.primary_device.as_ref(), hint)?;
         Ok(())
     }
 
-    /// The committed root: the newest durable checkpoint's (JOURNAL-DESIGN§1.5).
-    pub fn committed_root(&self) -> &mimisbrunnr_storage::RootPointer {
+    /// The committed root list: the newest durable checkpoint's (JOURNAL-DESIGN§1.5).
+    pub fn committed_root(&self) -> &RootList {
         &self.root
+    }
+
+    /// Valid jsets mount read from the superblock's checkpoint hint: 1 after a clean unmount;
+    /// `None` when it recovered the journal whole.
+    pub fn jsets_read_at_mount(&self) -> Option<usize> {
+        self.jsets_read_at_mount
     }
 
     // -------------------------------------------------------------------
@@ -1393,80 +1336,65 @@ impl DiskEngine {
 /// BTREE-DESIGN§1 B+ tree region. Used by [`DiskEngine::open`],
 /// [`DiskEngine::open_read_only`] and [`DiskEngine::load_index_state`].
 ///
-/// Indices and tables are read from the offsets named by the
-/// active `RootPointer.*_root` slots. A `BlockRef::ZERO` slot
-/// indicates a tree that was never initialised → return
-/// `default()` (empty). Pools created before the slots were populated
-/// therefore start blank; recreate the pool to load existing data.
+/// Each tree is read from the region its root-list entry names (ENGINE-DESIGN§1.2); a tree
+/// the list does not name loads empty.
 ///
-/// The bootstrap roots (`bucket_alloc`, `freespace_lru`) stay at fixed
-/// offsets in the index zone; per ALLOCATION-DESIGN§1.2 they're meant to live on
-/// per-disk roots (`DiskDescriptorOnDisk.{buckets_root, freespace_root}`)
-/// — the per-disk split is ALLOCATION4 / ALLOCATION5.
+/// The allocation tables (`bucket_alloc`, `freespace_lru`) stay at fixed offsets in the index
+/// area; per ALLOCATION-DESIGN§1.2 they're rooted per disk
+/// (`DiskDescriptorOnDisk.{buckets_root, freespace_root}`) — ALLOCATION4 / ALLOCATION5.
 fn load_all_regions(
     engine: &mut Engine,
     device: &Arc<PrimaryDevice>,
     addressing: DiskAddressing,
-    zone_offset: u64,
-    root: &mimisbrunnr_storage::RootPointer,
+    root: &RootList,
 ) -> Result<(), EngineError> {
-    let root = *root;
-    let offset = |block_ref: BlockRef| block_ref_offset(block_ref, addressing);
+    // The region `root` names for `tree`, or `None` for a tree never written.
+    let region = |tree: BtreeKind| -> Result<Option<u64>, EngineError> {
+        let block_ref = root.first_copy(tree);
+        if block_ref.is_null() { Ok(None) } else { block_ref_offset(block_ref, addressing).map(Some) }
+    };
     let shared: Arc<dyn BlockDevice> = Arc::clone(device) as _;
-    engine.chunk_index = if root.chunk_index_root.is_null() {
-        ChunkIndex::default()
-    } else {
-        ChunkIndex::load_from_region(&shared, offset(root.chunk_index_root)?)?
+    engine.chunk_index = match region(BtreeKind::ChunkIndex)? {
+        Some(offset) => ChunkIndex::load_from_region(&shared, offset)?,
+        None => ChunkIndex::default(),
     };
-    engine.terms = if root.term_dictionary_root.is_null() || root.term_table_root.is_null() {
-        TermIndex::default()
-    } else {
-        TermIndex::load_from_regions(
+    engine.terms = match (region(BtreeKind::TermDictionary)?, region(BtreeKind::TermTable)?) {
+        (Some(dictionary), Some(table)) => TermIndex::load_from_regions(
             &shared,
-            offset(root.term_dictionary_root)?,
-            offset(root.term_table_root)?,
-            postings_area(addressing, zone_offset, &root)?,
-            root.next_term_id,
-        )?
+            dictionary,
+            table,
+            postings_area(addressing),
+            root.id_counter(IdKind::Term),
+        )?,
+        _ => TermIndex::default(),
     };
-    engine.forward_index = if root.forward_index_root.is_null() {
-        ForwardIndex::default()
-    } else {
-        ForwardIndex::load_from_region(&shared, addressing, offset(root.forward_index_root)?)?
+    engine.forward_index = match region(BtreeKind::Forward)? {
+        Some(offset) => ForwardIndex::load_from_region(&shared, addressing, offset)?,
+        None => ForwardIndex::default(),
     };
-    engine.sequences = if root.sequences_root.is_null() {
-        SequenceIndex::default()
-    } else {
-        SequenceIndex::load_from_region(&shared, offset(root.sequences_root)?)?
+    engine.sequences = match region(BtreeKind::Sequences)? {
+        Some(offset) => SequenceIndex::load_from_region(&shared, offset)?,
+        None => SequenceIndex::default(),
     };
-    engine.object_table = if root.object_table_root.is_null() {
-        ObjectTable::default()
-    } else {
-        ObjectTable::load_from_region(device, offset(root.object_table_root)?)?
+    engine.object_table = match region(BtreeKind::ObjectTable)? {
+        Some(offset) => ObjectTable::load_from_region(device, offset)?,
+        None => ObjectTable::default(),
     };
-    engine.ontology = if root.ontology_root.is_null() {
-        OntologyState::default()
-    } else {
-        OntologyState::load_from_region(device, offset(root.ontology_root)?)?
+    engine.ontology = match region(BtreeKind::Ontology)? {
+        Some(offset) => OntologyState::load_from_region(device, offset)?,
+        None => OntologyState::default(),
     };
     engine.refresh_closures()?;
-    engine.subscriptions = if root.subscriptions_root.is_null() {
-        SubscriptionEngine::default()
-    } else {
-        SubscriptionEngine::load_from_region(&shared, offset(root.subscriptions_root)?)?
+    engine.subscriptions = match region(BtreeKind::Subscriptions)? {
+        Some(offset) => SubscriptionEngine::load_from_region(&shared, offset)?,
+        None => SubscriptionEngine::default(),
     };
-    engine.backpointer_table = if root.backpointer_root.is_null() {
-        BackpointerTable::default()
-    } else {
-        BackpointerTable::load_from_region(device, offset(root.backpointer_root)?)?
+    engine.backpointer_table = match region(BtreeKind::Backpointer)? {
+        Some(offset) => BackpointerTable::load_from_region(device, offset)?,
+        None => BackpointerTable::default(),
     };
-    // Bootstrap roots stay at fixed offsets (ALLOCATION4 / ALLOCATION5 split them per disk).
-    engine.bucket_alloc =
-        BucketAllocTable::load_from_region(device, zone_offset + BUCKET_ALLOC_REGION_OFFSET)
-            .map_err(EngineError::from)?;
-    engine.freespace_lru =
-        FreespaceLru::load_from_region(device, zone_offset + FREESPACE_LRU_REGION_OFFSET)
-            .map_err(EngineError::from)?;
+    engine.bucket_alloc = BucketAllocTable::load_from_region(device, INDEX_AREA_OFFSET + BUCKET_ALLOC_REGION_OFFSET)?;
+    engine.freespace_lru = FreespaceLru::load_from_region(device, INDEX_AREA_OFFSET + FREESPACE_LRU_REGION_OFFSET)?;
     Ok(())
 }
 
@@ -1487,15 +1415,9 @@ fn build_index_blob(
     })
 }
 
-fn read_index_blob(
-    device: &dyn BlockDevice,
-    superblock: &Superblock,
-) -> Result<Option<IndexBlob>, EngineError> {
-    let zone_offset = superblock.index_zone.offset;
-    let zone_length = superblock.index_zone.length;
-    if zone_length < LEGACY_CBOR_BLOB_OFFSET + 8 {
-        return Ok(None);
-    }
+fn read_index_blob(device: &dyn BlockDevice) -> Result<Option<IndexBlob>, EngineError> {
+    let zone_offset = INDEX_AREA_OFFSET;
+    let zone_length = INDEX_AREA_LENGTH;
     let blob_offset = zone_offset + LEGACY_CBOR_BLOB_OFFSET;
     let blob_room = zone_length - LEGACY_CBOR_BLOB_OFFSET;
     let mut header = [0u8; 8];

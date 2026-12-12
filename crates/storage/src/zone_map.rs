@@ -31,8 +31,8 @@ pub struct ZoneMapEntry {
 
 const_assert_eq!(core::mem::size_of::<ZoneMapEntry>(), 32);
 
-/// Continuation block listing additional (non-contiguous) zone extents.
-/// Written when [`super::Superblock::zone_map_offset`] is non-zero.
+/// Continuation block listing additional (non-contiguous) zone extents. Nothing references it:
+/// the superblock carries no zones. TODO(ENGINE4): retired with the zones.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, Debug)]
 pub struct ZoneMap {

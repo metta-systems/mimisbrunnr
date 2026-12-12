@@ -6,7 +6,7 @@
 //! - FORMAT-DESIGN§1 — block headers, kind enumerations, the XXH3-64 block
 //!   checksum, B+ tree node and
 //!   sorted-run envelopes (structs only — see crate docs for deferred items).
-//! - ENGINE-DESIGN§1 — superblock, zone map, atomic root commit (steps 5–6).
+//! - ENGINE-DESIGN§1 — superblock with its checkpoint hint, the root list, zone map.
 //! - ALLOCATION-DESIGN§1 (partial) — bucket alloc record, data-type enum, generation
 //!   check, in-memory `BucketAllocTable` placeholder.
 //!
@@ -31,6 +31,8 @@ pub mod page_region;
 mod pod;
 mod preamble;
 pub mod region;
+mod chunk_params;
+mod root_list;
 mod root_pointer;
 mod superblock;
 mod zone_map;
@@ -67,7 +69,9 @@ pub use {
         LAYOUT_VERSION, MAGIC_JOURNAL_SET, MAGIC_PAGE_RUN_INDEX, MAGIC_REGION, MAGIC_RUN_INDEX,
         MAGIC_SUPERBLOCK, Preamble, Structure,
     },
-    root_pointer::{BlobRef, BlockRef, RootPointer},
-    superblock::{ChunkParamsRecord, JOURNAL_BUCKETS_MAX, SUPERBLOCK_MAGIC_FULL, Superblock},
+    chunk_params::ChunkParamsRecord,
+    root_list::{IdKind, RootEntry, RootList, RootListHead},
+    root_pointer::{BlobRef, BlockRef},
+    superblock::{CheckpointHint, JOURNAL_BUCKETS_MAX, SUPERBLOCK_MAGIC_FULL, Superblock, SuperblockIdentity},
     zone_map::{ZoneExtent, ZoneMap, ZoneMapEntry},
 };

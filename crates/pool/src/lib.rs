@@ -33,5 +33,5 @@ pub use {
         DISKS_OVERFLOW_REGION_SIZE, POOL_STATE_ROOT_INLINE_DISKS, POOL_STATE_ROOT_SIZE,
         PoolStateRoot, flush_disks_overflow_to_region, load_disks_overflow_from_region,
     },
-    tier::{DiskRuntime, PoolManager, PoolStatus, TierBreakdown},
+    tier::{DiskRuntime, INDEX_AREA_LENGTH, INDEX_AREA_OFFSET, PoolManager, PoolStatus, TierBreakdown},
 };

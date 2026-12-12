@@ -24,7 +24,7 @@ use mimisbrunnr::{
     meta::ObjectRecord,
     ontology::TagSemantics,
     pool::{PoolConfig, PoolStatus},
-    storage::{BlockDevice, BtreeKind, RootPointer, Superblock, region::Region},
+    storage::{BlockDevice, RootList, Superblock, region::Region},
     types::{
         Assertion, CompressionState, DiskId, MediaType, ObjectId, ObjectState, StorageTier, TagId,
         Value,
@@ -98,7 +98,8 @@ pub struct PoolSnapshot {
 /// and the region's fill.
 #[derive(Debug, Clone)]
 pub struct TreeView {
-    pub name: &'static str,
+    /// The tree's `BtreeKind`.
+    pub name: String,
     pub disk_id: u16,
     pub bucket_no: u32,
     pub sector: u16,
@@ -130,41 +131,35 @@ pub struct DiskSummary {
     pub state: String,
     /// Decoded superblock (only the primary disk for now — TODO(TOOLING7)).
     pub superblock: Option<SuperblockView>,
-    pub root_pointer: Option<RootPointerView>,
+    /// The committed root list, on the primary disk.
+    pub root_list: Option<RootListView>,
 }
 
 /// Decoded view of the fields most useful to an operator.
 #[derive(Debug, Clone)]
 pub struct SuperblockView {
     pub fs_uuid: [u8; 16],
+    pub disk_uuid: [u8; 16],
     pub node_id: u16,
     pub disk_id: u16,
-    pub media_type: MediaType,
-    pub tier: StorageTier,
     pub device_capacity: u64,
     pub creation_timestamp_ns: i64,
-    pub last_mount_timestamp_ns: i64,
-    pub mount_count: u64,
     pub bucket_size_log2: u8,
-    pub btree_node_size_log2: u8,
+    pub first_usable_bucket: u32,
     pub journal_buckets: Vec<u32>,
-    pub index_zone_offset: u64,
-    pub index_zone_length: u64,
-    pub metadata_zone_offset: u64,
-    pub metadata_zone_length: u64,
-    pub blob_zone_offset: u64,
-    pub blob_zone_length: u64,
+    /// The checkpoint hint: `(lsn, journal_index, sector)`.
+    pub checkpoint_hint: (u64, u16, u16),
     pub fs_format_version: u32,
 }
 
-/// Decoded `RootPointer` summary.
+/// The committed root list's summary.
 #[derive(Debug, Clone)]
-pub struct RootPointerView {
-    pub seq: u64,
+pub struct RootListView {
     pub lsn: u64,
-    pub flags: u32,
-    /// `(field_name, "disk_id:bucket_no+sector@gen")` for each B+ tree root slot.
-    pub roots: Vec<(&'static str, String)>,
+    pub metadata_replicas: u8,
+    pub id_counters: [u64; 8],
+    /// `(tree kind, "disk_id:bucket_no+sector@gen" of each copy)` per entry.
+    pub roots: Vec<(String, String)>,
 }
 
 /// Snapshot of the journal's state.
@@ -283,24 +278,13 @@ pub fn build_snapshot(engine: &DiskEngine) -> Result<PoolSnapshot, EngineError> 
 
 /// Every named tree the primary disk's active root names, opened at its bucket.
 fn collect_trees(engine: &DiskEngine) -> Vec<TreeView> {
-    let root = engine.committed_root();
-    let slots = [
-        ("chunk_index", root.chunk_index_root, BtreeKind::ChunkIndex),
-        ("term_dictionary", root.term_dictionary_root, BtreeKind::TermDictionary),
-        ("term_table", root.term_table_root, BtreeKind::TermTable),
-        ("forward_index", root.forward_index_root, BtreeKind::Forward),
-        ("sequences", root.sequences_root, BtreeKind::Sequences),
-        ("object_table", root.object_table_root, BtreeKind::ObjectTable),
-        ("ontology", root.ontology_root, BtreeKind::Ontology),
-        ("subscriptions", root.subscriptions_root, BtreeKind::Subscriptions),
-        ("backpointer", root.backpointer_root, BtreeKind::Backpointer),
-        ("placement_rules", root.placement_rules_root, BtreeKind::PlacementRules),
-    ];
     let bucket_size_log2 = engine.superblock.bucket_size_log2;
-    slots
-        .into_iter()
-        .filter(|(_, slot, _)| !slot.is_null())
-        .map(|(name, slot, kind)| {
+    engine
+        .committed_root()
+        .entries()
+        .iter()
+        .map(|entry| {
+            let (name, slot, kind) = (format!("{:?}", entry.tree), entry.root.copies()[0], entry.tree);
             let bucket = engine.engine.bucket_alloc.get(slot.bucket_no).map(|entry| {
                 let kind = entry.kind().map_or_else(|error| error.to_string(), |kind| format!("{kind:?}"));
                 (kind, entry.live_sectors())
@@ -355,17 +339,9 @@ fn collect_disks(engine: &DiskEngine, cfg: &PoolConfig) -> Vec<DiskSummary> {
             .map(|r| format!("{:?}", r.state))
             .unwrap_or_else(|| "Unknown".to_string());
         let (sb, root) = if Some(entry.id) == primary_id {
-            (
-                Some(superblock_view(&engine.superblock)),
-                Some(root_pointer_view(engine.committed_root())),
-            )
-        } else if let Some(disk_sb) = engine.pool.disk_superblock(entry.id) {
-            (
-                Some(superblock_view(disk_sb)),
-                Some(root_pointer_view(disk_sb.active_root_pointer())),
-            )
+            (Some(superblock_view(&engine.superblock)), Some(root_list_view(engine.committed_root())))
         } else {
-            (None, None)
+            (engine.pool.disk_superblock(entry.id).map(superblock_view), None)
         };
         out.push(DiskSummary {
             disk_id: entry.id,
@@ -376,65 +352,44 @@ fn collect_disks(engine: &DiskEngine, cfg: &PoolConfig) -> Vec<DiskSummary> {
             used_bytes: used,
             state,
             superblock: sb,
-            root_pointer: root,
+            root_list: root,
         });
     }
     out
 }
 
 fn superblock_view(sb: &Superblock) -> SuperblockView {
+    let hint = sb.checkpoint_hint;
     SuperblockView {
         fs_uuid: sb.fs_uuid,
+        disk_uuid: sb.disk_uuid,
         node_id: sb.node_id,
         disk_id: sb.disk_id,
-        media_type: sb.media_type().unwrap_or(MediaType::Ssd),
-        tier: sb.tier().unwrap_or(StorageTier::Hot),
         device_capacity: sb.device_capacity,
         creation_timestamp_ns: sb.creation_timestamp_ns,
-        last_mount_timestamp_ns: sb.last_mount_timestamp_ns,
-        mount_count: sb.mount_count,
         bucket_size_log2: sb.bucket_size_log2,
-        btree_node_size_log2: sb.btree_node_size_log2,
+        first_usable_bucket: sb.first_usable_bucket,
         journal_buckets: sb.journal_buckets().to_vec(),
-        index_zone_offset: sb.index_zone.offset,
-        index_zone_length: sb.index_zone.length,
-        metadata_zone_offset: sb.metadata_zone.offset,
-        metadata_zone_length: sb.metadata_zone.length,
-        blob_zone_offset: sb.blob_zone.offset,
-        blob_zone_length: sb.blob_zone.length,
+        checkpoint_hint: (hint.lsn, hint.journal_index, hint.sector),
         fs_format_version: sb.fs_format_version,
     }
 }
 
-fn root_pointer_view(rp: &RootPointer) -> RootPointerView {
-    let fmt = |block_ref: &mimisbrunnr::storage::BlockRef| -> String {
-        format!(
-            "{}:{}+{}@{}",
-            block_ref.disk_id, block_ref.bucket_no, block_ref.sector, block_ref.generation
-        )
-    };
-    let roots = vec![
-        ("object_table_root", fmt(&rp.object_table_root)),
-        ("object_history_root", fmt(&rp.object_history_root)),
-        ("forward_index_root", fmt(&rp.forward_index_root)),
-        ("postings_root", fmt(&rp.postings_root)),
-        ("term_dictionary_root", fmt(&rp.term_dictionary_root)),
-        ("term_table_root", fmt(&rp.term_table_root)),
-        ("chunk_index_root", fmt(&rp.chunk_index_root)),
-        ("backpointer_root", fmt(&rp.backpointer_root)),
-        ("ontology_root", fmt(&rp.ontology_root)),
-        ("subscriptions_root", fmt(&rp.subscriptions_root)),
-        ("pool_state_root", fmt(&rp.pool_state_root)),
-        ("snapshot_chain_root", fmt(&rp.snapshot_chain_root)),
-        ("placement_rules_root", fmt(&rp.placement_rules_root)),
-        ("cluster_peers_root", fmt(&rp.cluster_peers_root)),
-    ];
-    RootPointerView {
-        seq: rp.seq,
-        lsn: rp.lsn,
-        flags: rp.flags,
-        roots,
-    }
+fn root_list_view(root: &RootList) -> RootListView {
+    let roots = root
+        .entries()
+        .iter()
+        .map(|entry| {
+            let copies: Vec<String> = entry
+                .root
+                .copies()
+                .iter()
+                .map(|copy| format!("{}:{}+{}@{}", copy.disk_id, copy.bucket_no, copy.sector, copy.generation))
+                .collect();
+            (format!("{:?}", entry.tree), copies.join(", "))
+        })
+        .collect();
+    RootListView { lsn: root.lsn, metadata_replicas: root.metadata_replicas(), id_counters: root.id_counters, roots }
 }
 
 fn collect_tags(engine: &DiskEngine) -> Result<Vec<TagSnapshot>, EngineError> {
@@ -1014,66 +969,30 @@ impl AnalyzerApp {
             if let Some(sb) = &d.superblock {
                 ui.strong("Superblock");
                 draw_kv(ui, "fs_uuid", hex16(&sb.fs_uuid));
+                draw_kv(ui, "disk_uuid", hex16(&sb.disk_uuid));
                 draw_kv(ui, "node_id", sb.node_id.to_string());
                 draw_kv(ui, "disk_id", sb.disk_id.to_string());
-                draw_kv(ui, "media_type", format!("{:?}", sb.media_type));
-                draw_kv(ui, "tier", sb.tier.name());
                 draw_kv(ui, "device_capacity", format_bytes(sb.device_capacity));
                 draw_kv(ui, "creation_ns", sb.creation_timestamp_ns.to_string());
-                draw_kv(ui, "last_mount_ns", sb.last_mount_timestamp_ns.to_string());
-                draw_kv(ui, "mount_count", sb.mount_count.to_string());
                 draw_kv(ui, "bucket_size_log2", sb.bucket_size_log2.to_string());
-                draw_kv(
-                    ui,
-                    "btree_node_size_log2",
-                    sb.btree_node_size_log2.to_string(),
-                );
-                draw_kv(
-                    ui,
-                    "journal_buckets",
-                    format!("{:?}", sb.journal_buckets),
-                );
-                draw_kv(
-                    ui,
-                    "index_zone",
-                    format!(
-                        "@{:#x} len {}",
-                        sb.index_zone_offset,
-                        format_bytes(sb.index_zone_length)
-                    ),
-                );
-                draw_kv(
-                    ui,
-                    "metadata_zone",
-                    format!(
-                        "@{:#x} len {}",
-                        sb.metadata_zone_offset,
-                        format_bytes(sb.metadata_zone_length)
-                    ),
-                );
-                draw_kv(
-                    ui,
-                    "blob_zone",
-                    format!(
-                        "@{:#x} len {}",
-                        sb.blob_zone_offset,
-                        format_bytes(sb.blob_zone_length)
-                    ),
-                );
+                draw_kv(ui, "first_usable_bucket", sb.first_usable_bucket.to_string());
+                draw_kv(ui, "journal_buckets", format!("{:?}", sb.journal_buckets));
+                let (hint_lsn, hint_index, hint_sector) = sb.checkpoint_hint;
+                draw_kv(ui, "checkpoint_hint", format!("lsn {hint_lsn} at journal {hint_index} sector {hint_sector}"));
                 draw_kv(ui, "fs_format_version", sb.fs_format_version.to_string());
             } else {
                 ui.weak("Superblock view not available for this disk.");
             }
 
             ui.add_space(8.0);
-            if let Some(rp) = &d.root_pointer {
-                ui.strong("Active RootPointer");
-                draw_kv(ui, "seq", rp.seq.to_string());
-                draw_kv(ui, "lsn", rp.lsn.to_string());
-                draw_kv(ui, "flags", format!("{:#x}", rp.flags));
+            if let Some(root_list) = &d.root_list {
+                ui.strong("Committed root list");
+                draw_kv(ui, "lsn", root_list.lsn.to_string());
+                draw_kv(ui, "metadata_replicas", root_list.metadata_replicas.to_string());
+                draw_kv(ui, "id_counters", format!("{:?}", root_list.id_counters));
                 ui.add_space(4.0);
-                ui.label("B+ tree root slots (disk:bucket+sector@gen):");
-                for (name, value) in &rp.roots {
+                ui.label("Root entries (disk:bucket+sector@gen):");
+                for (name, value) in &root_list.roots {
                     ui.label(
                         egui::RichText::new(format!("  {name:<24} {value}"))
                             .monospace()
@@ -1495,11 +1414,12 @@ mod tests {
             engine.checkpoint().unwrap();
         }
         let snap = build_snapshot(&engine).unwrap();
-        let names: Vec<&str> = snap.trees.iter().map(|tree| tree.name).collect();
-        for expected in ["term_dictionary", "term_table", "forward_index", "object_table", "ontology"] {
+        let names: Vec<&str> = snap.trees.iter().map(|tree| tree.name.as_str()).collect();
+        for expected in ["TermDictionary", "TermTable", "Forward", "ObjectTable", "Ontology"] {
             assert!(names.contains(&expected), "{expected} listed in {names:?}");
         }
-        let index_zone_end_bucket = (engine.superblock.index_zone.offset + 16 * 1024 * 1024) >> engine.superblock.bucket_size_log2;
+        let index_zone_end_bucket =
+            (mimisbrunnr::pool::INDEX_AREA_OFFSET + 16 * 1024 * 1024) >> engine.superblock.bucket_size_log2;
         for tree in &snap.trees {
             assert!(u64::from(tree.bucket_no) >= index_zone_end_bucket, "past the fixed areas: {}", tree_line(tree));
             let (kind, live) = tree.bucket.as_ref().expect("allocated bucket");
@@ -1509,20 +1429,17 @@ mod tests {
             assert!(fill.run_count >= 1 && fill.used_blocks <= fill.total_blocks, "{}", tree.name);
         }
         let dump = render_dump(&snap);
-        assert!(dump.contains("--- Trees ---") && dump.contains("object_table"));
+        assert!(dump.contains("--- Trees ---") && dump.contains("ObjectTable"));
     }
 
     #[test]
-    fn snapshot_includes_root_pointer_view() {
+    fn snapshot_includes_the_committed_root_list() {
         let tmp = TempDir::new().unwrap();
-        let (_, engine) = fresh_pool(&tmp);
+        let (_, mut engine) = fresh_pool(&tmp);
+        engine.checkpoint().unwrap();
         let snap = build_snapshot(&engine).unwrap();
-        let primary = &snap.disks[0];
-        let rp = primary
-            .root_pointer
-            .as_ref()
-            .expect("primary disk has a root pointer");
-        // 17 named slots in our view (subset of the 24 in the spec).
-        assert!(!rp.roots.is_empty());
+        let root_list = snap.disks[0].root_list.as_ref().expect("the primary disk shows the root list");
+        assert!(root_list.roots.iter().any(|(tree, _)| tree == "Ontology"));
+        assert_eq!(root_list.metadata_replicas, 1);
     }
 }

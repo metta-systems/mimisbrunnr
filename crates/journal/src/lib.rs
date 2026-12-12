@@ -40,7 +40,7 @@ pub use {
         WriteInline,
     },
     error::WalError,
-    journal::{Durability, Wal},
+    journal::{Durability, HintedJournal, Wal},
     jset::{
         ENTRY_FLAG_HLC_EXPLICIT, EntryHead, JSET_FLAG_COMPRESSED, JSET_FLAG_ENCRYPTED,
         JSET_MAX_SIZE, JsetHeader, WalEntry, lsn,

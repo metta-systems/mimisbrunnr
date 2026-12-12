@@ -18,7 +18,7 @@ use std::{collections::BTreeMap, path::Path, sync::Arc};
 use {
     log::{trace, warn},
     mimisbrunnr_storage::{
-        BLOCK_SIZE, BlockDevice, BucketKind, FileBlockDevice, Superblock, ZoneExtent,
+        BLOCK_SIZE, BlockDevice, BucketKind, FileBlockDevice, Superblock, SuperblockIdentity,
     },
     mimisbrunnr_types::{DiskId, DiskState, MediaType, NodeId, PlacementRule, StorageTier},
 };
@@ -46,20 +46,18 @@ pub const POOL_STATE_ROOT_OFFSET: u64 = (BLOCK_SIZE as u64) * 4;
 
 /// Format-time defaults shared across freshly-created disks.
 const FMT_BUCKET_SIZE_LOG2: u8 = 20; // 1 MiB buckets
-const FMT_BTREE_NODE_LOG2: u8 = 18; // 256 KiB nodes
-const FMT_BOOTSTRAP_BUCKETS: u32 = 64;
+/// Bucket 0 holds the first two superblock copies (ENGINE-DESIGN§1.1).
+const FMT_FIRST_USABLE_BUCKET: u32 = 1;
 /// The primary disk's journal (JOURNAL-DESIGN§1.1): buckets 1–4, right after the superblock's.
 // TODO(ENGINE4): the allocator places journal buckets as `Journal` buckets.
 const FMT_JOURNAL_BUCKETS: [u32; 4] = [1, 2, 3, 4];
-const FMT_INDEX_ZONE_OFFSET: u64 = (FMT_JOURNAL_BUCKETS.len() as u64 + 1) << FMT_BUCKET_SIZE_LOG2; // 5 MiB
-// 32 MiB — fits the fixed-offset index-zone layout (3 MiB of fixed-offset directory
-// regions + 1 MiB legacy CBOR blob + 4 MiB tag bitmap area + 8 MiB
-// forward-overflow area + comfort margin).
-const FMT_INDEX_ZONE_SIZE: u64 = 32 * 1024 * 1024;
-const FMT_METADATA_ZONE_OFFSET: u64 = FMT_INDEX_ZONE_OFFSET + FMT_INDEX_ZONE_SIZE;
-const FMT_METADATA_ZONE_SIZE: u64 = 4 * 1024 * 1024;
-const FMT_BLOB_ZONE_OFFSET: u64 = FMT_METADATA_ZONE_OFFSET + FMT_METADATA_ZONE_SIZE;
-const FMT_FORMAT_VERSION: u16 = 1;
+/// The primary disk's fixed index area, after the journal: the postings, forward-overflow,
+/// bucket-alloc and freespace areas and the legacy blob the engine places in it.
+// TODO(ENGINE4): allocated regions in place of the fixed area.
+pub const INDEX_AREA_OFFSET: u64 = (FMT_JOURNAL_BUCKETS.len() as u64 + 1) << FMT_BUCKET_SIZE_LOG2; // 5 MiB
+/// Length of [`INDEX_AREA_OFFSET`]'s area.
+pub const INDEX_AREA_LENGTH: u64 = 32 * 1024 * 1024;
+const FMT_FORMAT_VERSION: u32 = 1;
 
 /// Live runtime view of one disk in the pool.
 pub struct DiskRuntime {
@@ -239,34 +237,16 @@ impl PoolManager {
         if format {
             Superblock::format(
                 &dev,
-                fs_uuid_for(node_id, entry.id),
-                node_id,
-                entry.id,
-                entry.media_type,
-                entry.tier,
-                FMT_BUCKET_SIZE_LOG2,
-                FMT_BTREE_NODE_LOG2,
-                FMT_BOOTSTRAP_BUCKETS,
-                journal_buckets,
-                ZoneExtent {
-                    offset: FMT_INDEX_ZONE_OFFSET,
-                    length: FMT_INDEX_ZONE_SIZE,
-                    flags: 0,
-                    _pad: 0,
+                SuperblockIdentity {
+                    fs_uuid: uuid_for(node_id, None),
+                    disk_uuid: uuid_for(node_id, Some(entry.id)),
+                    node_id,
+                    disk_id: entry.id,
+                    bucket_size_log2: FMT_BUCKET_SIZE_LOG2,
+                    first_usable_bucket: FMT_FIRST_USABLE_BUCKET,
+                    journal_buckets,
+                    format_version: FMT_FORMAT_VERSION,
                 },
-                ZoneExtent {
-                    offset: FMT_METADATA_ZONE_OFFSET,
-                    length: FMT_METADATA_ZONE_SIZE,
-                    flags: 0,
-                    _pad: 0,
-                },
-                ZoneExtent {
-                    offset: FMT_BLOB_ZONE_OFFSET,
-                    length: entry.capacity_bytes.saturating_sub(FMT_BLOB_ZONE_OFFSET),
-                    flags: 0,
-                    _pad: 0,
-                },
-                FMT_FORMAT_VERSION,
             )?;
         }
         // Read the active superblock copy back (whether we just formatted or
@@ -530,13 +510,20 @@ impl PoolManager {
 /// deployments would use a random UUID at format time and persist it; for
 /// now this deterministic derivation is sufficient and re-formatting
 /// the same disk produces the same UUID.
-fn fs_uuid_for(node_id: NodeId, disk_id: DiskId) -> [u8; 16] {
-    let mut u = [0u8; 16];
-    u[..2].copy_from_slice(&node_id.to_le_bytes());
-    u[2..4].copy_from_slice(&disk_id.to_le_bytes());
-    u[4..8].copy_from_slice(b"MIMI");
-    u[8..12].copy_from_slice(b"POOL");
-    u
+/// The pool's identity (`disk` `None`) or one disk's, derived from the node and disk ids.
+// TODO(POOL7): identities generated at format, the pool assembled by them.
+fn uuid_for(node_id: NodeId, disk: Option<DiskId>) -> [u8; 16] {
+    let mut uuid = [0u8; 16];
+    uuid[..2].copy_from_slice(&node_id.to_le_bytes());
+    uuid[4..8].copy_from_slice(b"MIMI");
+    match disk {
+        None => uuid[8..12].copy_from_slice(b"POOL"),
+        Some(disk_id) => {
+            uuid[2..4].copy_from_slice(&disk_id.to_le_bytes());
+            uuid[8..12].copy_from_slice(b"DISK");
+        }
+    }
+    uuid
 }
 
 #[cfg(test)]

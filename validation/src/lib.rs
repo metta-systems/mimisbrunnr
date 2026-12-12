@@ -365,103 +365,73 @@ pub struct ZoneMap {
 const _: () = assert!(size_of::<ZoneMap>() == 4096);
 
 // =====================================================================
-// ENGINE-DESIGN§1.2 RootPointer — 408 B
-// Anchors every persistent btree root atomically (one COW commit flips
-// the active superblock root; every tree advances together).
+// ENGINE-DESIGN§1.2 RootListHead — 80 B, followed by entry_count ×
+// RootEntry (8 + 16 × metadata_replicas B: tree u16, _pad u16, scope u32,
+// NodePtr), carried by a Checkpoint journal entry.
 // =====================================================================
 #[repr(C)]
-pub struct RootPointer {
-    pub seq: u64,                                // 8
-    pub lsn: u64,                                // 8
-    pub object_table_root: BlockRef,             // 16
-    pub object_history_root: BlockRef,
-    pub _unused: [BlockRef; 2],
-    pub forward_index_root: BlockRef,
-    pub postings_root: BlockRef,
-    pub term_dictionary_root: BlockRef,
-    pub term_table_root: BlockRef,
-    pub chunk_index_root: BlockRef,
-    pub next_term_id: u64,
-    pub _reserved_counter: u64,
-    pub backpointer_root: BlockRef,
-    pub ontology_root: BlockRef,
-    pub subscriptions_root: BlockRef,
-    pub pool_state_root: BlockRef,
-    pub snapshot_chain_root: BlockRef,
-    pub reconcile_work_root: BlockRef,
-    pub reconcile_high_prio_root: BlockRef,
-    pub reconcile_work_phys_root: BlockRef,
-    pub sequences_root: BlockRef,
-    pub reconcile_pending_root: BlockRef,
-    pub reconcile_scan_root: BlockRef,
-    pub disks_overflow_root: BlockRef,           // POOL-DESIGN§1 — populated iff disk_count > 12
-    pub placement_rules_root: BlockRef,          // POOL-DESIGN§1 — placement rules btree
-    pub cluster_peers_root: BlockRef,            // POOL-DESIGN§1 — cluster peers btree
-    pub flags: u32,
-    pub crc: u32,
+pub struct RootListHead {
+    pub lsn: u64,                               // [0..8]
+    pub entry_count: u16,                       // [8..10]
+    pub metadata_replicas: u8,                  // [10..11]
+    pub _pad: [u8; 5],                          // [11..16]
+    pub id_counters: [u64; 8],                  // [16..80]  indexed by IdKind
 }
-const _: () = assert!(size_of::<RootPointer>() == 408);
-const _: () = assert!(std::mem::offset_of!(RootPointer, term_dictionary_root) == 112);
-const _: () = assert!(std::mem::offset_of!(RootPointer, term_table_root) == 128);
-const _: () = assert!(std::mem::offset_of!(RootPointer, next_term_id) == 160);
+const _: () = assert!(size_of::<RootListHead>() == 80);
+const _: () = assert!(std::mem::offset_of!(RootListHead, metadata_replicas) == 10);
+const _: () = assert!(std::mem::offset_of!(RootListHead, id_counters) == 16);
+pub const ROOT_ENTRY_HEAD_SIZE: usize = 8;
 
 // =====================================================================
-// ENGINE-DESIGN§1.1 Superblock — 4096 B
-// Two alternating RootPointer slots (root_a, root_b) for atomic commit;
-// the trailing _reserved region absorbs whatever space remains after
-// the static layout fields.
+// ENGINE-DESIGN§1.1 CheckpointHint — 16 B
+// =====================================================================
+#[repr(C)]
+pub struct CheckpointHint {
+    pub lsn: u64,                               // [0..8]
+    pub journal_index: u16,                     // [8..10]
+    pub sector: u16,                            // [10..12]
+    pub _reserved: u32,                         // [12..16]
+}
+const _: () = assert!(size_of::<CheckpointHint>() == 16);
+
+// =====================================================================
+// ENGINE-DESIGN§1.1 Superblock — 4096 B, layout version 1
 // =====================================================================
 #[repr(C)]
 pub struct Superblock {
-    pub header: BlockHeader,                    // [0..32]
-    pub magic_full: [u8; 16],                   // [32..48]
-    pub fs_uuid: [u8; 16],                      // [48..64]
-    pub node_id: u16,                           // [64..66]
-    pub disk_id: u16,                           // [66..68]
-    pub media_type: u8,                         // [68..69]
-    pub tier: u8,                               // [69..70]
-    pub _pad0: [u8; 2],                         // [70..72]
-    pub device_capacity: u64,                   // [72..80]
-    pub block_size_log2: u8,                    // [80..81]
-    pub _pad1: [u8; 7],                         // [81..88]
-    pub creation_timestamp_ns: i64,             // [88..96]
-    pub last_mount_timestamp_ns: i64,           // [96..104]
-    pub mount_count: u64,                       // [104..112]
-    pub root_a: RootPointer,                    // [112..520]
-    pub root_b: RootPointer,                    // [520..928]
-    pub active_root: u8,                        // [928..929]
-    pub _pad2: [u8; 7],                         // [929..936]
-    pub _reserved0: [u8; 16],                   // [936..952]
-    pub bucket_size_log2: u8,                   // [952..953]
-    pub copygc_reserve_pct: u8,                 // [953..954]
-    pub btree_node_size_log2: u8,               // [954..955]
-    pub _pad3: [u8; 5],                         // [955..960]
-    pub bootstrap_buckets: u32,                 // [960..964]
-    pub _pad4: [u8; 4],                         // [964..968]
-    pub zone_map_offset: u64,                   // [968..976]
-    pub index_zone: ZoneExtent,                 // [976..1000]
-    pub metadata_zone: ZoneExtent,              // [1000..1024]
-    pub blob_zone: ZoneExtent,                  // [1024..1048]
-    pub encryption_keyid: [u8; 16],             // [1048..1064]
-    pub fs_format_version: u32,                 // [1064..1068]
-    pub fs_min_on_disk: u32,                    // [1068..1072]
-    pub compat_features: u64,                   // [1072..1080]
-    pub ro_compat_features: u64,                // [1080..1088]
-    pub incompat_features: u64,                 // [1088..1096]
-    pub downgrade_log_ref: BlockRef,            // [1096..1112]
-    // SPECIFICATION-DESIGN§3.5 / SPECIFICATION-DESIGN§8.3 default storage policy
-    pub default_chunking_threshold: u64,        // [1112..1120]
-    pub default_chunking: ChunkParamsRecord,    // [1120..1136]
+    pub pre: Preamble,                          // [0..8]     "MIMR", version 1, kind 0
+    pub magic_full: [u8; 16],                   // [8..24]
+    pub fs_uuid: [u8; 16],                      // [24..40]
+    pub disk_uuid: [u8; 16],                    // [40..56]
+    pub node_id: u16,                           // [56..58]
+    pub disk_id: u16,                           // [58..60]
+    pub block_size_log2: u8,                    // [60..61]
+    pub bucket_size_log2: u8,                   // [61..62]
+    pub _pad0: [u8; 2],                         // [62..64]
+    pub device_capacity: u64,                   // [64..72]
+    pub creation_timestamp_ns: i64,             // [72..80]
+    pub first_usable_bucket: u32,               // [80..84]
+    pub _pad1: u32,                             // [84..88]
+    pub checkpoint_hint: CheckpointHint,        // [88..104]
+    pub encryption_keyid: [u8; 16],             // [104..120]
+    pub fs_format_version: u32,                 // [120..124]
+    pub fs_min_on_disk: u32,                    // [124..128]
+    pub compat_features: u64,                   // [128..136]
+    pub ro_compat_features: u64,                // [136..144]
+    pub incompat_features: u64,                 // [144..152]
+    pub downgrade_log_ref: BlockRef,            // [152..168]
     // JOURNAL-DESIGN§1.1 journal location
-    pub journal_bucket_count: u16,              // [1136..1138]
-    pub _pad5: [u8; 6],                         // [1138..1144]
-    pub journal_buckets: [u32; 256],            // [1144..2168]
-    pub _reserved: [u8; 1924],                  // [2168..4092]
-    pub trailing_crc: u32,                      // [4092..4096]
+    pub journal_bucket_count: u16,              // [168..170]
+    pub _pad2: [u8; 6],                         // [170..176]
+    pub journal_buckets: [u32; 256],            // [176..1200]
+    pub _reserved: [u8; 2888],                  // [1200..4088]
+    pub checksum: u64,                          // [4088..4096]
 }
 const _: () = assert!(size_of::<Superblock>() == 4096);
-const _: () = assert!(std::mem::offset_of!(Superblock, journal_bucket_count) == 1136);
-const _: () = assert!(std::mem::offset_of!(Superblock, journal_buckets) == 1144);
+const _: () = assert!(std::mem::offset_of!(Superblock, checkpoint_hint) == 88);
+const _: () = assert!(std::mem::offset_of!(Superblock, downgrade_log_ref) == 152);
+const _: () = assert!(std::mem::offset_of!(Superblock, journal_buckets) == 176);
+const _: () = assert!(std::mem::offset_of!(Superblock, checksum) == 4088);
 
 // =====================================================================
 // JOURNAL-DESIGN§1.2 journal sets: JsetHeader (64 B), EntryHead (8 B).
