@@ -2177,6 +2177,42 @@ fn r1b4_freespace_lru_persists_across_commit_drop_open() {
 }
 
 #[test]
+fn a_module_declaring_an_ad_hoc_name_keeps_the_local_tag_and_its_values_and_makes_the_bare_name_ambiguous() {
+    // `collections` declares `year` too (ONTOLOGY-DESIGN "Names"): both tags stay, each under
+    // its qualified name, and the bare name becomes an ambiguity error naming both.
+    let tmp = TempDir::new().unwrap();
+    let (cfg, cfg_path) = small_pool(&tmp);
+    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let red = de.engine.register_tag("red");
+    let year = de.engine.register_tag("year");
+    let oid = de.create_object(SYNC).unwrap();
+    de.add_tag(oid, red, SYNC).unwrap();
+    de.set_attr(oid, year, Value::Int(2026), SYNC).unwrap();
+    de.install_ontology_module(parse(COLLECTIONS).unwrap(), SYNC).unwrap();
+
+    let check = |engine: &Engine| {
+        let module_year = engine.resolve_tag_name("collections:year").expect("the module's own year");
+        assert_ne!(module_year, year);
+        assert_eq!(engine.resolve_tag_name("local:year"), Some(year), "the ad-hoc tag stays");
+        assert_eq!(engine.resolve_tag_name("red"), Some(red), "an ad-hoc name no module claims stays bare");
+        assert_eq!(engine.resolve_tag_name("year"), None);
+        match engine.ontology.resolve("year") {
+            Err(mimisbrunnr_ontology::OntologyError::AmbiguousName { candidates, .. }) => {
+                assert_eq!(candidates.len(), 2, "{candidates:?}");
+            }
+            other => panic!("expected an ambiguous name, got {other:?}"),
+        }
+        assert_eq!(engine.terms.values_for(year, &Value::Int(2026)).len(), 1, "the object keeps its value");
+        assert!(engine.terms.values_for(module_year, &Value::Int(2026)).is_empty(), "under the local key only");
+        assert!(engine.terms.has(red, oid));
+    };
+    check(&de.engine);
+    de.checkpoint().unwrap();
+    drop(de);
+    check(&DiskEngine::open(&cfg_path).unwrap().engine);
+}
+
+#[test]
 fn all_twelve_migrated_structures_round_trip_together() {
     use mimisbrunnr_meta::{BackpointerKey, BackpointerValue, OwnerKind};
     use mimisbrunnr_storage::{BucketAllocEntry, BucketKind};
@@ -2188,7 +2224,8 @@ fn all_twelve_migrated_structures_round_trip_together() {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
     let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
-    // First: an install drops ad-hoc tags nothing carries yet.
+    // First, so the bare names `year` and `red` below name the module's and an ad-hoc tag;
+    // installed after them, `collections:year` would make `year` ambiguous.
     de.install_ontology_module(parse(COLLECTIONS).unwrap(), SYNC).unwrap();
 
     // ChunkIndex.
