@@ -5,7 +5,6 @@ Design: [journal-design.md](journal-design.md) · Decisions: [journal-decisions.
 ## Commits and checkpoints
 
 - [ ] **JOURNAL11 — One barrier per commit with extent verification.** Entries referencing new extents carry `extent_sum`; a commit issues data writes, jset write and one barrier; recovery verifies the extents named by the tail's entries and drops a commit whose data failed (JOURNAL-DESIGN§1.5). Prerequisite: [BLOB1](blob-implementation-plan.md). Acceptance: with a test device that drops the data write but keeps the jset, recovery leaves the object at its previous state and the rest of the pool intact; a normal commit issues exactly one barrier.
-- [ ] **JOURNAL12 — Root in the journal.** A checkpoint is a `Checkpoint` entry with the new root list; the superblock's checkpoint hint is written only on clean unmount and on journal bucket-list changes; mount reads the hinted jset and takes the newest checkpoint found (ENGINE-DESIGN§1.2). Acceptance: 100 checkpoints cause no superblock write; a crash after a checkpoint mounts at that checkpoint; a clean unmount mounts without scanning the journal tail.
 
 - [ ] **JOURNAL14 — Object lifecycle ops.** The engine writes `CreateObject` with the initial `state` (`Active` or `Writing`) and replay applies it; replaying `FinalizeObject` closes streams, chunk writes and re-cuts (JOURNAL-DESIGN§1.3). Acceptance: fixed expected bytes for both payloads; replaying `CreateObject` with each state yields that state; an `Active` chunk write killed before `FinalizeObject` shows no content.
 

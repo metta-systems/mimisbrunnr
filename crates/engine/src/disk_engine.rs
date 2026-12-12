@@ -3,7 +3,8 @@
 //! Glues the in-memory engine to:
 //!
 //! - the per-disk [`Wal`] (writes every mutation as a `WalOp` entry),
-//! - the primary disk's [`Superblock`] (atomic root commit at checkpoint),
+//! - the primary disk's [`Superblock`] (the checkpoint hint, written on clean unmount; a
+//!   checkpoint commits its root through the journal),
 //! - a [`PoolManager`] (multi-disk lifecycle).
 //!
 //! ## Index persistence layout
@@ -194,6 +195,29 @@ fn block_ref_offset(block_ref: BlockRef, addressing: DiskAddressing) -> Result<u
     Ok(addressing.block_offset(&block_ref)?)
 }
 
+/// The committed root (JOURNAL-DESIGN§1.5): the newest `Checkpoint` entry the journal holds at
+/// or after the superblock's `hint`, or the hint itself when there is none. A clean unmount
+/// leaves the hint at the newest checkpoint and no entries after it.
+// TODO(ENGINE12): the hint names the checkpoint's jset, read alone on a clean mount.
+fn find_committed_root(
+    wal: &Wal,
+    device: &dyn BlockDevice,
+    hint: &mimisbrunnr_storage::RootPointer,
+) -> Result<mimisbrunnr_storage::RootPointer, EngineError> {
+    let mut root = *hint;
+    for entry in wal.entries_from(device, hint.lsn)? {
+        if entry.op_kind != WalOpKind::Checkpoint as u8 {
+            continue;
+        }
+        if let WalOp::Checkpoint(checkpoint) = WalOp::decode(WalOpKind::Checkpoint, &entry.payload)? {
+            root = checkpoint.root_pointer;
+            root.lsn = entry.lsn;
+            root.recompute_crc();
+        }
+    }
+    Ok(root)
+}
+
 /// Name the fixed postings area in `root`; every other tree slot is the `BlockRef` of a region
 /// allocated for it, or zero for a tree not yet written.
 fn seed_root_pointer(
@@ -283,6 +307,9 @@ pub struct DiskEngine {
     write_points: WritePoints,
     /// The regions trees moved to since the last checkpoint, by tree kind: the next root's.
     placed: BTreeMap<u16, PlacedRegion>,
+    /// The committed root: the newest durable `Checkpoint` entry's (JOURNAL-DESIGN§1.5). The
+    /// superblock holds it only as of the last clean unmount, as the hint mount starts from.
+    root: mimisbrunnr_storage::RootPointer,
 }
 
 // ---------- Index-zone CBOR blob shape ----------
@@ -365,6 +392,7 @@ impl DiskEngine {
             flushed_bytes_since_checkpoint: 0,
             write_points: WritePoints::new(),
             placed: BTreeMap::new(),
+            root: new_root,
         };
         // 8. Every pool starts with the core ontology (ONTOLOGY-DESIGN "Modules").
         disk_engine.install_compiled_module(mimisbrunnr_ontology::core_module()?, CORE_INSTALLER, Durability::Sync)?;
@@ -388,25 +416,21 @@ impl DiskEngine {
         );
 
         let superblock = Superblock::open(primary_dev.as_ref())?;
-        let wal = Wal::open(
+        let mut wal = Wal::open(
             primary_dev.as_ref(),
             superblock.bucket_size_log2,
             superblock.journal_buckets(),
         )?;
+        let root = find_committed_root(&wal, primary_dev.as_ref(), superblock.active_root_pointer())?;
+        // Later jsets name it as the oldest replay needs, though the journal's last ones may not.
+        wal.checkpoint(root.lsn)?;
 
         let mut engine = Engine::new(config.node_id);
 
         let zone_offset = superblock.index_zone.offset;
 
-        // 1a. Migrated indices and tables: dedicated 256 KiB BTREE-DESIGN§1 B+
-        // tree regions at fixed slot offsets.
-        load_all_regions(
-            &mut engine,
-            &primary_dev,
-            primary_addressing(&superblock),
-            zone_offset,
-            superblock.active_root_pointer(),
-        )?;
+        // 1a. The trees the committed root names.
+        load_all_regions(&mut engine, &primary_dev, primary_addressing(&superblock), zone_offset, &root)?;
 
         // 1b. Restore everything else from the legacy CBOR blob (if any).
         let index_blob = read_index_blob(primary_dev.as_ref(), &superblock)?;
@@ -430,6 +454,7 @@ impl DiskEngine {
             flushed_bytes_since_checkpoint: 0,
             write_points: WritePoints::new(),
             placed: BTreeMap::new(),
+            root,
         };
 
         // 2. Replay WAL entries past the last applied LSN.
@@ -484,20 +509,14 @@ impl DiskEngine {
             superblock.bucket_size_log2,
             superblock.journal_buckets(),
         )?;
+        let root = find_committed_root(&wal, primary_dev.as_ref(), superblock.active_root_pointer())?;
 
         let mut engine = Engine::new(config.node_id);
 
         let zone_offset = superblock.index_zone.offset;
 
-        // Migrated indices and tables live in dedicated regions at
-        // fixed slot offsets.
-        load_all_regions(
-            &mut engine,
-            &primary_dev,
-            primary_addressing(&superblock),
-            zone_offset,
-            superblock.active_root_pointer(),
-        )?;
+        // The trees the committed root names.
+        load_all_regions(&mut engine, &primary_dev, primary_addressing(&superblock), zone_offset, &root)?;
 
         // Restore everything else from the legacy CBOR blob (if any).
         let index_blob = read_index_blob(primary_dev.as_ref(), &superblock)?;
@@ -521,6 +540,7 @@ impl DiskEngine {
             flushed_bytes_since_checkpoint: 0,
             write_points: WritePoints::new(),
             placed: BTreeMap::new(),
+            root,
         };
 
         // Replay WAL entries past last_applied_lsn — purely in-memory; the
@@ -543,7 +563,7 @@ impl DiskEngine {
     /// (ENGINE-DESIGN§1.2); a move is recorded for the next checkpoint's root.
     fn write_node(&mut self, node: IndexNode) -> Result<(), EngineError> {
         let zone_offset = self.superblock.index_zone.offset;
-        let active = *self.superblock.active_root_pointer();
+        let active = self.root;
         let addressing = primary_addressing(&self.superblock);
         let shared: Arc<dyn BlockDevice> = Arc::clone(&self.primary_device) as _;
         let mut place = region_placer(
@@ -643,7 +663,7 @@ impl DiskEngine {
         self.engine.ontology.flush_to_region(dev, &mut place)?;
         self.engine.subscriptions.flush_to_region(&shared, &mut place)?;
         // TODO(ENGINE5): written only once backpointers change.
-        if !self.engine.backpointer_table.is_empty() || !self.superblock.active_root_pointer().backpointer_root.is_null() {
+        if !self.engine.backpointer_table.is_empty() || !self.root.backpointer_root.is_null() {
             self.engine.backpointer_table.flush_to_region(dev, &mut place)?;
         }
         // Placement rules name tags by uid (QUERY-DESIGN§1.2).
@@ -698,7 +718,7 @@ impl DiskEngine {
     /// Reload the index state from disk (overwrites in-memory state).
     pub fn load_index_state(&mut self) -> Result<(), EngineError> {
         let zone_offset = self.superblock.index_zone.offset;
-        let root = *self.superblock.active_root_pointer();
+        let root = self.root;
 
         // Migrated indices and tables first.
         load_all_regions(
@@ -726,7 +746,7 @@ impl DiskEngine {
     /// queries' tag uids through the ontology; a root without the slot
     /// leaves the rule set empty.
     fn load_placement_rules(&mut self) -> Result<(), EngineError> {
-        let root = self.superblock.active_root_pointer().placement_rules_root;
+        let root = self.root.placement_rules_root;
         if root.is_null() {
             return Ok(());
         }
@@ -773,7 +793,7 @@ impl DiskEngine {
     /// Replay every journal entry after the committed root's LSN (JOURNAL-DESIGN§1.5) and past
     /// `last_applied_lsn` against the engine.
     fn replay_wal(&mut self) -> Result<(), EngineError> {
-        let root_lsn = self.superblock.active_root_pointer().lsn;
+        let root_lsn = self.root.lsn;
         let start = self.engine.last_applied_lsn.max(root_lsn).saturating_add(1);
         let entries = self.wal.entries_from(self.primary_device.as_ref(), start)?;
         for entry in entries {
@@ -815,9 +835,9 @@ impl DiskEngine {
     /// in-memory trees; [`Self::due`] says when one is due and [`Self::run_due`] runs it.
     ///
     /// 1. Make every journaled entry durable, then save index state to the index zone.
-    /// 2. Append a `Checkpoint` WAL entry recording the new root.
+    /// 2. Append a `Checkpoint` WAL entry recording the new root: durable, it is the committed
+    ///    root. The superblock is not written ([`Self::close`] writes it).
     /// 3. Name the checkpoint's jset as the journal's trim point.
-    /// 4. Flip the active root in all 3 superblock copies.
     pub fn checkpoint(&mut self) -> Result<(), EngineError> {
         if self.read_only {
             return Err(EngineError::ReadOnly);
@@ -841,7 +861,7 @@ impl DiskEngine {
         // index zone instead, so the per-disk root fields stay
         // zeroed until ALLOCATION4 / ALLOCATION5 split the trees per disk.
         let next_lsn = self.wal.next_lsn();
-        let mut new_root = *self.superblock.active_root_pointer();
+        let mut new_root = self.root;
         new_root.seq = new_root.seq.saturating_add(1);
         new_root.lsn = next_lsn;
         // Trees that moved take their new regions; the regions they left are freed once the
@@ -858,7 +878,8 @@ impl DiskEngine {
         new_root.next_term_id = self.engine.terms.next_term_id();
         new_root.recompute_crc();
 
-        // 3. Append checkpoint WAL entry.
+        // 3. Commit: the root is committed once the jset holding its `Checkpoint` entry is
+        //    durable (JOURNAL-DESIGN§1.5); the superblock is not written.
         let checkpoint = WalOp::Checkpoint(Checkpoint {
             gc_reserve_buckets: 0,
             root_pointer: new_root,
@@ -871,14 +892,9 @@ impl DiskEngine {
 
         // 4. Later jsets name this checkpoint's as the oldest replay needs.
         self.wal.checkpoint(lsn)?;
-
-        // 5. Flip the active root.
-        // The root we wrote referenced `next_lsn`, but the actual checkpoint
-        // entry got LSN `lsn`. Update the in-memory copy and commit.
         new_root.lsn = lsn;
         new_root.recompute_crc();
-        self.superblock
-            .commit_root(self.primary_device.as_ref(), new_root)?;
+        self.root = new_root;
         self.placed.clear();
         // The table on disk still counts them until the next checkpoint writes it: a leak on
         // crash, never a region freed early.
@@ -890,6 +906,24 @@ impl DiskEngine {
         // Track replay watermark.
         self.engine.last_applied_lsn = self.engine.last_applied_lsn.max(lsn);
         Ok(())
+    }
+
+    /// Clean unmount (JOURNAL-DESIGN§1.5): checkpoint, then write the committed root into
+    /// every superblock copy as the hint the next mount starts from, with nothing after it to
+    /// replay. A read-only engine just closes.
+    pub fn close(mut self) -> Result<(), EngineError> {
+        if self.read_only {
+            return Ok(());
+        }
+        self.checkpoint()?;
+        let root = self.root;
+        self.superblock.commit_root(self.primary_device.as_ref(), root)?;
+        Ok(())
+    }
+
+    /// The committed root: the newest durable checkpoint's (JOURNAL-DESIGN§1.5).
+    pub fn committed_root(&self) -> &mimisbrunnr_storage::RootPointer {
+        &self.root
     }
 
     // -------------------------------------------------------------------

@@ -283,7 +283,7 @@ pub fn build_snapshot(engine: &DiskEngine) -> Result<PoolSnapshot, EngineError> 
 
 /// Every named tree the primary disk's active root names, opened at its bucket.
 fn collect_trees(engine: &DiskEngine) -> Vec<TreeView> {
-    let root = engine.superblock.active_root_pointer();
+    let root = engine.committed_root();
     let slots = [
         ("chunk_index", root.chunk_index_root, BtreeKind::ChunkIndex),
         ("term_dictionary", root.term_dictionary_root, BtreeKind::TermDictionary),
@@ -357,7 +357,7 @@ fn collect_disks(engine: &DiskEngine, cfg: &PoolConfig) -> Vec<DiskSummary> {
         let (sb, root) = if Some(entry.id) == primary_id {
             (
                 Some(superblock_view(&engine.superblock)),
-                Some(root_pointer_view(engine.superblock.active_root_pointer())),
+                Some(root_pointer_view(engine.committed_root())),
             )
         } else if let Some(disk_sb) = engine.pool.disk_superblock(entry.id) {
             (

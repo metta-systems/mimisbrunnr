@@ -299,7 +299,7 @@ fn dispatch(cli: Cli) -> Result<(), CommandError> {
     drop(stdout);
 
     if mutated {
-        engine.checkpoint().map_err(CommandError::Engine)?;
+        engine.close().map_err(CommandError::Engine)?;
     }
     Ok(())
 }
