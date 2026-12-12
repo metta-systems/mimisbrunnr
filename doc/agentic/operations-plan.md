@@ -38,20 +38,20 @@ Independent of each other unless an order is given.
 
 ### 4. Copy-on-write allocation
 
-1. [ENGINE15](engine-implementation-plan.md) — replicated nodes; then [ALLOCATION10](allocation-implementation-plan.md) — derived live sectors; then [JOURNAL12](journal-implementation-plan.md) — root in the journal; then [ENGINE12](engine-implementation-plan.md) — superblock and root list; then [POOL1](pool-implementation-plan.md) — one disk-descriptor tree, [POOL3](pool-implementation-plan.md) — pool state record, [ENGINE11](engine-implementation-plan.md) — typed chunking defaults in pool state, and [POOL7](pool-implementation-plan.md) — pool assembled from its devices, no `pool.toml` (after POOL1); then [POOL12](pool-implementation-plan.md) — disk ids from the counter, journal found by superblock, and [TOOLING13](tooling-implementation-plan.md) — engine tests on an in-memory device; then [POOL8](pool-implementation-plan.md) — administrative changes commit by checkpoint.
+1. [JOURNAL12](journal-implementation-plan.md) — root in the journal; then [ENGINE12](engine-implementation-plan.md) — superblock and root list; then [POOL1](pool-implementation-plan.md) — one disk-descriptor tree, [POOL3](pool-implementation-plan.md) — pool state record, [ENGINE11](engine-implementation-plan.md) — typed chunking defaults in pool state, and [POOL7](pool-implementation-plan.md) — pool assembled from its devices, no `pool.toml` (after POOL1); then [POOL12](pool-implementation-plan.md) — disk ids from the counter, journal found by superblock, and [TOOLING13](tooling-implementation-plan.md) — engine tests on an in-memory device; then [POOL8](pool-implementation-plan.md) — administrative changes commit by checkpoint.
 2. [ALLOCATION3](allocation-implementation-plan.md) — resident generations and the dereference check.
 3. [BTREE7](btree-implementation-plan.md), then [ENGINE2](engine-implementation-plan.md) — compaction.
 4. [METADATA1](metadata-implementation-plan.md) — multi-level radix per origin node.
 5. [ENGINE4](engine-implementation-plan.md) — retire zones and fixed areas.
 6. [SUBSCRIPTION1](subscriptions-implementation-plan.md) — membership containers.
-7. [ALLOCATION4](allocation-implementation-plan.md), [ALLOCATION5](allocation-implementation-plan.md) — per-disk allocation trees (after POOL1); then [ALLOCATION2](allocation-implementation-plan.md) — freelist seeding at format time.
+7. [ALLOCATION4](allocation-implementation-plan.md), [ALLOCATION5](allocation-implementation-plan.md) — per-disk allocation trees (after POOL1); then [ALLOCATION2](allocation-implementation-plan.md) — freelist seeding at format time, and [ENGINE15](engine-implementation-plan.md) — replicated nodes.
 8. [METADATA4](metadata-implementation-plan.md) — metadata wire-form cleanup.
 9. [INDEX6](index-implementation-plan.md) — footprint benchmark.
 
 ### 5. Content paths and legacy blob retirement
 
 1. [BLOB1](blob-implementation-plan.md), [BLOB2](blob-implementation-plan.md), [BLOB5](blob-implementation-plan.md); then [JOURNAL11](journal-implementation-plan.md) — one barrier per commit with extent verification.
-2. [ENGINE5](engine-implementation-plan.md) — backpointers in the engine; [METADATA8](metadata-implementation-plan.md) — content map; then [METADATA6](metadata-implementation-plan.md) — blob reclaim and tombstone expiry (after METADATA-D3).
+2. [ENGINE5](engine-implementation-plan.md) — backpointers in the engine, then [ALLOCATION10](allocation-implementation-plan.md) — derived live sectors; [METADATA8](metadata-implementation-plan.md) — content map; then [METADATA6](metadata-implementation-plan.md) — blob reclaim and tombstone expiry (after METADATA-D3).
 3. [BLOB3](blob-implementation-plan.md), [BLOB4](blob-implementation-plan.md) — chunk writes with deduplication, chunk boundaries; then [BLOB8](blob-implementation-plan.md) — tiny objects, [JOURNAL14](journal-implementation-plan.md) — object lifecycle ops, and [BLOB9](blob-implementation-plan.md) — streaming objects.
 4. [JOURNAL13](journal-implementation-plan.md) — optional retained history; then [BLOB6](blob-implementation-plan.md), [UNIX1](unix-implementation-plan.md), [ENGINE6](engine-implementation-plan.md), [ENGINE7](engine-implementation-plan.md), then [ENGINE8](engine-implementation-plan.md) — no legacy blob.
 
