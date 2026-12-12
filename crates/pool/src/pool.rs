@@ -434,7 +434,7 @@ mod tests {
     #[test]
     fn disks_overflow_region_kind_mismatch_errors() {
         let (_dir, dev) = fresh_overflow_device();
-        crate::PlacementRuleSet::default().flush_to_region(&dev, 0, &|_| None).unwrap();
+        crate::PlacementRuleSet::default().flush_to_region(&dev, &mut mimisbrunnr_storage::region::placer_at(0), &|_| None).unwrap();
         let err = load_disks_overflow_from_region(&dev, 0).unwrap_err();
         assert!(
             matches!(

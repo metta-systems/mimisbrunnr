@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, btree_map};
 
 use mimisbrunnr_storage::{
     BlockDevice, BtreeKind, StorageError,
-    region::{FieldKind, Region, RegionKey, RegionParams, RunEntry},
+    region::{FieldKind, Placer, Region, RegionKey, RegionParams, RunEntry},
 };
 
 use crate::{error::MetaError, record::ObjectRecord};
@@ -139,14 +139,18 @@ impl ObjectTable {
         self.records.iter()
     }
 
-    /// Write the table as the 256 KiB region at byte `offset`, keyed by
+    /// Write the table as a fresh 256 KiB region `place` allocates, keyed by
     /// `(oid, snapshot = 0)`, each value a 128-byte [`ObjectRecord`].
+    // TODO(METADATA1): radix leaves updated in place of a whole-table rewrite.
     pub fn flush_to_region<D: BlockDevice>(
         &mut self,
         device: &D,
-        offset: u64,
+        place: &mut Placer<'_>,
     ) -> Result<(), MetaError> {
-        let mut region = Region::create_in_place(device, offset, region_params(), &[])?;
+        let mut params = region_params();
+        let (offset, created_lsn) = place(&params)?;
+        params.created_lsn = created_lsn;
+        let mut region = Region::create(device, offset, params, &[])?;
         let entries: Vec<(ObjectTableKey, RunEntry<'_>)> = self
             .records
             .iter()
@@ -210,11 +214,11 @@ mod tests {
         let oid = 0xabcd_0000_0001_0000;
         t.insert(oid, rec(oid));
         assert_eq!((t.len(), t.is_dirty()), (1, true));
-        t.flush_to_region(&dev, 0).unwrap();
+        t.flush_to_region(&dev, &mut mimisbrunnr_storage::region::placer_at(0)).unwrap();
         assert!(t.get(oid).is_some() && !t.is_dirty(), "reading does not dirty");
         t.get_mut(oid).unwrap().modified_ns += 1;
         assert!(t.is_dirty());
-        t.flush_to_region(&dev, 0).unwrap();
+        t.flush_to_region(&dev, &mut mimisbrunnr_storage::region::placer_at(0)).unwrap();
         assert!(t.get_mut(oid + 1).is_none() && !t.is_dirty(), "a missing record dirties nothing");
         assert_record_eq(&t.remove(oid).unwrap(), &{ let mut changed = rec(oid); changed.modified_ns += 1; changed });
         assert!(t.is_empty() && t.is_dirty());
@@ -284,7 +288,7 @@ mod tests {
     #[test]
     fn empty_table_flushes_to_a_region_without_runs() {
         let (_dir, dev) = fresh_device();
-        ObjectTable::new().flush_to_region(&dev, 0).unwrap();
+        ObjectTable::new().flush_to_region(&dev, &mut mimisbrunnr_storage::region::placer_at(0)).unwrap();
         let region = Region::open(&dev, 0, BtreeKind::ObjectTable).unwrap();
         assert_eq!(region.run_count(), 0);
         let back = ObjectTable::load_from_region(&dev, 0).unwrap();
@@ -298,7 +302,7 @@ mod tests {
         for i in 1u64..=10 {
             t.insert(i, rec(i));
         }
-        t.flush_to_region(&dev, 0).unwrap();
+        t.flush_to_region(&dev, &mut mimisbrunnr_storage::region::placer_at(0)).unwrap();
         let region = Region::open(&dev, 0, BtreeKind::ObjectTable).unwrap();
         assert_eq!(region.run_count(), 1);
         let value = region.lookup(&dev, &ObjectTableKey::current(7)).unwrap().unwrap();
@@ -313,7 +317,7 @@ mod tests {
         for i in 1u64..=50 {
             t.insert(i, rec(i));
         }
-        t.flush_to_region(&dev, 0).unwrap();
+        t.flush_to_region(&dev, &mut mimisbrunnr_storage::region::placer_at(0)).unwrap();
         let back = ObjectTable::load_from_region(&dev, 0).unwrap();
         assert_eq!(back.len(), 50);
         for i in 1u64..=50 {
@@ -332,7 +336,7 @@ mod tests {
         for local in 0u64..1500 {
             t.insert(node_high | local, rec(node_high | local));
         }
-        t.flush_to_region(&dev, 0).unwrap();
+        t.flush_to_region(&dev, &mut mimisbrunnr_storage::region::placer_at(0)).unwrap();
         let back = ObjectTable::load_from_region(&dev, 0).unwrap();
         assert_eq!(back.len(), 1500);
         for local in [0u64, 1, 777, 1499] {
@@ -345,7 +349,7 @@ mod tests {
         let (_dir, dev) = fresh_device();
         let mut t = ObjectTable::new();
         t.insert(42, rec(42));
-        t.flush_to_region(&dev, 0).unwrap();
+        t.flush_to_region(&dev, &mut mimisbrunnr_storage::region::placer_at(0)).unwrap();
         let back = ObjectTable::load_from_region(&dev, 0).unwrap();
         assert_eq!(back.len(), 1);
         assert_record_eq(back.get(42).unwrap(), &rec(42));
@@ -357,11 +361,11 @@ mod tests {
         let mut first = ObjectTable::new();
         first.insert(1, rec(1));
         first.insert(2, rec(2));
-        first.flush_to_region(&dev, 0).unwrap();
+        first.flush_to_region(&dev, &mut mimisbrunnr_storage::region::placer_at(0)).unwrap();
 
         let mut second = ObjectTable::new();
         second.insert(99, rec(99));
-        second.flush_to_region(&dev, 0).unwrap();
+        second.flush_to_region(&dev, &mut mimisbrunnr_storage::region::placer_at(0)).unwrap();
 
         let back = ObjectTable::load_from_region(&dev, 0).unwrap();
         assert_eq!(back.len(), 1);
@@ -414,7 +418,7 @@ mod tests {
         let (_dir, dev) = fresh_device();
         let mut backpointers = crate::BackpointerTable::new();
         backpointers.insert(crate::BackpointerKey::chunk(1, 2, 3, 4, 0), crate::BackpointerValue::default());
-        backpointers.flush_to_region(&dev, 0).unwrap();
+        backpointers.flush_to_region(&dev, &mut mimisbrunnr_storage::region::placer_at(0)).unwrap();
 
         let err = ObjectTable::load_from_region(&dev, 0).unwrap_err();
         assert!(matches!(

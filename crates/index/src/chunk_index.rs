@@ -27,7 +27,7 @@ use {
     bytemuck::{Pod, Zeroable},
     mimisbrunnr_storage::{
         BlobRef, BlockDevice, BtreeKind, JournalPin, StorageError,
-        region::{FieldKind, Region, RegionKey, RegionParams},
+        region::{FieldKind, Placer, Region, RegionKey, RegionParams},
     },
     static_assertions::const_assert_eq,
 };
@@ -297,13 +297,13 @@ impl ChunkIndex {
     // BTREE-DESIGN§1 region persistence.
     // ----------------------------------------------------------------
 
-    /// Append the chunks changed since the last flush as one run to the
-    /// 256 KiB region at byte `offset` (LiveTree). Returns the entries written.
-    pub fn flush_to_region(&mut self, device: &Arc<dyn BlockDevice>, offset: u64) -> Result<usize, IndexError> {
+    /// Append the chunks changed since the last flush as one run to the tree's 256 KiB region,
+    /// or move to a fresh one `place` allocates (LiveTree). Returns the entries written.
+    pub fn flush_to_region(&mut self, device: &Arc<dyn BlockDevice>, place: &mut Placer<'_>) -> Result<usize, IndexError> {
         let entries = &self.entries;
         self.tree.flush(
             device,
-            offset,
+            place,
             region_params(),
             |hash| Ok(entries.get(hash).map(|value| bytemuck::bytes_of(value).to_vec())),
             |_| {
@@ -411,7 +411,7 @@ mod tests {
 
     // ----- B+ tree region round-trip -----
 
-    use mimisbrunnr_storage::FileBlockDevice;
+    use mimisbrunnr_storage::{FileBlockDevice, region::placer_at};
     use tempfile::TempDir;
 
     fn fresh_device() -> (TempDir, Arc<dyn BlockDevice>) {
@@ -441,7 +441,7 @@ mod tests {
         idx.insert_or_bump(h(3), b(300), 3 * 1024);
         idx.insert_or_bump(h(7), b(700), 7 * 1024);
 
-        idx.flush_to_region(&dev, 0).unwrap();
+        idx.flush_to_region(&dev, &mut placer_at(0)).unwrap();
         let back = ChunkIndex::load_from_region(&dev, 0).unwrap();
 
         assert_eq!(back.chunk_count(), idx.chunk_count());
@@ -459,7 +459,7 @@ mod tests {
         let (_dir, dev) = fresh_device();
         let mut idx = ChunkIndex::new();
         idx.insert_or_bump(h(42), b(4242), 8192);
-        idx.flush_to_region(&dev, 0).unwrap();
+        idx.flush_to_region(&dev, &mut placer_at(0)).unwrap();
         let back = ChunkIndex::load_from_region(&dev, 0).unwrap();
         assert_eq!(back.chunk_count(), 1);
         assert_eq!(back.lookup(&h(42)), Some(b(4242)));
@@ -477,7 +477,7 @@ mod tests {
         for i in 0u8..32 {
             idx.insert_or_bump(h(i + 1), b(i as u32 + 1), 1024);
         }
-        idx.flush_to_region(&dev, 0).unwrap();
+        idx.flush_to_region(&dev, &mut placer_at(0)).unwrap();
         let back = ChunkIndex::load_from_region(&dev, 0).unwrap();
         assert_eq!(back.chunk_count(), 32);
         for i in 0u8..32 {
@@ -486,16 +486,45 @@ mod tests {
     }
 
     #[test]
+    fn a_full_region_moves_to_a_fresh_one_with_its_own_tag_and_every_entry() {
+        let (_dir, dev) = fresh_device();
+        let mut sequential = mimisbrunnr_storage::region::sequential_placer(0);
+        let mut offsets = Vec::new();
+        let mut place = |params: &mimisbrunnr_storage::region::RegionParams| {
+            let placed = sequential(params)?;
+            offsets.push(placed.0);
+            Ok(placed)
+        };
+        let mut idx = ChunkIndex::new();
+        let mut count = 0u8;
+        // One single-entry run per flush, each at least a block, fills the 64-block region.
+        while count < 100 {
+            count += 1;
+            idx.insert_or_bump(h(count), b(u32::from(count)), TEST_LEN);
+            idx.flush_to_region(&dev, &mut place).unwrap();
+        }
+        assert!(offsets.len() >= 2, "placed at the first write and again when full");
+        let [.., left, current] = offsets[..] else { unreachable!() };
+        let left = Region::open(&dev, left, BtreeKind::ChunkIndex).unwrap();
+        let moved = Region::open(&dev, current, BtreeKind::ChunkIndex).unwrap();
+        assert_eq!(moved.header().node_seq, left.header().node_seq + 1);
+        assert_ne!(moved.region_tag(), left.region_tag());
+        let back = ChunkIndex::load_from_region(&dev, current).unwrap();
+        assert_eq!(back.chunk_count(), 100);
+        assert_eq!(back.lookup(&h(1)), Some(b(1)));
+    }
+
+    #[test]
     fn region_overwrite_replaces_state() {
         let (_dir, dev) = fresh_device();
         let mut first = ChunkIndex::new();
         first.insert_or_bump(h(1), b(100), TEST_LEN);
         first.insert_or_bump(h(2), b(200), TEST_LEN);
-        first.flush_to_region(&dev, 0).unwrap();
+        first.flush_to_region(&dev, &mut placer_at(0)).unwrap();
 
         let mut second = ChunkIndex::new();
         second.insert_or_bump(h(9), b(900), TEST_LEN);
-        second.flush_to_region(&dev, 0).unwrap();
+        second.flush_to_region(&dev, &mut placer_at(0)).unwrap();
 
         let back = ChunkIndex::load_from_region(&dev, 0).unwrap();
         assert_eq!(back.chunk_count(), 1);
@@ -506,7 +535,7 @@ mod tests {
     #[test]
     fn region_round_trip_flushed_empty_index() {
         let (_dir, dev) = fresh_device();
-        ChunkIndex::new().flush_to_region(&dev, 0).unwrap();
+        ChunkIndex::new().flush_to_region(&dev, &mut placer_at(0)).unwrap();
         let region = Region::open(&dev, 0, BtreeKind::ChunkIndex).unwrap();
         assert_eq!(region.run_count(), 0);
         let back = ChunkIndex::load_from_region(&dev, 0).unwrap();
@@ -523,7 +552,7 @@ mod tests {
         idx.insert_or_bump(h(3), b(30), 300);
         idx.insert_or_bump(h(3), b(30), 300);
 
-        idx.flush_to_region(&dev, 0).unwrap();
+        idx.flush_to_region(&dev, &mut placer_at(0)).unwrap();
         let region = Region::open(&dev, 0, BtreeKind::ChunkIndex).unwrap();
         assert_eq!(region.run_count(), 1);
         assert_eq!(region.entries::<_, ChunkHashKey>(&dev).unwrap().len(), 5);
@@ -550,7 +579,7 @@ mod tests {
             idx.insert_or_bump(hash, b(i + 1), i + 1);
         }
         assert_eq!(idx.chunk_count(), 100);
-        idx.flush_to_region(&dev, 0).unwrap();
+        idx.flush_to_region(&dev, &mut placer_at(0)).unwrap();
         let back = ChunkIndex::load_from_region(&dev, 0).unwrap();
         assert_eq!(back.chunk_count(), 100);
         for i in 0u32..100 {
@@ -572,7 +601,7 @@ mod tests {
         for i in 1u8..=4 {
             idx.insert_or_bump(h(i), b(i as u32), TEST_LEN);
         }
-        idx.flush_to_region(&dev, 0).unwrap();
+        idx.flush_to_region(&dev, &mut placer_at(0)).unwrap();
 
         let region = Region::open(&dev, 0, BtreeKind::ChunkIndex).unwrap();
         assert_eq!(region.run_count(), 1);
@@ -652,11 +681,11 @@ mod tests {
         let mut idx_a = ChunkIndex::new();
         idx_a.insert_or_bump(h(1), b(11), TEST_LEN);
         idx_a.insert_or_bump(h(2), b(22), TEST_LEN);
-        idx_a.flush_to_region(&dev, 0).unwrap();
+        idx_a.flush_to_region(&dev, &mut placer_at(0)).unwrap();
 
         let mut idx_b = ChunkIndex::new();
         idx_b.insert_or_bump(h(9), b(99), TEST_LEN);
-        idx_b.flush_to_region(&dev, 256 * 1024).unwrap();
+        idx_b.flush_to_region(&dev, &mut placer_at(256 * 1024)).unwrap();
 
         let back_a = ChunkIndex::load_from_region(&dev, 0).unwrap();
         let back_b = ChunkIndex::load_from_region(&dev, 256 * 1024).unwrap();

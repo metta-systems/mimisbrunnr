@@ -8,7 +8,7 @@ use std::{collections::BTreeSet, sync::Arc};
 
 use mimisbrunnr_storage::{
     BlockDevice, JournalPin, LoadedNode, StorageError,
-    region::{Region, RegionKey, RegionParams, RunEntry, Value},
+    region::{Placer, Region, RegionKey, RegionParams, RunEntry, Value},
 };
 
 use crate::error::IndexError;
@@ -129,21 +129,21 @@ impl<K: RegionKey + Clone> LiveTree<K> {
         }
     }
 
-    /// Append each changed key's value, `current(key)` (`None` a whiteout), as
-    /// one run in the region at `offset` on `device`. A tree not yet read or written there,
-    /// or a run that does not fit, writes `all(tree)` as the region's only run
-    /// instead, `tree` this tree as last flushed. Returns the entries written.
+    /// Append each changed key's value, `current(key)` (`None` a whiteout), as one run in the
+    /// tree's region on `device`. A tree not yet written there, or a run that does not fit,
+    /// moves: `all(tree)` (`tree` this tree as last flushed) is written, compacted, as the only
+    /// run of a fresh region `place` allocates, with the next `node_seq` (BTREE-DESIGN§1.4).
+    /// The owner reads the move from [`Self::region`]. Returns the entries written.
     pub fn flush<E: From<StorageError>>(
         &mut self,
         device: &Arc<dyn BlockDevice>,
-        offset: u64,
-        params: RegionParams,
+        place: &mut Placer<'_>,
+        mut params: RegionParams,
         current: impl Fn(&K) -> Result<Option<Vec<u8>>, E>,
         all: impl FnOnce(&Self) -> Result<Vec<(K, Vec<u8>)>, E>,
     ) -> Result<usize, E> {
         let same_device = self.device.as_ref().is_some_and(|held| Arc::ptr_eq(held, device));
         if let Some(node) = &mut self.node
-            && node.region().offset() == offset
             && same_device
         {
             let lsn = self.pin.lsn_max;
@@ -158,14 +158,16 @@ impl<K: RegionKey + Clone> LiveTree<K> {
                     self.clean();
                     return Ok(written);
                 }
-                // TODO(ENGINE2): compact into a fresh region instead.
                 Err(StorageError::RegionFull { .. }) => {}
                 Err(error) => return Err(error.into()),
             }
         }
         let entries = all(self)?;
         let run: Vec<(K, RunEntry<'_>)> = entries.iter().map(|(key, value)| (key.clone(), RunEntry::Value(value))).collect();
-        let mut region = Region::create_in_place(device, offset, params, &[])?;
+        params.node_seq = self.region().map_or(0, |region| region.header().node_seq + 1);
+        let (offset, created_lsn) = place(&params)?;
+        params.created_lsn = created_lsn;
+        let mut region = Region::create(device, offset, params, &[])?;
         region.append_entries(device, 0, &run)?;
         self.node = Some(LoadedNode::over(region));
         self.device = Some(Arc::clone(device));

@@ -20,7 +20,7 @@ use {
     bytemuck::{Pod, Zeroable},
     mimisbrunnr_storage::{
         BlockDevice, BtreeKind, JournalPin, StorageError,
-        region::{FieldKind, Region, RegionKey, RegionParams},
+        region::{FieldKind, Placer, Region, RegionKey, RegionParams},
     },
     mimisbrunnr_types::{
         KeyOptions, ObjectId, TagId, Value,
@@ -1229,16 +1229,15 @@ impl TermIndex {
 
     // ---------- Persistence ----------
 
-    /// Append the dictionary entries and term records changed since the last
-    /// flush as one run each to the regions at `dictionary_offset` and
-    /// `table_offset`, and the changed terms' containers to the postings tree
-    /// in `postings`. The counter is the caller's to persist. Returns the
-    /// postings entries written. Afterwards the index holds nothing the trees do.
+    /// Append the dictionary entries and term records changed since the last flush as one run
+    /// each to their trees' regions, moving to fresh ones `place` allocates when needed, and
+    /// the changed terms' containers to the postings tree in `postings`. The term table
+    /// carries the counter. Returns the postings entries written. Afterwards the index holds
+    /// nothing the trees do.
     pub fn flush_to_regions(
         &mut self,
         device: &Arc<dyn BlockDevice>,
-        dictionary_offset: u64,
-        table_offset: u64,
+        place: &mut Placer<'_>,
         postings: PostingsArea,
     ) -> Result<usize, IndexError> {
         let mut changes = BTreeMap::new();
@@ -1253,7 +1252,7 @@ impl TermIndex {
         let current = |dict_key: &DictKey| -> Result<Option<Vec<u8>>, IndexError> {
             Ok(dictionary.get(dict_key).map(encode_dict_entry))
         };
-        self.dictionary_tree.flush(device, dictionary_offset, region_params(BtreeKind::TermDictionary), current, |tree| {
+        self.dictionary_tree.flush(device, place, region_params(BtreeKind::TermDictionary), current, |tree| {
             let mut all: BTreeMap<DictKey, Vec<u8>> = tree.read_all()?.into_iter().map(|(key, value)| (key, value.to_vec())).collect();
             all.extend(dictionary.iter().map(|(dict_key, term_postings)| (*dict_key, encode_dict_entry(term_postings))));
             Ok::<_, IndexError>(all.into_iter().collect())
@@ -1273,7 +1272,7 @@ impl TermIndex {
                 (None, None) => Ok(None),
             }
         };
-        self.table_tree.flush(device, table_offset, region_params(BtreeKind::TermTable), record, |tree| {
+        self.table_tree.flush(device, place, region_params(BtreeKind::TermTable), record, |tree| {
             let mut all: BTreeMap<u64, Vec<u8>> = tree.read_all()?.into_iter().map(|(key, value)| (key, value.to_vec())).collect();
             for term_id in table.keys().chain(relations.keys()).chain([&TERM_COUNTER_KEY]) {
                 if let Some(bytes) = record(term_id)? {
@@ -1637,7 +1636,7 @@ mod tests {
         ranges_and_prefixes_match(&index, &everything);
         let dir = TempDir::new().unwrap();
         let device = device(&dir);
-        index.flush_to_regions(&device, 0, TABLE_OFFSET, area()).unwrap();
+        flush(&mut index, &device);
         assert_eq!(index.held_entries(), 0, "a flush leaves nothing held");
         ranges_and_prefixes_match(&index, &everything);
         let back = load(&device, index.next_term_id()).unwrap();
@@ -1664,7 +1663,7 @@ mod tests {
         let relation = index.intern_relation(TagId::new(11), target).unwrap();
         assert_eq!(index.intern_relation(TagId::new(11), target).unwrap(), relation);
         index.add_posting(relation, object(2)).unwrap();
-        index.flush_to_regions(&device, 0, TABLE_OFFSET, area()).unwrap();
+        flush(&mut index, &device);
 
         let back = load(&device, index.next_term_id()).unwrap();
         assert_eq!(back.held_entries(), 0, "nothing read at load");
@@ -1693,14 +1692,14 @@ mod tests {
         assert!(!in_tree(&index), "four objects stay inline");
         index.add_tag_member(tag, object(5)).unwrap();
         assert!(in_tree(&index), "the fifth promotes");
-        index.flush_to_regions(&device, 0, TABLE_OFFSET, area()).unwrap();
+        flush(&mut index, &device);
         assert_eq!(index.postings_tree.read(u64::from(tag.raw())).unwrap().1.len(), 1);
         index.remove_tag_member(tag, object(5)).unwrap();
         index.remove_tag_member(tag, object(4)).unwrap();
         assert!(in_tree(&index), "three stay in the tree");
         index.remove_tag_member(tag, object(3)).unwrap();
         assert!(!in_tree(&index), "two demote");
-        index.flush_to_regions(&device, 0, TABLE_OFFSET, area()).unwrap();
+        flush(&mut index, &device);
         assert!(index.postings_tree.read(u64::from(tag.raw())).unwrap().1.is_empty(), "the container is whited out");
         let back = load(&device, index.next_term_id()).unwrap();
         assert_eq!(back.tag_members(tag).unwrap().iter().collect::<Vec<_>>(), [1, 2]);
@@ -1716,12 +1715,12 @@ mod tests {
         for window in 0..10 {
             index.add_tag_member(tag, spread(window)).unwrap();
         }
-        assert_eq!(index.flush_to_regions(&device, 0, TABLE_OFFSET, area()).unwrap(), 10, "a container per window");
+        assert_eq!(flush(&mut index, &device), 10, "a container per window");
         let mut back = load(&device, index.next_term_id()).unwrap();
         back.add_tag_member(tag, ObjectId::from_parts(0, (3 << 16) | 1)).unwrap();
-        assert_eq!(back.flush_to_regions(&device, 0, TABLE_OFFSET, area()).unwrap(), 1, "window 3 alone");
+        assert_eq!(flush(&mut back, &device), 1, "window 3 alone");
         back.remove_tag_member(tag, spread(7)).unwrap();
-        assert_eq!(back.flush_to_regions(&device, 0, TABLE_OFFSET, area()).unwrap(), 1, "window 7's whiteout");
+        assert_eq!(flush(&mut back, &device), 1, "window 7's whiteout");
         let reopened = load(&device, back.next_term_id()).unwrap();
         let members = reopened.tag_members(tag).unwrap();
         assert_eq!(members.len(), 10);
@@ -1738,6 +1737,11 @@ mod tests {
     }
 
     const POSTINGS_ROOT: u64 = 512 * 1024;
+
+    /// Flush `index`; a first flush places the dictionary at 0 and the table at `TABLE_OFFSET`.
+    fn flush(index: &mut TermIndex, device: &Arc<dyn BlockDevice>) -> usize {
+        index.flush_to_regions(device, &mut mimisbrunnr_storage::region::sequential_placer(0), area()).unwrap()
+    }
 
     fn load(device: &Arc<dyn BlockDevice>, next_term_id: u64) -> Result<TermIndex, IndexError> {
         TermIndex::load_from_regions(device, 0, TABLE_OFFSET, area(), next_term_id)
@@ -1762,7 +1766,7 @@ mod tests {
         let name = Value::Text("aphex twin".into());
         let term_id = set(&mut index, KEY, name.clone(), 0);
         assert!(grams_dirty(&index), "interning the value posts its grams");
-        index.flush_to_regions(&device, 0, TABLE_OFFSET, area()).unwrap();
+        flush(&mut index, &device);
         for local in 1..1_000 {
             assert_eq!(set(&mut index, KEY, name.clone(), local), term_id);
         }
@@ -1784,7 +1788,7 @@ mod tests {
         index.remove_from_grams(twin).unwrap();
         assert_eq!(candidates(&index, KEY, "twin").unwrap().iter().collect::<Vec<_>>(), [twins]);
         assert!(candidates(&index, KEY, "aphex").unwrap().is_empty(), "gone from every gram");
-        index.flush_to_regions(&device, 0, TABLE_OFFSET, area()).unwrap();
+        flush(&mut index, &device);
 
         let mut back = load(&device, index.next_term_id()).unwrap();
         back.set_key_options(&BTreeMap::from([(KEY, KeyOptions { hierarchy_sep: None, ngram: 3, single: false })]));
@@ -1922,7 +1926,7 @@ mod tests {
         assert_eq!(index.term(doubled).unwrap().unwrap().1, Value::Text("/r//x1/".into()), "read back byte for byte");
         let rollup_before = index.rollup_of(node(&index, "/r")).unwrap();
         assert!(rollup_before.is_some());
-        index.flush_to_regions(&device, 0, TABLE_OFFSET, area()).unwrap();
+        flush(&mut index, &device);
 
         let mut back = load(&device, index.next_term_id()).unwrap();
         back.set_hierarchies(BTreeMap::from([(KEY, '/')]));
@@ -1950,7 +1954,7 @@ mod tests {
         let device = device(&dir);
         let mut index = TermIndex::new();
         let first = set(&mut index, KEY, Value::Int(1), 1);
-        index.flush_to_regions(&device, 0, TABLE_OFFSET, area()).unwrap();
+        flush(&mut index, &device);
         // The committed root still names the counter from before the flush.
         let mut back = load(&device, FIRST_ALLOCATED_TERM_ID).unwrap();
         assert_eq!(back.next_term_id(), index.next_term_id());

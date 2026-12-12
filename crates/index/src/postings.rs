@@ -158,7 +158,7 @@ pub fn containers_of(objects: &RoaringTreemap) -> BTreeMap<u64, Vec<u8>> {
     windows.into_iter().map(|(high, ids)| (high, encode_container(&ids))).collect()
 }
 
-/// Where the postings tree lives until regions are allocated (TODO(ENGINE3)):
+/// Where the postings tree lives until regions are allocated (TODO(ENGINE4)):
 /// its root, an inner node, at `root_offset`; its leaves in the
 /// `leaf_area_regions` regions from `leaf_area_offset`.
 #[derive(Debug, Clone, Copy)]

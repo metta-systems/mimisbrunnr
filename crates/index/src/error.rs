@@ -80,7 +80,7 @@ pub enum IndexError {
     #[error("corrupt postings container: {0}")]
     CorruptContainer(&'static str),
 
-    /// The postings tree needs more leaves than its area holds (fixed area until ENGINE3).
+    /// The postings tree needs more leaves than its area holds (fixed area until ENGINE4).
     #[error("postings area exhausted: needed {needed} leaves, cap {cap}")]
     PostingsAreaExhausted { needed: usize, cap: usize },
 

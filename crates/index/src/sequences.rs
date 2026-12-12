@@ -19,7 +19,7 @@ use std::{
 use {
     mimisbrunnr_storage::{
         BlockDevice, BtreeKind, JournalPin, StorageError,
-        region::{FieldKind, Region, RegionKey, RegionParams},
+        region::{FieldKind, Placer, Region, RegionKey, RegionParams},
     },
     mimisbrunnr_types::ObjectId,
 };
@@ -167,14 +167,14 @@ impl SequenceIndex {
 
     // ---------- Persistence ----------
 
-    /// Append the keys changed since the last flush as one run to the region
-    /// at `offset` (LiveTree). Returns the entries written.
-    pub fn flush_to_region(&mut self, device: &Arc<dyn BlockDevice>, offset: u64) -> Result<usize, IndexError> {
+    /// Append the keys changed since the last flush as one run to the tree's region, or move
+    /// to a fresh one `place` allocates (LiveTree). Returns the entries written.
+    pub fn flush_to_region(&mut self, device: &Arc<dyn BlockDevice>, place: &mut Placer<'_>) -> Result<usize, IndexError> {
         let params = RegionParams { kind: BtreeKind::Sequences, level: 0, region_size_log2: 18, node_seq: 0, created_lsn: 0 };
         let changed = &self.changed;
         let written = self.tree.flush(
             device,
-            offset,
+            place,
             params,
             |key| Ok(changed.get(&(key.term_id, key.order, key.oid)).is_some_and(|present| *present).then(|| vec![0u8])),
             |tree| {
@@ -209,7 +209,7 @@ impl SequenceIndex {
 
 #[cfg(test)]
 mod tests {
-    use mimisbrunnr_storage::FileBlockDevice;
+    use mimisbrunnr_storage::{FileBlockDevice, region::placer_at};
     use tempfile::TempDir;
 
     use super::*;
@@ -233,7 +233,7 @@ mod tests {
             if local % 3 == 2 {
                 assert!(index.remove(9, (local / 2) << 20, ObjectId::from_parts(0, local / 2)).unwrap());
             }
-            index.flush_to_region(&device, 0).unwrap();
+            index.flush_to_region(&device, &mut placer_at(0)).unwrap();
             let runs = index.run_count().unwrap();
             if runs < previous_runs {
                 rewrites += 1;
@@ -260,7 +260,7 @@ mod tests {
         index.insert(10, 1, ObjectId::from_parts(1, 1 << 40));
         let moved = index.renumber(9).unwrap();
         assert_eq!(moved.iter().map(|(_, order)| *order).collect::<Vec<_>>(), [1 << 20, 2 << 20, 3 << 20]);
-        index.flush_to_region(&device, 0).unwrap();
+        index.flush_to_region(&device, &mut placer_at(0)).unwrap();
         let mut back = SequenceIndex::load_from_region(&device, 0).unwrap();
         assert_eq!(back.members(9).unwrap(), index.members(9).unwrap());
         assert_eq!(back.members(10).unwrap(), [(1, ObjectId::from_parts(1, 1 << 40))]);

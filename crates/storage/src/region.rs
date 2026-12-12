@@ -444,6 +444,36 @@ pub struct RegionParams {
     pub created_lsn: u64,
 }
 
+/// Where a tree's node moves when it needs a fresh region (ENGINE-DESIGN§1.2): given the new
+/// region's parameters, the byte offset of a freshly allocated region of that size on the
+/// device, and the journal LSN to record as its `created_lsn`. Allocated space is never
+/// zeroed: the new block 0's `node_seq` and `created_lsn` make its region tag differ from
+/// whatever runs the space held before.
+pub type Placer<'a> = dyn FnMut(&RegionParams) -> Result<(u64, u64), StorageError> + 'a;
+
+/// A `created_lsn` no earlier placer in this process returned: tools and tests on a bare
+/// device have no journal, and a region placed over another must still differ in tag.
+fn next_bare_lsn() -> u64 {
+    static NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+}
+
+/// A placer handing out consecutive regions from `next`, each of the requested size: for
+/// tests and tools working on a bare device.
+pub fn sequential_placer(mut next: u64) -> impl FnMut(&RegionParams) -> Result<(u64, u64), StorageError> {
+    move |params: &RegionParams| {
+        let offset = next;
+        next += 1 << params.region_size_log2;
+        Ok((offset, next_bare_lsn()))
+    }
+}
+
+/// A placer putting every region at `offset`, over what it held: for tests and tools
+/// working on a bare device with one tree there.
+pub fn placer_at(offset: u64) -> impl FnMut(&RegionParams) -> Result<(u64, u64), StorageError> {
+    move |_: &RegionParams| Ok((offset, next_bare_lsn()))
+}
+
 /// An entry block being packed: its entries' indices in the run.
 struct PackedBlock {
     first_entry: usize,
@@ -661,8 +691,8 @@ impl Region {
     /// [`Self::create`].
     ///
     /// shortcut: a region is written once and replaced by a fresh one
-    /// (BTREE-DESIGN§1.1); trees kept at fixed offsets rewrite in place until
-    /// ENGINE3 places them in allocated regions (TODO(ENGINE3)). Rewritten in
+    /// (BTREE-DESIGN§1.1); the fixed areas and allocation tables rewrite in place until
+    /// ENGINE4 places them in allocated regions (TODO(ENGINE4)). Rewritten in
     /// place with the same `node_seq` and `created_lsn`, block 0 — and so the
     /// region tag — would repeat; zeroing first keeps runs of the previous
     /// contents from being read as this region's.

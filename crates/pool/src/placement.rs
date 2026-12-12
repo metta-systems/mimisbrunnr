@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use mimisbrunnr_storage::{
     BlockDevice, BtreeKind, StorageError,
-    region::{Region, RegionParams, RunEntry},
+    region::{Placer, Region, RegionParams, RunEntry},
 };
 use mimisbrunnr_types::{
     ChunkParams, PlacementRule, Query, StorageTier, TagId, TagUid, TypesError,
@@ -175,6 +175,13 @@ pub struct PlacementRuleSet {
 }
 
 impl PlacementRuleSet {
+    /// The byte offset of the region the set was last written to or read from.
+    pub fn region_offset(&self) -> Option<u64> {
+        self.persisted.as_ref().map(|(offset, _)| *offset)
+    }
+}
+
+impl PlacementRuleSet {
     /// Add `rule` under the next rule id and return the id.
     pub fn add(&mut self, rule: PlacementRule) -> u64 {
         let id = self.next_rule_id.max(1);
@@ -203,14 +210,14 @@ impl PlacementRuleSet {
         self.rules.is_empty()
     }
 
-    /// Write the records changed since the last flush or load of the region
-    /// at `offset` as one run (whiteouts for removed rules) and return how
-    /// many it wrote; a region this set has not written, or one too full for
-    /// the run, is rewritten with every rule.
+    /// Write the records changed since the last flush or load of its region as one run
+    /// (whiteouts for removed rules) and return how many it wrote; a set not yet written to a
+    /// region, or one too full for the run, writes every rule to a fresh region `place`
+    /// allocates.
     pub fn flush_to_region<D: BlockDevice>(
         &mut self,
         device: &D,
-        offset: u64,
+        place: &mut Placer<'_>,
         uid_of: &dyn Fn(TagId) -> Option<TagUid>,
     ) -> Result<usize, PoolError> {
         let records = self
@@ -218,9 +225,8 @@ impl PlacementRuleSet {
             .iter()
             .map(|(id, rule)| Ok(((*id, 0u32), encode_rule(rule, uid_of)?)))
             .collect::<Result<BTreeMap<_, _>, PoolError>>()?;
-        if let Some((persisted_offset, persisted)) = &self.persisted
-            && *persisted_offset == offset
-        {
+        if let Some((offset, persisted)) = &self.persisted {
+            let offset = *offset;
             let mut changes: Vec<((u64, u32), RunEntry<'_>)> = records
                 .iter()
                 .filter(|(key, bytes)| persisted.get(*key) != Some(*bytes))
@@ -245,7 +251,10 @@ impl PlacementRuleSet {
         }
         let entries: Vec<((u64, u32), RunEntry<'_>)> =
             records.iter().map(|(key, bytes)| (*key, RunEntry::Value(bytes))).collect();
-        let mut region = Region::create_in_place(device, offset, region_params(), &[])?;
+        let mut params = region_params();
+        let (offset, created_lsn) = place(&params)?;
+        params.created_lsn = created_lsn;
+        let mut region = Region::create(device, offset, params, &[])?;
         region.append_entries(device, 0, &entries)?;
         let written = entries.len();
         drop(entries);
@@ -397,20 +406,20 @@ mod tests {
         let mut set = PlacementRuleSet::default();
         let ids: Vec<u64> = every_kind().into_iter().map(|(rule, _)| set.add(rule)).collect();
         assert_eq!(ids, [1, 2, 3, 4, 5, 6]);
-        assert_eq!(set.flush_to_region(&dev, 0, &uid_of).unwrap(), 6);
-        assert_eq!(set.flush_to_region(&dev, 0, &uid_of).unwrap(), 0);
+        assert_eq!(set.flush_to_region(&dev, &mut mimisbrunnr_storage::region::placer_at(0), &uid_of).unwrap(), 6);
+        assert_eq!(set.flush_to_region(&dev, &mut mimisbrunnr_storage::region::placer_at(0), &uid_of).unwrap(), 0);
 
         let mut reopened = PlacementRuleSet::load_from_region(&dev, 0, &tag_of).unwrap();
         let rules: Vec<PlacementRule> = reopened.iter().map(|(_, rule)| rule.clone()).collect();
         assert_eq!(rules, every_kind().into_iter().map(|(rule, _)| rule).collect::<Vec<_>>());
         let added = reopened.add(PlacementRule::Colocate { query: Query::has_tag(TagId::new(7)) });
         assert_eq!(added, 7);
-        assert_eq!(reopened.flush_to_region(&dev, 0, &uid_of).unwrap(), 1);
+        assert_eq!(reopened.flush_to_region(&dev, &mut mimisbrunnr_storage::region::placer_at(0), &uid_of).unwrap(), 1);
 
         // Removing the newest rule whites it out; its id is not handed out
         // again in this session.
         reopened.remove(added).unwrap();
-        assert_eq!(reopened.flush_to_region(&dev, 0, &uid_of).unwrap(), 1);
+        assert_eq!(reopened.flush_to_region(&dev, &mut mimisbrunnr_storage::region::placer_at(0), &uid_of).unwrap(), 1);
         assert_eq!(reopened.add(PlacementRule::Colocate { query: Query::has_tag(TagId::new(8)) }), 8);
         let back = PlacementRuleSet::load_from_region(&dev, 0, &tag_of).unwrap();
         assert_eq!(back.len(), 6);

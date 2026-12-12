@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use mimisbrunnr_storage::{
     BlockDevice, BtreeKind, StorageError,
-    region::{Region, RegionParams, RunEntry},
+    region::{Placer, Region, RegionParams, RunEntry},
 };
 use mimisbrunnr_types::{
     ChunkParams, Collection, CompressionAlgo, KeyOptions, ModuleId, StoragePolicy, TagDefinition,
@@ -1143,19 +1143,18 @@ impl OntologyState {
     // snapshot 0 until SNAPSHOT2.
     // ---------------------------------------------------------------------
 
-    /// Write the records that changed since the last flush or load of the
-    /// region at `offset` as one run (whiteouts for removed records), and
-    /// return how many it wrote. A region not yet written by this state, or
-    /// one too full for the run, is rewritten with every record.
+    /// Write the records that changed since the last flush or load of its region as one run
+    /// (whiteouts for removed records), and return how many it wrote. A state not yet written
+    /// to a region, or one too full for the run, writes every record to a fresh region `place`
+    /// allocates; [`Self::region_offset`] then names it.
     pub fn flush_to_region<D: BlockDevice>(
         &mut self,
         device: &D,
-        offset: u64,
+        place: &mut Placer<'_>,
     ) -> Result<usize, OntologyError> {
         let records = self.encoded_records()?;
-        if let Some((persisted_offset, persisted)) = &self.persisted
-            && *persisted_offset == offset
-        {
+        if let Some((offset, persisted)) = &self.persisted {
+            let offset = *offset;
             let mut changes: Vec<(OntologyKey, RunEntry<'_>)> = records
                 .iter()
                 .filter(|(key, bytes)| persisted.get(*key) != Some(*bytes))
@@ -1182,12 +1181,20 @@ impl OntologyState {
         }
         let entries: Vec<(OntologyKey, RunEntry<'_>)> =
             records.iter().map(|(key, bytes)| (*key, RunEntry::Value(bytes))).collect();
-        let mut region = Region::create_in_place(device, offset, region_params(), &[])?;
+        let mut params = region_params();
+        let (offset, created_lsn) = place(&params)?;
+        params.created_lsn = created_lsn;
+        let mut region = Region::create(device, offset, params, &[])?;
         region.append_entries(device, 0, &entries)?;
         let written = entries.len();
         drop(entries);
         self.persisted = Some((offset, records));
         Ok(written)
+    }
+
+    /// The byte offset of the region the state was last written to or read from.
+    pub fn region_offset(&self) -> Option<u64> {
+        self.persisted.as_ref().map(|(offset, _)| *offset)
     }
 
     /// The record puts and deletes since the last call (or load), to journal
@@ -1888,7 +1895,7 @@ mod tests {
         assert_eq!((result.tags_registered, result.implications_added), (0, 0));
         assert_eq!((state.tags.clone(), state.dag.edges().collect::<Vec<_>>(), state.next_tag_id), before);
         assert_eq!(state.installed_modules["core"].installers, ["music-app", "photo-app"]);
-        state.flush_to_region(&dev, 0).unwrap();
+        state.flush_to_region(&dev, &mut mimisbrunnr_storage::region::placer_at(0)).unwrap();
         let back = OntologyState::load_from_region(&dev, 0).unwrap();
         assert_eq!(back.installed_modules["core"].installers, ["music-app", "photo-app"]);
     }
@@ -2110,7 +2117,7 @@ mod tests {
             )
             .unwrap();
 
-        state.flush_to_region(&dev, 0).unwrap();
+        state.flush_to_region(&dev, &mut mimisbrunnr_storage::region::placer_at(0)).unwrap();
         let back = OntologyState::load_from_region(&dev, 0).unwrap();
         assert_eq!(back.tags.len(), state.tags.len());
         assert_eq!(back.dag.edge_count(), state.dag.edge_count());
@@ -2136,14 +2143,14 @@ mod tests {
             .install(module("core", vec![label("file"), label("binary")], &[("binary", "file")]))
             .unwrap();
         // Two tags, one rule, one module.
-        assert_eq!(state.flush_to_region(&dev, 0).unwrap(), 4);
-        assert_eq!(state.flush_to_region(&dev, 0).unwrap(), 0);
+        assert_eq!(state.flush_to_region(&dev, &mut mimisbrunnr_storage::region::placer_at(0)).unwrap(), 4);
+        assert_eq!(state.flush_to_region(&dev, &mut mimisbrunnr_storage::region::placer_at(0)).unwrap(), 0);
 
         // The first ad-hoc tag also writes the `local` module's record.
         let holiday = state.register_ad_hoc("holiday");
         assert_eq!(holiday, TagId::new(3));
         assert_eq!(state.register_ad_hoc("holiday"), holiday);
-        assert_eq!(state.flush_to_region(&dev, 0).unwrap(), 2);
+        assert_eq!(state.flush_to_region(&dev, &mut mimisbrunnr_storage::region::placer_at(0)).unwrap(), 2);
 
         let mut back = OntologyState::load_from_region(&dev, 0).unwrap();
         assert_eq!(back.names["holiday"], holiday);
@@ -2151,11 +2158,11 @@ mod tests {
         let travel = back.register_ad_hoc("travel");
         assert_eq!(travel, TagId::new(4));
         assert_ne!(back.uids[&travel], back.uids[&holiday]);
-        assert_eq!(back.flush_to_region(&dev, 0).unwrap(), 1);
+        assert_eq!(back.flush_to_region(&dev, &mut mimisbrunnr_storage::region::placer_at(0)).unwrap(), 1);
 
         // Scrubbing the module whites out its tags, its rule and its record.
         back.scrub(&"core".to_string(), ScrubPolicy::RemoveUnique).unwrap();
-        assert_eq!(back.flush_to_region(&dev, 0).unwrap(), 4);
+        assert_eq!(back.flush_to_region(&dev, &mut mimisbrunnr_storage::region::placer_at(0)).unwrap(), 4);
         let reopened = OntologyState::load_from_region(&dev, 0).unwrap();
         assert_eq!(reopened.installed_modules.len(), 1);
         assert_eq!(reopened.installed_modules[LOCAL_MODULE_ID].installed_tags, vec![holiday, travel]);
@@ -2221,7 +2228,7 @@ mod tests {
         let (_dir, dev) = fresh_device();
         let mut state = OntologyState::new();
         state.register_ad_hoc("x");
-        state.flush_to_region(&dev, 0).unwrap();
+        state.flush_to_region(&dev, &mut mimisbrunnr_storage::region::placer_at(0)).unwrap();
         let key = OntologyKey { record_kind: RECORD_KIND_TAG, a: 1, b: 0, snapshot: 0 };
         let mut bytes = state.persisted.as_ref().unwrap().1[&key].clone();
         bytes[1] = 0x02;
@@ -2262,13 +2269,13 @@ mod tests {
         first
             .install(module("a", vec![label("x"), label("y")], &[]))
             .unwrap();
-        first.flush_to_region(&dev, 0).unwrap();
+        first.flush_to_region(&dev, &mut mimisbrunnr_storage::region::placer_at(0)).unwrap();
 
         let mut second = OntologyState::new();
         second
             .install(module("b", vec![label("z")], &[]))
             .unwrap();
-        second.flush_to_region(&dev, 0).unwrap();
+        second.flush_to_region(&dev, &mut mimisbrunnr_storage::region::placer_at(0)).unwrap();
 
         let back = OntologyState::load_from_region(&dev, 0).unwrap();
         assert!(back.installed_modules.contains_key("b"));
@@ -2342,7 +2349,7 @@ mod tests {
             .collect();
         let labels = names.iter().map(|name| label(name)).collect();
         state.install(module("huge", labels, &[])).unwrap();
-        let err = state.flush_to_region(&dev, 0).unwrap_err();
+        let err = state.flush_to_region(&dev, &mut mimisbrunnr_storage::region::placer_at(0)).unwrap_err();
         assert!(
             matches!(err, OntologyError::Storage(mimisbrunnr_storage::StorageError::RegionFull { .. })),
             "unexpected error: {err:?}"
@@ -2425,7 +2432,7 @@ mod tests {
             )
             .unwrap();
 
-        state.flush_to_region(&dev, 0).unwrap();
+        state.flush_to_region(&dev, &mut mimisbrunnr_storage::region::placer_at(0)).unwrap();
         let back = OntologyState::load_from_region(&dev, 0).unwrap();
         let active = back.names["active"];
         let discontinued = back.names["discontinued"];

@@ -18,7 +18,7 @@ use {
     mimisbrunnr_storage::{
         BlockDevice, BlockRef, BtreeKind, DiskAddressing, JournalPin, NodePtr, StorageError,
         page_region::{PageRegion, zeroed_page},
-        region::{FieldKind, Region, RegionKey, RegionParams},
+        region::{FieldKind, Placer, Region, RegionKey, RegionParams},
     },
     mimisbrunnr_types::{ObjectId, TagId},
     static_assertions::const_assert_eq,
@@ -317,7 +317,7 @@ impl ForwardIndex {
 
     /// Every overflowing entry's chain, read once from the whole directory, so overflow
     /// slots are handed out knowing which are taken.
-    // TODO(ENGINE3): allocated regions need no scan.
+    // TODO(ENGINE4): allocated regions need no scan.
     fn complete_chains(&mut self) -> Result<(), IndexError> {
         if self.chains_complete {
             return Ok(());
@@ -334,22 +334,21 @@ impl ForwardIndex {
     // ---------- Persistence ----------
 
     /// Append the entries changed since the last flush as one run to the
-    /// region at `dir_offset` (LiveTree). A changed entry over
+    /// directory's region, or a fresh one `place` allocates (LiveTree). A changed entry over
     /// [`FORWARD_INLINE_MAX`] writes a new overflow chain into regions of the
     /// `overflow_area_regions` from `overflow_area_offset` that no live chain
-    /// holds (TODO(ENGINE3): allocated regions); its old chain's regions are
+    /// holds (TODO(ENGINE4): allocated regions); its old chain's regions are
     /// free once the run is written. Returns the overflow regions written.
     pub fn flush_to_region(
         &mut self,
         device: &Arc<dyn BlockDevice>,
         addressing: DiskAddressing,
-        dir_offset: u64,
+        place: &mut Placer<'_>,
         overflow_area_offset: u64,
         overflow_area_regions: usize,
     ) -> Result<usize, IndexError> {
         // A tree not read or written here rewrites every entry; otherwise only the changed ones.
-        let incremental = self.tree.region().is_some_and(|region| region.offset() == dir_offset)
-            && self.tree.device().is_some_and(|held| Arc::ptr_eq(held, device));
+        let incremental = self.tree.region().is_some() && self.tree.device().is_some_and(|held| Arc::ptr_eq(held, device));
         let writes: BTreeMap<u64, Option<ForwardEntry>> = if incremental {
             std::mem::take(&mut self.changed)
         } else {
@@ -398,7 +397,7 @@ impl ForwardIndex {
         // stored, their chains still the ones written.
         self.tree.flush(
             device,
-            dir_offset,
+            place,
             region_params(BtreeKind::Forward),
             |key| Ok::<_, IndexError>(encoded.get(&key.oid).cloned()),
             |tree| {
@@ -657,7 +656,7 @@ impl RegionKey for ForwardIndexKey {
 
 #[cfg(test)]
 mod tests {
-    use mimisbrunnr_storage::FileBlockDevice;
+    use mimisbrunnr_storage::{FileBlockDevice, region::placer_at};
     use tempfile::TempDir;
 
     use super::*;
@@ -679,7 +678,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let device = device(&dir);
         let before = index.entries().unwrap();
-        let regions = index.flush_to_region(&device, ADDRESSING, DIR_OFFSET, OVERFLOW_AREA, 4).unwrap();
+        let regions = index.flush_to_region(&device, ADDRESSING, &mut placer_at(DIR_OFFSET), OVERFLOW_AREA, 4).unwrap();
         let back = ForwardIndex::load_from_region(&device, ADDRESSING, DIR_OFFSET).unwrap();
         assert!(back.changed.is_empty(), "no entry read at load");
         assert_eq!(back.entries().unwrap(), before);
@@ -745,10 +744,10 @@ mod tests {
             index.add_term(oid(1), (1 << 32) + term * 1_000_003, 1).unwrap();
         }
         index.add_tag(oid(2), TagId::new(5), 1).unwrap();
-        assert_eq!(index.flush_to_region(&device, ADDRESSING, DIR_OFFSET, OVERFLOW_AREA, 4).unwrap(), 1);
+        assert_eq!(index.flush_to_region(&device, ADDRESSING, &mut placer_at(DIR_OFFSET), OVERFLOW_AREA, 4).unwrap(), 1);
         // Only the small entry changes: no chain is written, and the big one still reads back.
         index.add_tag(oid(2), TagId::new(6), 2).unwrap();
-        assert_eq!(index.flush_to_region(&device, ADDRESSING, DIR_OFFSET, OVERFLOW_AREA, 4).unwrap(), 0);
+        assert_eq!(index.flush_to_region(&device, ADDRESSING, &mut placer_at(DIR_OFFSET), OVERFLOW_AREA, 4).unwrap(), 0);
         assert_eq!(index.run_count(), Some(2));
         let mut index = ForwardIndex::load_from_region(&device, ADDRESSING, DIR_OFFSET).unwrap();
         assert_eq!(index.entry(oid(1)).unwrap().unwrap().terms.len(), 3_000);
@@ -756,14 +755,14 @@ mod tests {
         // taken slots by one scan after mount.
         for round in 0..10u64 {
             index.add_term(oid(1), (1 << 40) + round, 3).unwrap();
-            assert_eq!(index.flush_to_region(&device, ADDRESSING, DIR_OFFSET, OVERFLOW_AREA, 4).unwrap(), 1);
+            assert_eq!(index.flush_to_region(&device, ADDRESSING, &mut placer_at(DIR_OFFSET), OVERFLOW_AREA, 4).unwrap(), 1);
         }
         let back = ForwardIndex::load_from_region(&device, ADDRESSING, DIR_OFFSET).unwrap();
         assert_eq!(back.entry(oid(1)).unwrap(), index.entry(oid(1)).unwrap());
         assert_eq!(back.entry(oid(2)).unwrap().unwrap().tags.len(), 2);
         let mut removed = back;
         assert!(removed.remove_object(oid(2)).unwrap().is_some());
-        removed.flush_to_region(&device, ADDRESSING, DIR_OFFSET, OVERFLOW_AREA, 4).unwrap();
+        removed.flush_to_region(&device, ADDRESSING, &mut placer_at(DIR_OFFSET), OVERFLOW_AREA, 4).unwrap();
         let back = ForwardIndex::load_from_region(&device, ADDRESSING, DIR_OFFSET).unwrap();
         assert_eq!((back.entry(oid(2)).unwrap(), back.object_count().unwrap()), (None, 1), "a removed entry stays removed");
     }

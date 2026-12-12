@@ -11,7 +11,7 @@ use {
     bytemuck::{Pod, Zeroable},
     mimisbrunnr_storage::{
         BlockDevice, BtreeKind, StorageError,
-        region::{FieldKind, Region, RegionKey, RegionParams, RunEntry},
+        region::{FieldKind, Placer, Region, RegionKey, RegionParams, RunEntry},
     },
     static_assertions::const_assert_eq,
     std::{
@@ -296,9 +296,12 @@ impl BackpointerTable {
         self.entries.range(first..=last)
     }
 
-    /// Write the table as the region at byte `offset`.
-    pub fn flush_to_region<D: BlockDevice>(&self, device: &D, offset: u64) -> Result<(), MetaError> {
-        let mut region = Region::create_in_place(device, offset, region_params(), &[])?;
+    /// Write the table as a fresh region `place` allocates.
+    pub fn flush_to_region<D: BlockDevice>(&self, device: &D, place: &mut Placer<'_>) -> Result<(), MetaError> {
+        let mut params = region_params();
+        let (offset, created_lsn) = place(&params)?;
+        params.created_lsn = created_lsn;
+        let mut region = Region::create(device, offset, params, &[])?;
         let entries: Vec<(BackpointerKey, RunEntry<'_>)> = self
             .entries
             .iter()
@@ -387,7 +390,7 @@ mod tests {
         let mut table = BackpointerTable::new();
         let key = BackpointerKey::chunk(1, 9, 0, 42, 0);
         table.insert(key, value(sectors));
-        table.flush_to_region(&dev, 0).unwrap();
+        table.flush_to_region(&dev, &mut mimisbrunnr_storage::region::placer_at(0)).unwrap();
         let back = BackpointerTable::load_from_region(&dev, 0).unwrap();
         assert_eq!(back.get(&key).unwrap().length_sectors(), sectors);
         assert!(matches!(
@@ -428,7 +431,7 @@ mod tests {
         let mut node_owner = [0u8; 16];
         node_owner[0] = 7;
         table.insert(BackpointerKey::new(1, 2, 1, OwnerKind::BtreeNode, node_owner), value(64));
-        table.flush_to_region(&dev, 0).unwrap();
+        table.flush_to_region(&dev, &mut mimisbrunnr_storage::region::placer_at(0)).unwrap();
         let back = BackpointerTable::load_from_region(&dev, 0).unwrap();
         assert_eq!(back.len(), table.len());
 
@@ -454,7 +457,7 @@ mod tests {
         let mut table = BackpointerTable::new();
         table.insert(BackpointerKey::new(0, 0, 0, OwnerKind::PackedBlock, high), value(1));
         table.insert(BackpointerKey::new(0, 0, 0, OwnerKind::PackedBlock, low), value(2));
-        table.flush_to_region(&dev, 0).unwrap();
+        table.flush_to_region(&dev, &mut mimisbrunnr_storage::region::placer_at(0)).unwrap();
         let back = BackpointerTable::load_from_region(&dev, 0).unwrap();
         let order: Vec<[u8; 16]> = back.iter().map(|(key, _)| key.owner_key).collect();
         assert_eq!(order, [low, high]);
@@ -480,7 +483,7 @@ mod tests {
         let (_dir, dev) = fresh_device();
         let mut objects = crate::ObjectTable::new();
         objects.insert(1, crate::ObjectRecord::new());
-        objects.flush_to_region(&dev, 0).unwrap();
+        objects.flush_to_region(&dev, &mut mimisbrunnr_storage::region::placer_at(0)).unwrap();
         assert!(matches!(
             BackpointerTable::load_from_region(&dev, 0),
             Err(MetaError::Storage(StorageError::RegionKindMismatch { expected, actual }))

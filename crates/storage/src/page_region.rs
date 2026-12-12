@@ -136,7 +136,7 @@ impl PageRegion {
     ///
     /// shortcut: a region is written once and replaced by a fresh one
     /// (BTREE-DESIGN§1.1); chains kept in fixed areas rewrite in place until
-    /// ENGINE3 places them in allocated regions (TODO(ENGINE3)). Zeroing first
+    /// ENGINE4 places them in allocated regions (TODO(ENGINE4)). Zeroing first
     /// keeps page runs of the previous contents from being read as this region's.
     pub fn create_in_place<D: BlockDevice>(
         device: &D,

@@ -30,7 +30,7 @@ use mimisbrunnr_index::{LiveTree, RoaringTreemap};
 use mimisbrunnr_ontology::OntologyState;
 use mimisbrunnr_storage::{
     BlockDevice, BtreeKind, JournalPin, StorageError,
-    region::{FieldKind, Region, RegionKey, RegionParams},
+    region::{FieldKind, Placer, Region, RegionKey, RegionParams},
 };
 use mimisbrunnr_types::{
     ChangeInterest, HybridTimestamp, NodeId, ObjectId, Query, SubscriptionId, SubscriptionState,
@@ -472,7 +472,7 @@ impl SubscriptionEngine {
     /// the value the CBOR byte image of its [`PersistedSub`]. The region stays
     /// open across flushes; each appends one run of the records changed since
     /// the last, a removed subscription as a whiteout. Returns the entries written.
-    pub fn flush_to_region(&mut self, device: &Arc<dyn BlockDevice>, offset: u64) -> Result<usize, WatchError> {
+    pub fn flush_to_region(&mut self, device: &Arc<dyn BlockDevice>, place: &mut Placer<'_>) -> Result<usize, WatchError> {
         let subscriptions = &self.subscriptions;
         let current = |key: &SubscriptionsKey| subscriptions.get(&key.id).map(encode_record).transpose();
         let all = |_: &LiveTree<SubscriptionsKey>| {
@@ -480,7 +480,7 @@ impl SubscriptionEngine {
             ids.sort_unstable();
             ids.into_iter().map(|id| Ok((record_key(id), encode_record(&subscriptions[&id])?))).collect()
         };
-        self.tree.flush(device, offset, region_params(), current, all)
+        self.tree.flush(device, place, region_params(), current, all)
     }
 
     /// The subscription changes not yet flushed are journaled at or before `lsn`.
@@ -1134,15 +1134,15 @@ mod tests {
                 e.register(format!("sub-{index}"), query, ChangeInterest::ALL, Retention::Unlimited, RoaringTreemap::new(), 0)
             })
             .collect();
-        assert_eq!(e.flush_to_region(&dev, 0).unwrap(), 1000);
+        assert_eq!(e.flush_to_region(&dev, &mut mimisbrunnr_storage::region::placer_at(0)).unwrap(), 1000);
         let runs = e.region().unwrap().run_count();
-        assert_eq!(e.flush_to_region(&dev, 0).unwrap(), 0, "nothing changed, nothing written");
+        assert_eq!(e.flush_to_region(&dev, &mut mimisbrunnr_storage::region::placer_at(0)).unwrap(), 0, "nothing changed, nothing written");
 
         e.pause(ids[500]);
-        assert_eq!(e.flush_to_region(&dev, 0).unwrap(), 1, "only the paused subscription's record");
+        assert_eq!(e.flush_to_region(&dev, &mut mimisbrunnr_storage::region::placer_at(0)).unwrap(), 1, "only the paused subscription's record");
         assert_eq!(e.region().unwrap().run_count(), runs + 1);
         e.unregister(ids[7]).unwrap();
-        assert_eq!(e.flush_to_region(&dev, 0).unwrap(), 1, "a whiteout for the removed one");
+        assert_eq!(e.flush_to_region(&dev, &mut mimisbrunnr_storage::region::placer_at(0)).unwrap(), 1, "a whiteout for the removed one");
 
         let back = SubscriptionEngine::load_from_region(&dev, 0).unwrap();
         assert_eq!(back.subscriptions.len(), 999);
@@ -1183,7 +1183,7 @@ mod tests {
         );
         let next_before = e.next_id;
 
-        e.flush_to_region(&dev, 0).unwrap();
+        e.flush_to_region(&dev, &mut mimisbrunnr_storage::region::placer_at(0)).unwrap();
         let back = SubscriptionEngine::load_from_region(&dev, 0).unwrap();
 
         assert_eq!(back.subscriptions.len(), 2);
@@ -1210,7 +1210,7 @@ mod tests {
             RoaringTreemap::new(),
             0,
         );
-        e.flush_to_region(&dev, 0).unwrap();
+        e.flush_to_region(&dev, &mut mimisbrunnr_storage::region::placer_at(0)).unwrap();
         let back = SubscriptionEngine::load_from_region(&dev, 0).unwrap();
         assert_eq!(back.subscriptions.len(), 1);
         assert!(back.subscriptions.contains_key(&id));
@@ -1228,7 +1228,7 @@ mod tests {
             RoaringTreemap::new(),
             0,
         );
-        first.flush_to_region(&dev, 0).unwrap();
+        first.flush_to_region(&dev, &mut mimisbrunnr_storage::region::placer_at(0)).unwrap();
 
         let mut second = fresh();
         let id = second.register(
@@ -1239,7 +1239,7 @@ mod tests {
             RoaringTreemap::new(),
             0,
         );
-        second.flush_to_region(&dev, 0).unwrap();
+        second.flush_to_region(&dev, &mut mimisbrunnr_storage::region::placer_at(0)).unwrap();
 
         let back = SubscriptionEngine::load_from_region(&dev, 0).unwrap();
         assert_eq!(back.subscriptions.len(), 1);
@@ -1260,7 +1260,7 @@ mod tests {
                 i as u64,
             );
         }
-        e.flush_to_region(&dev, 0).unwrap();
+        e.flush_to_region(&dev, &mut mimisbrunnr_storage::region::placer_at(0)).unwrap();
         let back = SubscriptionEngine::load_from_region(&dev, 0).unwrap();
         assert_eq!(back.subscriptions.len(), 50);
         // next_id should equal the last assigned id (50; pre-bump
@@ -1299,7 +1299,7 @@ mod tests {
             0,
         );
         assert_eq!(e.next_id, 2);
-        e.flush_to_region(&dev, 0).unwrap();
+        e.flush_to_region(&dev, &mut mimisbrunnr_storage::region::placer_at(0)).unwrap();
         let mut back = SubscriptionEngine::load_from_region(&dev, 0).unwrap();
         assert_eq!(back.next_id, 2, "derived from max(ids)");
         let id3 = back.register(
@@ -1343,7 +1343,7 @@ mod tests {
             RoaringTreemap::new(),
             0,
         );
-        e.flush_to_region(&dev, 0).unwrap();
+        e.flush_to_region(&dev, &mut mimisbrunnr_storage::region::placer_at(0)).unwrap();
 
         let region = Region::open(&dev, 0, BtreeKind::Subscriptions).unwrap();
         assert_eq!(region.run_count(), 1);
@@ -1370,7 +1370,7 @@ mod tests {
             RoaringTreemap::new(),
             0,
         );
-        e.flush_to_region(&dev, 0).unwrap();
+        e.flush_to_region(&dev, &mut mimisbrunnr_storage::region::placer_at(0)).unwrap();
         let err = Region::open(&dev, 0, BtreeKind::TermTable).unwrap_err();
         assert!(
             matches!(

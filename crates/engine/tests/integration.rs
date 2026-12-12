@@ -2109,10 +2109,10 @@ fn r1b4_bucket_alloc_table_persists_across_commit_drop_open() {
     de.engine
         .bucket_alloc
         .insert(9999, BucketAllocEntry::new(42, BucketKind::Bad, 0, 17));
-    let pre_len = de.engine.bucket_alloc.len();
-    assert_eq!(pre_len, 17);
-
     de.checkpoint().unwrap();
+    // The injected entries and the buckets the checkpoint allocated for the trees.
+    let pre_len = de.engine.bucket_alloc.len();
+    assert!(pre_len > 17);
     drop(de);
 
     let de2 = DiskEngine::open(&cfg_path).unwrap();
@@ -2246,7 +2246,6 @@ fn all_twelve_migrated_structures_round_trip_together() {
     assert_eq!(de2.engine.backpointer_table.len(), 1);
     assert!(de2.engine.backpointer_table.get(&bk).is_some());
     // Bucket alloc + freespace LRU.
-    assert_eq!(de2.engine.bucket_alloc.len(), 1);
     let ba = de2.engine.bucket_alloc.get(13).unwrap();
     assert_eq!(ba.generation, 13);
     assert_eq!(de2.engine.freespace_lru.len(), 2);
@@ -2258,78 +2257,96 @@ fn all_twelve_migrated_structures_round_trip_together() {
 // ----- RootPointer.*_root slots populated -----
 
 #[test]
-fn rootpointer_slots_populated_post_create() {
-    let tmp = TempDir::new().unwrap();
-    let (cfg, cfg_path) = small_pool(&tmp);
-    let de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
-
-    // The 10 region-backed trees must all have non-zero BlockRefs.
-    let r = *de.superblock.active_root_pointer();
-    assert!(!r.chunk_index_root.is_null(), "chunk_index_root");
-    assert!(!r.term_dictionary_root.is_null(), "term_dictionary_root");
-    assert!(!r.forward_index_root.is_null(), "forward_index_root");
-    assert!(!r.postings_root.is_null(), "postings_root");
-    assert!(!r.term_table_root.is_null(), "term_table_root");
-    assert!(!r.object_table_root.is_null(), "object_table_root");
-    assert!(!r.ontology_root.is_null(), "ontology_root");
-    assert!(!r.subscriptions_root.is_null(), "subscriptions_root");
-    assert!(!r.backpointer_root.is_null(), "backpointer_root");
-
-    // Each slot's generation is set (1 while trees stay at fixed offsets).
-    assert_eq!(r.chunk_index_root.generation, 1);
-    assert_eq!(r.term_dictionary_root.generation, 1);
-
-    // The slots are bucket-relative, built from the primary disk's bucket
-    // size: the chunk index sits at the index zone's start and the term
-    // dictionary 256 KiB after it.
-    let bucket_size_log2 = de.superblock.bucket_size_log2;
-    let zone_offset = de.superblock.index_zone.offset;
-    let chunk_index_root = r.chunk_index_root;
-    let term_dictionary_root = r.term_dictionary_root;
-    assert_eq!(chunk_index_root.byte_offset(bucket_size_log2), zone_offset);
-    assert_eq!(term_dictionary_root.byte_offset(bucket_size_log2), zone_offset + 256 * 1024);
-    assert_eq!(
-        u64::from(chunk_index_root.bucket_no),
-        zone_offset >> bucket_size_log2,
-        "bucket_no counts buckets, not 4 KiB blocks",
-    );
-    assert_eq!(chunk_index_root._reserved, 0);
-
-    // Slots that don't yet have engine-side trees (cluster_peers,
-    // disks_overflow, placement_rules, reconcile_*, snapshot_chain,
-    // value_spill, *_history) stay zero — they're populated by later
-    // items (SNAPSHOT1, RECONCILE1, CLUSTER1).
-    assert!(r.cluster_peers_root.is_null());
-    assert!(r.snapshot_chain_root.is_null());
-    assert!(r.reconcile_work_root.is_null());
-}
-
-#[test]
-fn rootpointer_slots_stable_across_commit() {
+fn a_checkpoint_names_each_written_tree_at_a_live_node_bucket_past_the_fixed_areas() {
+    use mimisbrunnr_storage::BucketKind;
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
     let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
-    let pre_commit = *de.superblock.active_root_pointer();
+    let fresh = *de.superblock.active_root_pointer();
+    assert!(fresh.object_table_root.is_null(), "an empty tree has no region before a checkpoint");
+    assert!(!fresh.postings_root.is_null(), "the postings area stays fixed");
 
-    // Mutate, commit.
-    let _ = de.engine.register_tag("year");
+    let tag = de.engine.register_tag("red");
+    let oid = de.create_object(SYNC).unwrap();
+    de.add_tag(oid, tag, SYNC).unwrap();
     de.checkpoint().unwrap();
-    let post_commit = *de.superblock.active_root_pointer();
+    let root = *de.superblock.active_root_pointer();
+    let fixed_areas_end = de.superblock.index_zone.offset + 16 * 1024 * 1024;
+    for (name, slot) in [
+        ("term_dictionary", root.term_dictionary_root),
+        ("term_table", root.term_table_root),
+        ("forward_index", root.forward_index_root),
+        ("object_table", root.object_table_root),
+        ("ontology", root.ontology_root),
+    ] {
+        assert!(!slot.is_null(), "{name} has a region");
+        assert!(slot.byte_offset(de.superblock.bucket_size_log2) >= fixed_areas_end, "{name} past the fixed areas");
+        let entry = de.engine.bucket_alloc.get(slot.bucket_no).expect("its bucket is in the table");
+        assert_eq!(entry.kind().unwrap(), BucketKind::Node, "{name}");
+        assert_eq!(entry.generation, slot.generation, "{name}");
+        assert!(entry.live_sectors() >= 64, "{name}'s region counts as live");
+    }
+    drop(de);
+    let reopened = DiskEngine::open(&cfg_path).unwrap();
+    assert!(reopened.engine.terms.has(tag, oid));
+}
 
-    // Slots stay stable across commits (COW reallocation is ENGINE3).
-    assert_eq!(
-        pre_commit.chunk_index_root,
-        post_commit.chunk_index_root,
-        "chunk_index_root drifted across commit",
+#[test]
+fn an_appended_tree_keeps_its_region_and_a_rewritten_one_moves_freeing_the_old_after_commit() {
+    let tmp = TempDir::new().unwrap();
+    let (cfg, cfg_path) = small_pool(&tmp);
+    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let tag = de.engine.register_tag("red");
+    let first = de.create_object(SYNC).unwrap();
+    de.add_tag(first, tag, SYNC).unwrap();
+    de.checkpoint().unwrap();
+    let before = *de.superblock.active_root_pointer();
+    let left_bucket = before.object_table_root.bucket_no;
+    let live_before = de.engine.bucket_alloc.get(left_bucket).unwrap().live_sectors();
+
+    // A new object rewrites the object table whole; its tag appends a run to the term table.
+    let second = de.create_object(SYNC).unwrap();
+    de.add_tag(second, tag, SYNC).unwrap();
+    de.checkpoint().unwrap();
+    let after = *de.superblock.active_root_pointer();
+    assert_eq!(after.term_table_root, before.term_table_root, "an append keeps the region");
+    assert_ne!(after.object_table_root, before.object_table_root, "a rewrite moves");
+    let left = de.engine.bucket_alloc.get(left_bucket).unwrap();
+    let freed = left.kind().unwrap() == mimisbrunnr_storage::BucketKind::Free;
+    assert!(
+        freed || left.live_sectors() < live_before + 64,
+        "the region the object table left stops counting as live",
     );
-    assert_eq!(
-        pre_commit.ontology_root,
-        post_commit.ontology_root,
-        "ontology_root drifted across commit",
-    );
-    // seq + lsn advance.
-    assert!(post_commit.seq > pre_commit.seq);
-    assert!(post_commit.lsn >= pre_commit.lsn);
+    drop(de);
+    let reopened = DiskEngine::open(&cfg_path).unwrap();
+    assert!(reopened.engine.object_table.get(first.to_u64()).is_some());
+    assert!(reopened.engine.object_table.get(second.to_u64()).is_some());
+    assert!(reopened.engine.terms.has(tag, second));
+}
+
+#[test]
+fn trees_written_without_a_committed_root_reopen_on_the_previous_root_intact() {
+    let tmp = TempDir::new().unwrap();
+    let (cfg, cfg_path) = small_pool(&tmp);
+    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let tag = de.engine.register_tag("red");
+    let first = de.create_object(SYNC).unwrap();
+    de.add_tag(first, tag, SYNC).unwrap();
+    de.checkpoint().unwrap();
+    let committed = *de.superblock.active_root_pointer();
+
+    let second = de.create_object(SYNC).unwrap();
+    de.add_tag(second, tag, SYNC).unwrap();
+    // The crash: every tree is written, the object table to a fresh region, and no root commits.
+    de.save_index_state().unwrap();
+    drop(de);
+
+    let reopened = DiskEngine::open(&cfg_path).unwrap();
+    assert_eq!(reopened.superblock.active_root_pointer().object_table_root, committed.object_table_root);
+    assert!(reopened.engine.object_table.get(first.to_u64()).is_some());
+    assert!(reopened.engine.object_table.get(second.to_u64()).is_some(), "replayed from the journal");
+    assert!(reopened.engine.terms.has(tag, first));
+    assert!(reopened.engine.terms.has(tag, second));
 }
 
 // ----- the object table is a write-once region of keyed runs -----
