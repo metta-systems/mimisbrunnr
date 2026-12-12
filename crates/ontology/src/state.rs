@@ -26,7 +26,7 @@ use crate::{
     implication_dag::ImplicationDag,
     materializer::Materializer,
     value_rules::{GRANULARITY_HOUR, GRANULARITY_POW2_BASE, Term, ValueRule},
-    module::{InstallResult, OntologyModule},
+    module::{AmbiguousName, InstallResult, OntologyModule},
     records::{
         self, CompressionRecord, OntologyKey, RECORD_KIND_MODULE, RECORD_KIND_RULE, RECORD_KIND_TAG,
         RuleParams, RuleRecord, StoragePolicyRecord, TagRecord, Target, Uid,
@@ -193,6 +193,15 @@ impl OntologyState {
         installer: &str,
         carried: &BTreeSet<TagId>,
     ) -> Result<InstallResult, OntologyError> {
+        self.reporting_ambiguity(|state| state.install_or_upgrade(compiled, installer, carried))
+    }
+
+    fn install_or_upgrade(
+        &mut self,
+        compiled: CompiledModule,
+        installer: &str,
+        carried: &BTreeSet<TagId>,
+    ) -> Result<InstallResult, OntologyError> {
         let module_id = compiled.module.id.clone();
         if module_id == LOCAL_MODULE_ID {
             return Err(OntologyError::ModuleAlreadyInstalled(module_id));
@@ -211,6 +220,7 @@ impl OntologyState {
                 module_id,
                 module_name: compiled.module.name,
                 violations: Vec::new(),
+                names_made_ambiguous: Vec::new(),
             });
         }
         let backup = self.clone();
@@ -421,6 +431,7 @@ impl OntologyState {
             module_id,
             module_name: module.name.clone(),
             violations: Vec::new(),
+            names_made_ambiguous: Vec::new(),
         })
     }
 
@@ -539,6 +550,29 @@ impl OntologyState {
 
     /// An upgrade: checked against `carried` when given, forced when not.
     fn upgrade_with(&mut self, compiled: CompiledModule, installer: &str, carried: Option<&BTreeSet<TagId>>) -> Result<InstallResult, OntologyError> {
+        self.reporting_ambiguity(|state| state.upgrade_records(compiled, installer, carried))
+    }
+
+    /// Run `change`, then report on its result the bare names that resolved before it and
+    /// are ambiguous after (ONTOLOGY-DESIGN "Install" step 8).
+    fn reporting_ambiguity(
+        &mut self,
+        change: impl FnOnce(&mut Self) -> Result<InstallResult, OntologyError>,
+    ) -> Result<InstallResult, OntologyError> {
+        // Qualified names never turn ambiguous, so only bare ones can show up below.
+        let resolved_before: Vec<String> = self.names.keys().cloned().collect();
+        let mut result = change(self)?;
+        result.names_made_ambiguous = resolved_before
+            .into_iter()
+            .filter_map(|name| match self.resolve(&name) {
+                Err(OntologyError::AmbiguousName { name, candidates }) => Some(AmbiguousName { name, candidates }),
+                _ => None,
+            })
+            .collect();
+        Ok(result)
+    }
+
+    fn upgrade_records(&mut self, compiled: CompiledModule, installer: &str, carried: Option<&BTreeSet<TagId>>) -> Result<InstallResult, OntologyError> {
         let module_id = compiled.module.id.clone();
         if !self.installed_modules.contains_key(&module_id) {
             return Err(OntologyError::ModuleNotInstalled(module_id));

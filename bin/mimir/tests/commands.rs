@@ -389,6 +389,36 @@ fn explore_returns_facet_counts() {
 // =========================================================================
 
 #[test]
+fn an_install_reports_the_bare_names_it_makes_ambiguous() {
+    let f = Fixture::new();
+    let mut engine = f.open();
+    engine.engine.register_tag("album");
+    engine.engine.register_tag("mood");
+    let module_toml = r#"
+[module]
+id = "test.music"
+version = "0.1.0"
+name = "Test Music"
+
+[[tags]]
+name = "album"
+kind = "label"
+"#;
+    let path = f._tmp.path().join("music.toml");
+    std::fs::write(&path, module_toml).unwrap();
+    let install = capture(|w| commands::run_ontology_install(&mut engine, w, &path, "user").unwrap());
+    assert!(
+        install.contains(
+            r#"ambiguous name "album": no longer resolves on its own, all 2 tags kept; use one of "local:album", "test.music:album""#
+        ),
+        "{install}"
+    );
+    assert!(!install.contains("\"mood\""), "a name no module claims stays bare: {install}");
+    let again = capture(|w| commands::run_ontology_install(&mut engine, w, &path, "user").unwrap());
+    assert!(!again.contains("ambiguous"), "already ambiguous, nothing new to report: {again}");
+}
+
+#[test]
 fn ontology_install_and_remove_round_trip() {
     let f = Fixture::new();
     let mut engine = f.open();

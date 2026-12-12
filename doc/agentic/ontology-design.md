@@ -183,6 +183,7 @@ Install validates all-or-nothing and commits its records in one commit:
 5. **Records** — tag, rule and constraint records are put with the module added to their provenance; new tags get `TagId`s.
 6. **Derived postings** — every new rule's derived terms are posted (INDEX-DESIGN§2.4): in the same commit when the work is small, otherwise by a resumable rework during which the rule is `installing` (INDEX-DESIGN§2.4, "When the rework runs").
 7. **Constraints on existing data** — objects already violating a new `Requires` or `RelationTarget`, or holding several values of a key newly declared single, are reported, not changed; with a resumable rework, when it completes.
+8. **Names made ambiguous** — every bare name that resolved before the install and is ambiguous after it ("Names") is reported with the qualified names of the tags that share it; nothing about those tags changes. An upgrade reports the same.
 
 ### Upgrade
 

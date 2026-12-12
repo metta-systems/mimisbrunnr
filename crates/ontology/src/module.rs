@@ -81,6 +81,16 @@ pub struct InstallResult {
     /// The objects already violating each new constraint, reported, not changed
     /// (ONTOLOGY-DESIGN "Install" step 7); the engine fills it.
     pub violations: Vec<ConstraintViolation>,
+    /// Bare names that resolved before the change and are ambiguous after it (ONTOLOGY-DESIGN
+    /// "Install" step 8): the tags behind them stay, each under its qualified name.
+    pub names_made_ambiguous: Vec<AmbiguousName>,
+}
+
+/// A bare name two or more tags now share, with each tag's qualified name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AmbiguousName {
+    pub name: String,
+    pub candidates: Vec<String>,
 }
 
 /// The objects violating a constraint: carrying a `Requires`' `tag` without its `needs`, or

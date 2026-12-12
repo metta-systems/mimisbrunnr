@@ -451,7 +451,24 @@ pub fn run_ontology_install<W: Write>(
         res.tags_skipped,
         res.implications_added
     )?;
+    write_ambiguous_names(out, &res.names_made_ambiguous)?;
     write_violations(engine, out, &res.violations)?;
+    Ok(())
+}
+
+/// One line per bare name the change made ambiguous: the name no longer resolves on its own,
+/// every tag sharing it is kept, and each stays reachable by the qualified name listed.
+fn write_ambiguous_names<W: Write>(out: &mut W, names: &[mimisbrunnr::ontology::AmbiguousName]) -> CommandResult {
+    for ambiguous in names {
+        let candidates: Vec<String> = ambiguous.candidates.iter().map(|candidate| format!("{candidate:?}")).collect();
+        writeln!(
+            out,
+            "ambiguous name {:?}: no longer resolves on its own, all {} tags kept; use one of {}",
+            ambiguous.name,
+            candidates.len(),
+            candidates.join(", ")
+        )?;
+    }
     Ok(())
 }
 
@@ -501,6 +518,7 @@ pub fn run_ontology_upgrade<W: Write>(engine: &mut DiskEngine, out: &mut W, path
     match engine.upgrade_compiled_module(compiled, force, SYNC) {
         Ok(res) => {
             writeln!(out, "upgraded module={} tags_registered={}", res.module_id, res.tags_registered)?;
+            write_ambiguous_names(out, &res.names_made_ambiguous)?;
             write_violations(engine, out, &res.violations)
         }
         Err(EngineError::UpgradeBlocked(reports)) => {

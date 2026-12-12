@@ -27,7 +27,7 @@ pub use compiled::{COMPILED_MODULE_VERSION, CompiledModule};
 pub use error::{BlockedChange, OntologyError, StorageAxis};
 pub use implication_dag::ImplicationDag;
 pub use materializer::Materializer;
-pub use module::{ConstraintViolation, InstallResult, OntologyModule, RuleTarget, ValueRuleSource};
+pub use module::{AmbiguousName, ConstraintViolation, InstallResult, OntologyModule, RuleTarget, ValueRuleSource};
 pub use value_rules::{
     GRANULARITY_DAY, GRANULARITY_HOUR, GRANULARITY_MONTH, GRANULARITY_POW2_BASE, GRANULARITY_WEEK,
     GRANULARITY_YEAR, Term, ValueRule, bucket,

@@ -2188,7 +2188,15 @@ fn a_module_declaring_an_ad_hoc_name_keeps_the_local_tag_and_its_values_and_make
     let oid = de.create_object(SYNC).unwrap();
     de.add_tag(oid, red, SYNC).unwrap();
     de.set_attr(oid, year, Value::Int(2026), SYNC).unwrap();
-    de.install_ontology_module(parse(COLLECTIONS).unwrap(), SYNC).unwrap();
+    let installed = de.install_ontology_module(parse(COLLECTIONS).unwrap(), SYNC).unwrap();
+    assert_eq!(
+        installed.names_made_ambiguous,
+        [mimisbrunnr_ontology::AmbiguousName {
+            name: "year".into(),
+            candidates: vec!["local:year".into(), "collections:year".into()],
+        }],
+        "the install reports the name it took from the ad-hoc tag",
+    );
 
     let check = |engine: &Engine| {
         let module_year = engine.resolve_tag_name("collections:year").expect("the module's own year");
