@@ -225,6 +225,10 @@ impl PlacementRuleSet {
             .iter()
             .map(|(id, rule)| Ok(((*id, 0u32), encode_rule(rule, uid_of)?)))
             .collect::<Result<BTreeMap<_, _>, PoolError>>()?;
+        if self.persisted.is_none() && records.is_empty() {
+            // Never written and nothing to write: the set stays without a region.
+            return Ok(0);
+        }
         if let Some((offset, persisted)) = &self.persisted {
             let offset = *offset;
             let mut changes: Vec<((u64, u32), RunEntry<'_>)> = records

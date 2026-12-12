@@ -643,7 +643,9 @@ impl DiskEngine {
         self.engine.ontology.flush_to_region(dev, &mut place)?;
         self.engine.subscriptions.flush_to_region(&shared, &mut place)?;
         // TODO(ENGINE5): written only once backpointers change.
-        self.engine.backpointer_table.flush_to_region(dev, &mut place)?;
+        if !self.engine.backpointer_table.is_empty() || !self.superblock.active_root_pointer().backpointer_root.is_null() {
+            self.engine.backpointer_table.flush_to_region(dev, &mut place)?;
+        }
         // Placement rules name tags by uid (QUERY-DESIGN§1.2).
         let ontology = &self.engine.ontology;
         self.pool.placement_rules_mut().flush_to_region(dev, &mut place, &|tag| ontology.uids.get(&tag).copied())?;

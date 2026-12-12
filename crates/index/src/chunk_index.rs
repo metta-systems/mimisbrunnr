@@ -533,13 +533,17 @@ mod tests {
     }
 
     #[test]
-    fn region_round_trip_flushed_empty_index() {
+    fn an_empty_index_never_written_places_no_region() {
         let (_dir, dev) = fresh_device();
-        ChunkIndex::new().flush_to_region(&dev, &mut placer_at(0)).unwrap();
-        let region = Region::open(&dev, 0, BtreeKind::ChunkIndex).unwrap();
-        assert_eq!(region.run_count(), 0);
-        let back = ChunkIndex::load_from_region(&dev, 0).unwrap();
-        assert_eq!(back.chunk_count(), 0);
+        let mut placed = 0;
+        let mut place = |_: &mimisbrunnr_storage::region::RegionParams| {
+            placed += 1;
+            Ok((0, 1))
+        };
+        let mut idx = ChunkIndex::new();
+        assert_eq!(idx.flush_to_region(&dev, &mut place).unwrap(), 0);
+        assert_eq!(placed, 0);
+        assert_eq!(idx.region_blocks(), 0);
     }
 
     #[test]

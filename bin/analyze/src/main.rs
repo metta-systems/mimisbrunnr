@@ -24,7 +24,7 @@ use mimisbrunnr::{
     meta::ObjectRecord,
     ontology::TagSemantics,
     pool::{PoolConfig, PoolStatus},
-    storage::{BlockDevice, RootPointer, Superblock},
+    storage::{BlockDevice, BtreeKind, RootPointer, Superblock, region::Region},
     types::{
         Assertion, CompressionState, DiskId, MediaType, ObjectId, ObjectState, StorageTier, TagId,
         Value,
@@ -90,6 +90,32 @@ pub struct PoolSnapshot {
     pub modules: Vec<ModuleSnapshot>,
     /// Edges in the implication DAG (`from_id`, `to_id`).
     pub implications: Vec<(u32, u32)>,
+    /// The named trees the primary disk's active root reaches, at their buckets.
+    pub trees: Vec<TreeView>,
+}
+
+/// One named tree at its bucket: the root slot, the bucket's entry in the allocation table
+/// and the region's fill.
+#[derive(Debug, Clone)]
+pub struct TreeView {
+    pub name: &'static str,
+    pub disk_id: u16,
+    pub bucket_no: u32,
+    pub sector: u16,
+    pub generation: u32,
+    /// The bucket's kind and live sectors in the allocation table, if it has an entry.
+    pub bucket: Option<(String, u32)>,
+    /// The region read at the slot, or why it could not be read.
+    pub region: Result<RegionFill, String>,
+}
+
+/// A region's runs and the blocks they use.
+#[derive(Debug, Clone)]
+pub struct RegionFill {
+    pub run_count: usize,
+    pub used_blocks: u32,
+    pub total_blocks: u32,
+    pub region_tag: u32,
 }
 
 /// On-disk identity / layout summary for one disk in the pool.
@@ -251,7 +277,72 @@ pub fn build_snapshot(engine: &DiskEngine) -> Result<PoolSnapshot, EngineError> 
         wal_header,
         modules,
         implications,
+        trees: collect_trees(engine),
     })
+}
+
+/// Every named tree the primary disk's active root names, opened at its bucket.
+fn collect_trees(engine: &DiskEngine) -> Vec<TreeView> {
+    let root = engine.superblock.active_root_pointer();
+    let slots = [
+        ("chunk_index", root.chunk_index_root, BtreeKind::ChunkIndex),
+        ("term_dictionary", root.term_dictionary_root, BtreeKind::TermDictionary),
+        ("term_table", root.term_table_root, BtreeKind::TermTable),
+        ("forward_index", root.forward_index_root, BtreeKind::Forward),
+        ("sequences", root.sequences_root, BtreeKind::Sequences),
+        ("object_table", root.object_table_root, BtreeKind::ObjectTable),
+        ("ontology", root.ontology_root, BtreeKind::Ontology),
+        ("subscriptions", root.subscriptions_root, BtreeKind::Subscriptions),
+        ("backpointer", root.backpointer_root, BtreeKind::Backpointer),
+        ("placement_rules", root.placement_rules_root, BtreeKind::PlacementRules),
+    ];
+    let bucket_size_log2 = engine.superblock.bucket_size_log2;
+    slots
+        .into_iter()
+        .filter(|(_, slot, _)| !slot.is_null())
+        .map(|(name, slot, kind)| {
+            let bucket = engine.engine.bucket_alloc.get(slot.bucket_no).map(|entry| {
+                let kind = entry.kind().map_or_else(|error| error.to_string(), |kind| format!("{kind:?}"));
+                (kind, entry.live_sectors())
+            });
+            let region = Region::open(engine.primary_device.as_ref(), slot.byte_offset(bucket_size_log2), kind)
+                .map(|region| RegionFill {
+                    run_count: region.run_count(),
+                    used_blocks: region.next_block(),
+                    total_blocks: region.total_blocks(),
+                    region_tag: region.region_tag(),
+                })
+                .map_err(|error| error.to_string());
+            TreeView {
+                name,
+                disk_id: slot.disk_id,
+                bucket_no: slot.bucket_no,
+                sector: slot.sector,
+                generation: slot.generation,
+                bucket,
+                region,
+            }
+        })
+        .collect()
+}
+
+/// One line per tree: `name  disk:bucket+sector@gen  bucket kind/live  runs, used/total blocks`.
+fn tree_line(tree: &TreeView) -> String {
+    let bucket = tree
+        .bucket
+        .as_ref()
+        .map_or_else(|| "no table entry".to_string(), |(kind, live)| format!("{kind}, {live} live sectors"));
+    let region = match &tree.region {
+        Ok(fill) => format!(
+            "{} runs, {}/{} blocks, tag {:#010x}",
+            fill.run_count, fill.used_blocks, fill.total_blocks, fill.region_tag
+        ),
+        Err(error) => format!("unreadable: {error}"),
+    };
+    format!(
+        "{:<16} {}:{}+{}@{}  [{bucket}]  {region}",
+        tree.name, tree.disk_id, tree.bucket_no, tree.sector, tree.generation
+    )
 }
 
 fn collect_disks(engine: &DiskEngine, cfg: &PoolConfig) -> Vec<DiskSummary> {
@@ -635,6 +726,11 @@ pub fn render_dump(snap: &PoolSnapshot) -> String {
         ));
     }
 
+    out.push_str("\n--- Trees ---\n");
+    for tree in &snap.trees {
+        out.push_str(&format!("  {}\n", tree_line(tree)));
+    }
+
     out.push_str("\n--- Recent oplog ---\n");
     for e in snap.oplog.iter().take(16) {
         out.push_str(&format!("  lsn={:>5}  {}\n", e.lsn, e.op_summary));
@@ -983,6 +1079,14 @@ impl AnalyzerApp {
                             .monospace()
                             .small(),
                     );
+                }
+            }
+
+            if self.snap.pool_config.primary().map(|primary| primary.id) == Some(d.disk_id) {
+                ui.add_space(8.0);
+                ui.strong("Trees at their buckets");
+                for tree in &self.snap.trees {
+                    ui.label(egui::RichText::new(format!("  {}", tree_line(tree))).monospace().small());
                 }
             }
 
@@ -1378,6 +1482,34 @@ mod tests {
             .find(|e| e.op_kind_name == "CreateObject")
             .expect("expected at least one CreateObject in WAL");
         assert!(!create_entry.payload_preview.is_empty());
+    }
+
+    #[test]
+    fn after_several_checkpoints_every_named_tree_is_listed_at_a_live_node_bucket() {
+        let tmp = TempDir::new().unwrap();
+        let (_, mut engine) = fresh_pool(&tmp);
+        let tag = engine.engine.register_tag("demo");
+        for _ in 0..3 {
+            let oid = engine.create_object(Durability::Sync).unwrap();
+            engine.add_tag(oid, tag, Durability::Sync).unwrap();
+            engine.checkpoint().unwrap();
+        }
+        let snap = build_snapshot(&engine).unwrap();
+        let names: Vec<&str> = snap.trees.iter().map(|tree| tree.name).collect();
+        for expected in ["term_dictionary", "term_table", "forward_index", "object_table", "ontology"] {
+            assert!(names.contains(&expected), "{expected} listed in {names:?}");
+        }
+        let index_zone_end_bucket = (engine.superblock.index_zone.offset + 16 * 1024 * 1024) >> engine.superblock.bucket_size_log2;
+        for tree in &snap.trees {
+            assert!(u64::from(tree.bucket_no) >= index_zone_end_bucket, "past the fixed areas: {}", tree_line(tree));
+            let (kind, live) = tree.bucket.as_ref().expect("allocated bucket");
+            assert_eq!(kind, "Node", "{}", tree.name);
+            assert!(*live > 0, "{}", tree.name);
+            let fill = tree.region.as_ref().expect("readable region");
+            assert!(fill.run_count >= 1 && fill.used_blocks <= fill.total_blocks, "{}", tree.name);
+        }
+        let dump = render_dump(&snap);
+        assert!(dump.contains("--- Trees ---") && dump.contains("object_table"));
     }
 
     #[test]

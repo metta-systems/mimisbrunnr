@@ -162,6 +162,10 @@ impl<K: RegionKey + Clone> LiveTree<K> {
                 Err(error) => return Err(error.into()),
             }
         }
+        if self.node.is_none() && self.dirty.is_empty() {
+            // Never written and nothing to write: the tree stays without a region.
+            return Ok(0);
+        }
         let entries = all(self)?;
         let run: Vec<(K, RunEntry<'_>)> = entries.iter().map(|(key, value)| (key.clone(), RunEntry::Value(value))).collect();
         params.node_seq = self.region().map_or(0, |region| region.header().node_seq + 1);
