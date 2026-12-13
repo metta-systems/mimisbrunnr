@@ -6,7 +6,6 @@
 //! library + bin split in `Cargo.toml` makes that possible.
 
 use std::io::Cursor;
-use std::path::PathBuf;
 
 use mimir::{
     commands::{self, CommandError},
@@ -14,7 +13,7 @@ use mimir::{
 };
 use mimisbrunnr::{
     engine::DiskEngine,
-    pool::{DiskConfigEntry, PoolConfig},
+    pool::{DeviceSpec, DiskSetup, PoolSetup},
     types::{MediaType, ObjectId, StorageTier},
 };
 use tempfile::TempDir;
@@ -23,39 +22,28 @@ const DISK_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB
 
 struct Fixture {
     _tmp: TempDir,
-    pool_toml: PathBuf,
+    device: DeviceSpec,
 }
 
 impl Fixture {
     fn new() -> Self {
         let tmp = TempDir::new().unwrap();
-        let disk_path = tmp.path().join("disk0.bin");
-        let pool_toml = tmp.path().join("pool.toml");
-
-        let config = PoolConfig {
+        let device = DeviceSpec::whole(tmp.path().join("disk0.bin"));
+        let setup = PoolSetup {
             node_id: 0,
-            disks: vec![DiskConfigEntry {
-                id: 1,
-                path: disk_path.clone(),
+            disks: vec![DiskSetup {
+                device: device.clone(),
                 media_type: MediaType::NVMe,
                 tier: StorageTier::Hot,
-                capacity_bytes: DISK_BYTES,
+                capacity_bytes: Some(DISK_BYTES),
             }],
         };
-
-        // `DiskEngine::create` formats every disk in the config and writes
-        // pool.toml.
-        let mut de = DiskEngine::create(config, pool_toml.clone()).unwrap();
-        de.checkpoint().unwrap();
-
-        Self {
-            _tmp: tmp,
-            pool_toml,
-        }
+        DiskEngine::create(setup).unwrap().close().unwrap();
+        Self { _tmp: tmp, device }
     }
 
     fn open(&self) -> DiskEngine {
-        DiskEngine::open(&self.pool_toml).unwrap()
+        DiskEngine::open(std::slice::from_ref(&self.device)).unwrap()
     }
 }
 

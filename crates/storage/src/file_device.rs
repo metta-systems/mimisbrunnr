@@ -12,14 +12,30 @@ use {
     log::trace,
 };
 
-/// A block device backed by a regular file.
+/// A block device backed by a regular file, or by a byte range of one (a partition inside
+/// an image, a raw device's partition).
 pub struct FileBlockDevice {
     file: Mutex<File>,
+    /// Where the device starts in the file.
+    base: u64,
     capacity: u64,
     read_only: bool,
 }
 
 impl FileBlockDevice {
+    /// Open the `length` bytes of `path` from byte `base` (to the end of the file when
+    /// `None`) as a device; the range must lie within the file.
+    pub fn open_range(path: &Path, base: u64, length: Option<u64>, read_only: bool) -> Result<Self, StorageError> {
+        trace!("FileBlockDevice::open_range path={} base={base} length={length:?}", path.display());
+        let file = OpenOptions::new().read(true).write(!read_only).open(path)?;
+        let file_length = file.metadata()?.len();
+        let capacity = length.unwrap_or(file_length.saturating_sub(base));
+        if base.checked_add(capacity).is_none_or(|end| end > file_length) {
+            return Err(StorageError::OutOfBounds { offset: base, length: capacity, capacity: file_length });
+        }
+        Ok(Self { file: Mutex::new(file), base, capacity, read_only })
+    }
+
     /// Open or create a file-backed block device.
     ///
     /// If `capacity` is 0, uses the existing file size (for opening existing
@@ -49,6 +65,7 @@ impl FileBlockDevice {
 
         Ok(Self {
             file: Mutex::new(file),
+            base: 0,
             capacity: actual_capacity,
             read_only: false,
         })
@@ -64,6 +81,7 @@ impl FileBlockDevice {
         let meta = file.metadata()?;
         Ok(Self {
             file: Mutex::new(file),
+            base: 0,
             capacity: meta.len(),
             read_only: true,
         })
@@ -82,6 +100,7 @@ impl FileBlockDevice {
         }
         Ok(Self {
             file: Mutex::new(file),
+            base: 0,
             capacity,
             read_only: false,
         })
@@ -99,7 +118,7 @@ impl BlockDevice for FileBlockDevice {
             });
         }
         let mut file = self.file.lock().unwrap();
-        file.seek(SeekFrom::Start(offset))?;
+        file.seek(SeekFrom::Start(self.base + offset))?;
         file.read_exact(buf)?;
         Ok(())
     }
@@ -117,7 +136,7 @@ impl BlockDevice for FileBlockDevice {
             });
         }
         let mut file = self.file.lock().unwrap();
-        file.seek(SeekFrom::Start(offset))?;
+        file.seek(SeekFrom::Start(self.base + offset))?;
         file.write_all(buf)?;
         Ok(())
     }
@@ -161,6 +180,20 @@ mod tests {
         let mut buf = [0u8; 10];
         let err = dev.read_at(4090, &mut buf).unwrap_err();
         assert!(matches!(err, StorageError::OutOfBounds { .. }));
+    }
+
+    #[test]
+    fn a_range_device_reads_and_writes_inside_its_bytes_only() {
+        let (tmp, whole) = test_device(64 * 1024);
+        let range = FileBlockDevice::open_range(tmp.path(), 16 * 1024, Some(8 * 1024), false).unwrap();
+        assert_eq!(range.capacity(), 8 * 1024);
+        range.write_at(0, b"start").unwrap();
+        let mut seen = [0u8; 5];
+        whole.read_at(16 * 1024, &mut seen).unwrap();
+        assert_eq!(&seen, b"start");
+        assert!(matches!(range.write_at(8 * 1024 - 2, b"over"), Err(StorageError::OutOfBounds { .. })));
+        assert_eq!(FileBlockDevice::open_range(tmp.path(), 60 * 1024, None, true).unwrap().capacity(), 4 * 1024);
+        assert!(FileBlockDevice::open_range(tmp.path(), 60 * 1024, Some(8 * 1024), true).is_err(), "past the file");
     }
 
     #[test]

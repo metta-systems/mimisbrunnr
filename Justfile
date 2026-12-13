@@ -8,18 +8,20 @@
 # ── Configuration ────────────────────────────────────────────────────
 
 pool_dir    := justfile_directory() / ".demo-pool"
-pool_toml   := pool_dir / "pool.toml"
 disk_bytes  := "134217728"  # 128 MiB per disk
+# One `--device` per disk image in the pool directory, listed when the recipe line runs.
+# shortcut: word-splits the paths, breaks if the checkout path holds spaces.
+pool_devices := "$(for disk in \"" + pool_dir + "\"/*.mbrunnr; do printf -- '--device %s ' \"$disk\"; done)"
 # Importing all of `crates/` overflows the WAL ring before mimir's single
 # commit (no checkpoint cadence yet, JOURNAL4); the types crate fits.
 fuse_dir    := justfile_directory() / "crates" / "types"
 fuse_mount  := "/tmp/mbrunnr-test" # "/Volumes/mbrunnr-test"
 # Extra mount options, e.g. `just fuse_opts="-o backend=fskit" demo-fuse`.
 fuse_opts   := "" # "-o backend=fskit"
-mimir       := "cargo run --quiet --bin mimir -- --pool " + pool_toml
+mimir       := "cargo run --quiet --bin mimir -- " + pool_devices
 brunnr      := "cargo run --quiet --bin brunnr --"
 brunnr_fuse := "cargo run --quiet --features brunnr/fuse --bin brunnr --"
-populate    := "cargo run --quiet --bin populate -- --pool " + pool_toml
+populate    := "cargo run --quiet --bin populate -- " + pool_devices
 
 _default:
     @just --list
@@ -52,18 +54,18 @@ pool-create:
     set -euo pipefail
     rm -rf "{{pool_dir}}"
     mkdir -p "{{pool_dir}}"
-    {{brunnr}} create --config "{{pool_toml}}" \
+    {{brunnr}} create \
         "{{pool_dir}}/nvme.mbrunnr:tier=hot:media=nvme:capacity={{disk_bytes}}" \
         "{{pool_dir}}/ssd.mbrunnr:tier=warm:media=ssd:capacity={{disk_bytes}}" \
         "{{pool_dir}}/hdd.mbrunnr:tier=cold:media=hdd:capacity={{disk_bytes}}"
 
 # Show pool status — disks, tiers, capacities, checkpoint LSN
 pool-status:
-    {{brunnr}} status --config "{{pool_toml}}"
+    {{brunnr}} {{pool_devices}} status
 
 # Add a fourth disk to the pool
 pool-add-disk:
-    {{brunnr}} add-disk --config "{{pool_toml}}" \
+    {{brunnr}} {{pool_devices}} add-disk \
         "{{pool_dir}}/archive.mbrunnr" \
         --tier glacier \
         --media hdd \
@@ -189,7 +191,7 @@ demo-fuse: build pool-create ontology-setup populate-objects import-source && de
     # - `RUST_LOG=mimisbrunnr_fuse=trace` — just FUSE calls
     # - `RUST_LOG=mimisbrunnr_storage::file_device=trace` — just physical I/O
     # Mount it as a FUSE filesystem
-    -env RUST_LOG=trace,mimisbrunnr_fuse=info,fuser=info {{brunnr_fuse}} mount-unix "{{fuse_mount}}" --config "{{pool_toml}}" {{fuse_opts}}
+    -env RUST_LOG=trace,mimisbrunnr_fuse=info,fuser=info {{brunnr_fuse}} {{pool_devices}} mount-unix "{{fuse_mount}}" {{fuse_opts}}
 
 # Unmount after exiting FUSE driver
 demo-fuse-unmount:

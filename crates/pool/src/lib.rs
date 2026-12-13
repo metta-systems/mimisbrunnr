@@ -4,16 +4,16 @@
 //!
 //! - SPECIFICATION-DESIGN§8 — pool topology, semantic placement rules, disk operations.
 //! - POOL-DESIGN§1.1 — disk descriptors in their tree; POOL-DESIGN§1.2 — the pool state record.
-//! - SPECIFICATION-DESIGN§15 — per-pool TOML configuration (`pool.toml`).
+//! - A pool's devices named by the host ([`DeviceSpec`]: path, `#partition`, `@range`) and
+//!   recognised by their superblocks; nothing in the pool names a host path.
 //!
-//! The logical enums (`MediaType`, `StorageTier`, `DiskState`, the logical
-//! `DiskDescriptor`, `PlacementRule`, `ChunkParams`, `ChunkingAlgo`) live in
-//! `mimisbrunnr-types`; this crate owns only the on-disk byte layout, the
-//! human-edited TOML config, and the live `PoolManager` orchestrator.
+//! The logical enums (`MediaType`, `StorageTier`, `DiskState`, `PlacementRule`, `ChunkParams`,
+//! `ChunkingAlgo`) live in `mimisbrunnr-types`; this crate owns the on-disk byte layouts and
+//! the live `PoolManager` orchestrator.
 
 #![forbid(unsafe_code)]
 
-mod config;
+mod device;
 mod disk;
 mod error;
 mod placement;
@@ -21,7 +21,7 @@ mod state;
 mod tier;
 
 pub use {
-    config::{DiskConfigEntry, PoolConfig},
+    device::{DevicePart, DeviceSpec, partition_extent},
     disk::{DISK_FLAG_ROTATIONAL, DiskDescriptor, DiskDescriptorHead, DiskDescriptorSet},
     error::PoolError,
     placement::{
@@ -32,5 +32,8 @@ pub use {
         ERROR_LOG_CAPACITY, ErrorEntry, POOL_STATE_RECORD_VERSION, PoolState, PoolStateRecord, RECONCILE_AC_ONLY,
         RECONCILE_COPYGC, RECONCILE_REPAIR, RECONCILE_TIERING,
     },
-    tier::{DiskRuntime, DiskStatus, INDEX_AREA_LENGTH, INDEX_AREA_OFFSET, PoolManager, PoolStatus, TierBreakdown},
+    tier::{
+        DiskRuntime, DiskSetup, DiskStatus, INDEX_AREA_LENGTH, INDEX_AREA_OFFSET, PoolManager, PoolSetup, PoolStatus,
+        TierBreakdown,
+    },
 };

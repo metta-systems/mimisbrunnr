@@ -38,7 +38,7 @@ Independent of each other unless an order is given.
 
 ### 4. Copy-on-write allocation
 
-1. [POOL7](pool-implementation-plan.md) — pool assembled from its devices, no `pool.toml`; then [POOL12](pool-implementation-plan.md) — disk ids from the counter, journal found by superblock, and [TOOLING13](tooling-implementation-plan.md) — engine tests on an in-memory device; then [POOL8](pool-implementation-plan.md) — administrative changes commit by checkpoint.
+1. [POOL12](pool-implementation-plan.md) — disk ids from the counter, identities generated at format, and [TOOLING13](tooling-implementation-plan.md) — engine tests on an in-memory device; then [POOL8](pool-implementation-plan.md) — administrative changes commit by checkpoint.
 2. [ALLOCATION3](allocation-implementation-plan.md) — resident generations and the dereference check.
 3. [BTREE7](btree-implementation-plan.md), then [ENGINE2](engine-implementation-plan.md) — compaction.
 4. [METADATA1](metadata-implementation-plan.md) — multi-level radix per origin node.

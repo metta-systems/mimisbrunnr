@@ -36,28 +36,25 @@ fn brunnr() -> &'static Path {
 
 struct Pool {
     _dir: TempDir,
-    pool_toml: PathBuf,
+    disk: PathBuf,
 }
 
 impl Pool {
     /// `brunnr create` with one hot disk.
     fn create() -> Self {
         let dir = TempDir::new().unwrap();
-        let pool_toml = dir.path().join("pool.toml");
-        let disk = format!("{}:tier=hot:media=nvme:capacity={DISK_BYTES}", dir.path().join("disk0.img").display());
-        let output = Command::new(brunnr())
-            .args(["--config", pool_toml.to_str().unwrap(), "create", &disk])
-            .output()
-            .expect("run brunnr");
+        let disk = dir.path().join("disk0.img");
+        let spec = format!("{}:tier=hot:media=nvme:capacity={DISK_BYTES}", disk.display());
+        let output = Command::new(brunnr()).args(["create", &spec]).output().expect("run brunnr");
         assert!(output.status.success(), "brunnr create: {}", String::from_utf8_lossy(&output.stderr));
-        Self { _dir: dir, pool_toml }
+        Self { _dir: dir, disk }
     }
 
     /// Run `mimir` on the pool; its stdout, after asserting success.
     fn mimir(&self, args: &[&str]) -> String {
         let output = Command::new(env!("CARGO_BIN_EXE_mimir"))
-            .arg("--pool")
-            .arg(&self.pool_toml)
+            .arg("--device")
+            .arg(&self.disk)
             .args(args)
             .output()
             .expect("run mimir");

@@ -62,7 +62,8 @@ pub struct AttrSpec {
 /// Parameters that drive a single populate run.
 #[derive(Debug, Clone)]
 pub struct Config {
-    pub pool_path: PathBuf,
+    /// The pool's devices.
+    pub devices: Vec<mimisbrunnr::pool::DeviceSpec>,
     pub count: u64,
     pub ontology: Option<PathBuf>,
     pub seed: u64,
@@ -198,7 +199,7 @@ pub fn gen_blob(rng: &mut StdRng, size: usize) -> Vec<u8> {
 /// Run the populate driver against an existing pool.
 pub fn run(config: &Config) -> Result<RunReport, EngineError> {
     let started = Instant::now();
-    let mut engine = DiskEngine::open(&config.pool_path)?;
+    let mut engine = DiskEngine::open(&config.devices)?;
 
     // Optionally install an ontology module.
     if let Some(ref onto_path) = config.ontology {
@@ -309,36 +310,32 @@ pub fn install_ontology(engine: &mut DiskEngine, path: &Path) -> Result<bool, En
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     use mimisbrunnr::{
         engine::DiskEngine,
-        pool::{DiskConfigEntry, PoolConfig},
+        pool::{DeviceSpec, DiskSetup, PoolSetup},
         types::{MediaType, Query, StorageTier, Value},
     };
     use tempfile::TempDir;
 
-    fn make_pool(tmp: &TempDir) -> PathBuf {
-        let disk = tmp.path().join("disk0.img");
-        let cfg = PoolConfig {
+    fn make_pool(tmp: &TempDir) -> Vec<DeviceSpec> {
+        let device = DeviceSpec::whole(tmp.path().join("disk0.img"));
+        let setup = PoolSetup {
             node_id: 1,
-            disks: vec![DiskConfigEntry {
-                id: 0,
-                path: disk,
+            disks: vec![DiskSetup {
+                device: device.clone(),
                 media_type: MediaType::NVMe,
                 tier: StorageTier::Hot,
-                capacity_bytes: 32 * 1024 * 1024,
+                capacity_bytes: Some(32 * 1024 * 1024),
             }],
         };
-        let cfg_path = tmp.path().join("pool.toml");
-        let de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
-        drop(de);
-        cfg_path
+        DiskEngine::create(setup).unwrap().close().unwrap();
+        vec![device]
     }
 
-    fn small_config(pool: PathBuf) -> Config {
+    fn small_config(pool: Vec<DeviceSpec>) -> Config {
         Config {
-            pool_path: pool,
+            devices: pool,
             count: 10,
             ontology: None,
             seed: 0xC0FFEE,

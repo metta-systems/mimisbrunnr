@@ -19,7 +19,7 @@ use std::{
 use clap::Parser;
 use mimisbrunnr::{
     engine::{DiskEngine, Durability, EngineError},
-    pool::{DiskConfigEntry, PoolConfig},
+    pool::{DeviceSpec, DiskSetup, PoolSetup},
     types::{MediaType, StorageTier, Value},
 };
 
@@ -68,20 +68,19 @@ struct Case {
     outcome: &'static str,
 }
 
-/// Create the pool and fill it; returns its `pool.toml`.
-fn populate(dir: &Path, objects: u64, disk_bytes: u64) -> Result<PathBuf, EngineError> {
-    let config_path = dir.join("pool.toml");
-    let config = PoolConfig {
+/// Create the pool on `dir`/disk0.img and fill it; returns its device.
+fn populate(dir: &Path, objects: u64, disk_bytes: u64) -> Result<DeviceSpec, EngineError> {
+    let device = DeviceSpec::whole(dir.join("disk0.img"));
+    let setup = PoolSetup {
         node_id: 1,
-        disks: vec![DiskConfigEntry {
-            id: 0,
-            path: dir.join("disk0.img"),
+        disks: vec![DiskSetup {
+            device: device.clone(),
             media_type: MediaType::NVMe,
             tier: StorageTier::Hot,
-            capacity_bytes: disk_bytes,
+            capacity_bytes: Some(disk_bytes),
         }],
     };
-    let mut engine = DiskEngine::create(config, config_path.clone())?;
+    let mut engine = DiskEngine::create(setup)?;
     let compiled = mimisbrunnr_ontology_compiler::compile(&module("1.0.0", false, false, false))?;
     engine.install_compiled_module(compiled, "bench", Durability::Sync)?;
     let tag = |engine: &DiskEngine, name: &str| engine.engine.resolve_tag_name(name).expect("installed above");
@@ -100,8 +99,8 @@ fn populate(dir: &Path, objects: u64, disk_bytes: u64) -> Result<PathBuf, Engine
             engine.set_attr(oid, labels, Value::Text("right".into()), buffered)?;
         }
     }
-    engine.checkpoint()?;
-    Ok(config_path)
+    engine.close()?;
+    Ok(device)
 }
 
 /// Upgrade the bench module to `source`, then commit; times both.
@@ -123,10 +122,10 @@ fn measure(engine: &mut DiskEngine, name: &'static str, source: &str, affected: 
 /// Populate a pool of `objects` in `dir`, reopen it, and measure the four cases.
 fn run(dir: &Path, objects: u64, disk_bytes: u64) -> Result<(Duration, Duration, Vec<Case>), EngineError> {
     let started = Instant::now();
-    let config_path = populate(dir, objects, disk_bytes)?;
+    let device = populate(dir, objects, disk_bytes)?;
     let populated = started.elapsed();
     let opening = Instant::now();
-    let mut engine = DiskEngine::open(&config_path)?;
+    let mut engine = DiskEngine::open(&[device])?;
     let opened = opening.elapsed();
     let common_holders = objects - objects.div_ceil(10);
     let cases = vec![
@@ -141,7 +140,7 @@ fn run(dir: &Path, objects: u64, disk_bytes: u64) -> Result<(Duration, Duration,
 fn main() -> std::process::ExitCode {
     env_logger::init();
     let cli = Cli::parse();
-    if cli.dir.join("pool.toml").exists() {
+    if cli.dir.join("disk0.img").exists() {
         eprintln!("rework-bench: {} already holds a pool", cli.dir.display());
         return std::process::ExitCode::FAILURE;
     }

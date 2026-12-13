@@ -13,15 +13,17 @@
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
+use mimisbrunnr_pool::DeviceSpec;
 
 mod commands;
 
 #[derive(Parser)]
 #[command(name = "brunnr", about = "Mímisbrunnr pool management")]
 struct Cli {
-    /// Path to the pool configuration TOML. Defaults to `./pool.toml`.
-    #[arg(long, global = true, default_value = "pool.toml")]
-    config: PathBuf,
+    /// One of the pool's devices, once per device in any order: a path, `<path>#<n>` for a
+    /// partition, or `<path>@<offset>[+<length>]` for a byte range (sizes in bytes, K, M or G).
+    #[arg(long = "device", global = true)]
+    devices: Vec<DeviceSpec>,
 
     #[command(subcommand)]
     command: Commands,
@@ -56,8 +58,8 @@ enum Commands {
 
     /// Add a disk to the existing pool.
     AddDisk {
-        /// Path to the disk file or block device.
-        path: PathBuf,
+        /// The new disk's device: a path, `<path>#<n>` or `<path>@<offset>[+<length>]`.
+        device: String,
 
         /// Storage tier: hot | warm | cold | glacier.
         #[arg(long, default_value = "warm")]
@@ -115,29 +117,16 @@ fn main() {
     let cli = Cli::parse();
 
     let result = match cli.command {
-        Commands::Create { disks, node_id, chunking, chunking_threshold } => commands::cmd_create_with_chunking(
-            &cli.config,
-            &disks,
-            node_id,
-            chunking.as_deref(),
-            chunking_threshold.as_deref(),
-        ),
-        Commands::Status => commands::cmd_status(&cli.config),
-        Commands::AddDisk {
-            path,
-            tier,
-            media,
-            capacity,
-        } => commands::cmd_add_disk(&cli.config, &path, &tier, &media, capacity),
-        Commands::RemoveDisk { target } => commands::cmd_remove_disk(&cli.config, &target),
-        Commands::Mount {
-            mountpoint,
-            options,
-        } => commands::cmd_mount(&cli.config, &mountpoint, false, &options),
-        Commands::MountUnix {
-            mountpoint,
-            options,
-        } => commands::cmd_mount(&cli.config, &mountpoint, true, &options),
+        Commands::Create { disks, node_id, chunking, chunking_threshold } => {
+            commands::cmd_create_with_chunking(&disks, node_id, chunking.as_deref(), chunking_threshold.as_deref())
+        }
+        Commands::Status => commands::cmd_status(&cli.devices),
+        Commands::AddDisk { device, tier, media, capacity } => {
+            commands::cmd_add_disk(&cli.devices, &device, &tier, &media, capacity)
+        }
+        Commands::RemoveDisk { target } => commands::cmd_remove_disk(&cli.devices, &target),
+        Commands::Mount { mountpoint, options } => commands::cmd_mount(&cli.devices, &mountpoint, false, &options),
+        Commands::MountUnix { mountpoint, options } => commands::cmd_mount(&cli.devices, &mountpoint, true, &options),
         Commands::Unmount { mountpoint } => commands::cmd_unmount(&mountpoint),
     };
 

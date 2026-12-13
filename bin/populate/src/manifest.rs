@@ -108,10 +108,10 @@ pub fn parse_manifest(text: &str) -> Result<Manifest, String> {
     toml::from_str(text).map_err(|error| format!("bad manifest: {error}"))
 }
 
-/// Run `manifest_path` against the pool at `pool_path` and commit.
+/// Run `manifest_path` against the pool on `devices` and commit.
 /// Per-object lines go to stdout unless `quiet`.
 pub fn run_manifest(
-    pool_path: &Path,
+    devices: &[mimisbrunnr::pool::DeviceSpec],
     manifest_path: &Path,
     seed: u64,
     quiet: bool,
@@ -121,8 +121,7 @@ pub fn run_manifest(
     let manifest = parse_manifest(&text)?;
     let manifest_directory = manifest_path.parent().unwrap_or(Path::new("."));
 
-    let mut engine = DiskEngine::open(pool_path)
-        .map_err(|error| format!("cannot open pool {}: {error}", pool_path.display()))?;
+    let mut engine = DiskEngine::open(devices).map_err(|error| format!("cannot open the pool: {error}"))?;
     let mut report = ManifestReport::default();
 
     for module_path in &manifest.ontology {
@@ -412,25 +411,24 @@ mod tests {
     use super::*;
 
     use mimisbrunnr::{
-        pool::{DiskConfigEntry, PoolConfig},
+        pool::{DeviceSpec, DiskSetup, PoolSetup},
         types::{MediaType, Query, StorageTier},
     };
     use tempfile::TempDir;
 
-    fn make_pool(directory: &TempDir) -> PathBuf {
-        let config = PoolConfig {
+    fn make_pool(directory: &TempDir) -> Vec<DeviceSpec> {
+        let device = DeviceSpec::whole(directory.path().join("disk0.img"));
+        let setup = PoolSetup {
             node_id: 0,
-            disks: vec![DiskConfigEntry {
-                id: 0,
-                path: directory.path().join("disk0.img"),
+            disks: vec![DiskSetup {
+                device: device.clone(),
                 media_type: MediaType::NVMe,
                 tier: StorageTier::Hot,
-                capacity_bytes: 32 * 1024 * 1024,
+                capacity_bytes: Some(32 * 1024 * 1024),
             }],
         };
-        let config_path = directory.path().join("pool.toml");
-        DiskEngine::create(config, config_path.clone()).unwrap();
-        config_path
+        DiskEngine::create(setup).unwrap().close().unwrap();
+        vec![device]
     }
 
     const MODULE: &str = r#"

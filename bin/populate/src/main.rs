@@ -2,7 +2,7 @@
 //!
 //! Two modes:
 //!
-//! - **Manifest** (`populate --pool <pool.toml> <manifest.toml>`): install
+//! - **Manifest** (`populate --device <device>… <manifest.toml>`): install
 //!   the manifest's ontology modules, create its explicit objects and generate
 //!   synthetic content objects. See `manifest.rs` for the format.
 //! - **Synthetic** (no manifest): create `--count` objects with tags,
@@ -28,9 +28,10 @@ use crate::commands::{
     about = "Batch-populate Mímisbrunnr objects from a manifest or with synthetic data"
 )]
 struct Cli {
-    /// Path to the pool's `pool.toml`.
-    #[arg(long)]
-    pool: PathBuf,
+    /// One of the pool's devices, once per device in any order: a path, `<path>#<n>` or
+    /// `<path>@<offset>[+<length>]`.
+    #[arg(long = "device", required = true)]
+    devices: Vec<mimisbrunnr::pool::DeviceSpec>,
 
     /// Population manifest (TOML). When given, the synthetic-data options
     /// other than `--seed` are ignored.
@@ -92,7 +93,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
 
     if let Some(manifest_path) = &cli.manifest {
-        return match manifest::run_manifest(&cli.pool, manifest_path, cli.seed, cli.quiet) {
+        return match manifest::run_manifest(&cli.devices, manifest_path, cli.seed, cli.quiet) {
             Ok(report) => {
                 println!(
                     "populate: {} module(s), {} objects, {} tags, {} attrs, {} blob bytes",
@@ -146,7 +147,7 @@ fn main() -> ExitCode {
     };
 
     let config = Config {
-        pool_path: cli.pool,
+        devices: cli.devices,
         count: cli.count,
         ontology: cli.ontology,
         seed: cli.seed,

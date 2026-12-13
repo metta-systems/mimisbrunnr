@@ -3,7 +3,7 @@
 //! Forward-index inspection in tests goes through `assertions_of(oid)` per
 //! object or the public `ForwardIndex::iter()` (added in phase R0).
 
-use std::{ops::Bound, path::PathBuf};
+use std::ops::Bound;
 
 use mimisbrunnr_engine::{
     DiskEngine, Durability, Engine, EngineError, HybridClock, OpKind, OpLog, project_op, replay_wal_op,
@@ -12,7 +12,7 @@ use mimisbrunnr_engine::{
 const SYNC: Durability = Durability::Sync;
 use mimisbrunnr_ontology::{OntologyModule, TagDefinition, TagSemantics};
 use mimisbrunnr_ontology_compiler::parse;
-use mimisbrunnr_pool::{DiskConfigEntry, PoolConfig};
+use mimisbrunnr_pool::{DeviceSpec, DiskSetup, PoolSetup};
 use mimisbrunnr_types::{
     Assertion, ChangeInterest, DiskState, MediaType, ObjectId, Query, StorageTier, TagId, TagOrigin, Value,
     WatchEvent,
@@ -126,20 +126,19 @@ fn predicate(engine: &mut Engine, name: &str) -> TagId {
     engine.resolve_tag_name(name).unwrap()
 }
 
-fn small_pool(tmp: &TempDir) -> (PoolConfig, PathBuf) {
-    let p0 = tmp.path().join("disk0.img");
-    let cfg = PoolConfig {
+/// A one-disk pool on `disk0.img`, and the devices that open it.
+fn small_pool(tmp: &TempDir) -> (PoolSetup, Vec<DeviceSpec>) {
+    let device = DeviceSpec::whole(tmp.path().join("disk0.img"));
+    let cfg = PoolSetup {
         node_id: 1,
-        disks: vec![DiskConfigEntry {
-            id: 0,
-            path: p0,
+        disks: vec![DiskSetup {
+            device: device.clone(),
             media_type: MediaType::NVMe,
             tier: StorageTier::Hot,
-            capacity_bytes: 32 * 1024 * 1024,
+            capacity_bytes: Some(32 * 1024 * 1024),
         }],
     };
-    let cfg_path = tmp.path().join("pool.toml");
-    (cfg, cfg_path)
+    (cfg, vec![device])
 }
 
 fn install_car_vehicle(engine: &mut Engine) -> (TagId, TagId) {
@@ -303,7 +302,7 @@ fn deleting_an_object_removes_it_from_exactly_the_postings_of_its_closure() {
 fn implied_postings_and_direct_forward_entries_survive_reopen_and_replay() {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
-    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let mut de = DiskEngine::create(cfg).unwrap();
     let (car, vehicle) = install_car_vehicle(&mut de.engine);
     let made_by = predicate(&mut de.engine, "made_by");
     let committed = de.create_object(SYNC).unwrap();
@@ -611,7 +610,7 @@ fn disk_engine_create_open_round_trip_preserves_tag() {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
 
-    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let mut de = DiskEngine::create(cfg).unwrap();
     let tag = de.engine.register_tag("persistent");
     let oid = de.create_object(SYNC).unwrap();
     de.add_tag(oid, tag, SYNC).unwrap();
@@ -630,7 +629,7 @@ fn one_change_to_populated_trees_appends_one_run_each_and_pins_hold_until_commit
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
     let buffered = Durability::Buffered { max_delay: std::time::Duration::from_secs(60) };
-    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let mut de = DiskEngine::create(cfg).unwrap();
     let bulk = de.engine.register_tag("bulk");
     let year = de.engine.register_tag("year");
     let mut objects = Vec::new();
@@ -671,7 +670,7 @@ fn tag_ids_never_reused_after_reopen() {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
 
-    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let mut de = DiskEngine::create(cfg).unwrap();
     let (car, vehicle) = install_car_vehicle(&mut de.engine);
     de.checkpoint().unwrap();
     drop(de);
@@ -703,7 +702,7 @@ fn a_crash_after_an_install_and_before_the_checkpoint_replays_records_and_postin
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
 
-    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let mut de = DiskEngine::create(cfg).unwrap();
     de.checkpoint().unwrap();
     de.install_ontology_module(OntologyModule {
         id: "core".into(),
@@ -741,7 +740,7 @@ fn placement_rules_commit_with_a_checkpoint_and_survive_reopen() {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
 
-    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let mut de = DiskEngine::create(cfg).unwrap();
     let (car, vehicle) = install_car_vehicle(&mut de.engine);
     let pin = PlacementRule::Pin { query: Query::has_tag(car), tier: StorageTier::Cold };
     let colocate = PlacementRule::Colocate { query: Query::Not(Box::new(Query::has_tag(vehicle))) };
@@ -765,7 +764,7 @@ fn a_module_removal_before_a_crash_replays_as_deletes() {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
 
-    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let mut de = DiskEngine::create(cfg).unwrap();
     let (car, _) = install_car_vehicle(&mut de.engine);
     de.checkpoint().unwrap();
     de.engine.ontology.scrub(&"core".to_string(), mimisbrunnr_ontology::ScrubPolicy::RemoveUnique).unwrap();
@@ -783,7 +782,7 @@ fn removing_the_newest_tags_and_reopening_never_lowers_the_tag_counter() {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
 
-    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let mut de = DiskEngine::create(cfg).unwrap();
     let adhoc = de.engine.register_tag("adhoc");
     let (car, vehicle) = install_car_vehicle(&mut de.engine);
     let newest = car.max(vehicle);
@@ -811,8 +810,8 @@ fn removing_the_newest_tags_and_reopening_never_lowers_the_tag_counter() {
 #[test]
 fn disk_engine_read_blob_round_trips_in_memory() {
     let tmp = TempDir::new().unwrap();
-    let (cfg, cfg_path) = small_pool(&tmp);
-    let mut de = DiskEngine::create(cfg, cfg_path).unwrap();
+    let (cfg, _) = small_pool(&tmp);
+    let mut de = DiskEngine::create(cfg).unwrap();
 
     let oid = de.create_object(SYNC).unwrap();
     let res = de.write_blob(oid, b"phase-r0 payload", SYNC).unwrap();
@@ -832,7 +831,7 @@ fn disk_engine_replays_wal_past_last_checkpoint() {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
 
-    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let mut de = DiskEngine::create(cfg).unwrap();
     let tag = de.engine.register_tag("checkpoint-tag");
     let oid1 = de.create_object(SYNC).unwrap();
     de.add_tag(oid1, tag, SYNC).unwrap();
@@ -856,7 +855,7 @@ const BUFFERED: Durability = Durability::Buffered { max_delay: std::time::Durati
 fn buffered_mutations_are_lost_without_a_seal_and_kept_by_a_later_sync() {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
-    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let mut de = DiskEngine::create(cfg).unwrap();
     let tag = de.engine.register_tag("seen");
     de.checkpoint().unwrap();
     let lost = de.create_object(BUFFERED).unwrap();
@@ -881,7 +880,7 @@ fn buffered_mutations_are_lost_without_a_seal_and_kept_by_a_later_sync() {
 fn flush_due_seals_buffered_mutations_only_after_their_deadline() {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
-    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let mut de = DiskEngine::create(cfg).unwrap();
     let tag = de.engine.register_tag("seen");
     de.checkpoint().unwrap();
     let before = de.engine.clock.now().physical_ns;
@@ -904,7 +903,7 @@ fn without_a_driver_the_due_query_reports_an_overdue_checkpoint_and_a_checkpoint
     use mimisbrunnr_engine::{CHECKPOINT_AFTER, CheckpointReason};
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
-    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let mut de = DiskEngine::create(cfg).unwrap();
     let tag = de.engine.register_tag("seen");
     de.checkpoint().unwrap();
     let now = de.engine.clock.now().physical_ns;
@@ -958,7 +957,7 @@ fn the_driver_makes_buffered_mutations_durable_in_their_bound_and_checkpoints_id
     use std::sync::{Arc, Mutex, atomic::Ordering};
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
-    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let mut de = DiskEngine::create(cfg).unwrap();
     let tags: Vec<TagId> = (0..9).map(|index| de.engine.register_tag(&format!("seen-{index}"))).collect();
     de.checkpoint().unwrap();
     let start = de.engine.clock.now().physical_ns;
@@ -1006,8 +1005,8 @@ fn pumping_the_journal_into_the_aggressive_band_wakes_the_driver_at_once() {
     use mimisbrunnr_engine::{Driver, ReclaimBand};
     use std::sync::{Arc, Mutex};
     let tmp = TempDir::new().unwrap();
-    let (cfg, cfg_path) = small_pool(&tmp);
-    let mut de = DiskEngine::create(cfg, cfg_path).unwrap();
+    let (cfg, _) = small_pool(&tmp);
+    let mut de = DiskEngine::create(cfg).unwrap();
     let tag = de.engine.register_tag("toggled");
     let oid = de.create_object(SYNC).unwrap();
     de.checkpoint().unwrap();
@@ -1045,7 +1044,7 @@ fn a_mutation_entering_the_stall_band_checkpoints_inline_without_a_driver() {
     use mimisbrunnr_engine::ReclaimBand;
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
-    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let mut de = DiskEngine::create(cfg).unwrap();
     let tag = de.engine.register_tag("toggled");
     let oid = de.create_object(SYNC).unwrap();
     de.checkpoint().unwrap();
@@ -1135,7 +1134,7 @@ fn install_collections(engine: &mut Engine) {
 fn a_1000_member_playlist_keeps_its_order_through_inserts_a_renumber_and_reopen() {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
-    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let mut de = DiskEngine::create(cfg).unwrap();
     de.install_ontology_module(parse(COLLECTIONS).unwrap(), SYNC).unwrap();
     let playlist = de.engine.resolve_tag_name("playlist").unwrap();
     let workout = Value::Text("workout".into());
@@ -1203,7 +1202,7 @@ fn a_value_of_the_wrong_type_for_its_key_fails() {
 fn setting_a_single_valued_key_replaces_its_value_before_and_after_replay() {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
-    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let mut de = DiskEngine::create(cfg).unwrap();
     de.install_ontology_module(parse(COLLECTIONS).unwrap(), SYNC).unwrap();
     let build_state = de.engine.resolve_tag_name("build-state").unwrap();
     let (current, stale) = (Value::Text("current".into()), Value::Text("stale".into()));
@@ -1237,7 +1236,7 @@ fn setting_a_single_valued_key_replaces_its_value_before_and_after_replay() {
 fn a_hierarchical_key_installs_and_its_separator_round_trips_through_reopen() {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
-    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let mut de = DiskEngine::create(cfg).unwrap();
     de.install_ontology_module(parse(COLLECTIONS).unwrap(), SYNC).unwrap();
     de.checkpoint().unwrap();
     drop(de);
@@ -1252,7 +1251,7 @@ fn a_hierarchical_key_installs_and_its_separator_round_trips_through_reopen() {
 fn moving_one_object_from_a_b_to_c_b_changes_only_its_leaf_and_roll_ups_follow_through_reopen() {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
-    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let mut de = DiskEngine::create(cfg).unwrap();
     de.install_ontology_module(parse(COLLECTIONS).unwrap(), SYNC).unwrap();
     let location = de.engine.resolve_tag_name("location").unwrap();
     let text = |path: &str| Value::Text(path.into());
@@ -1306,7 +1305,7 @@ fn moving_one_object_from_a_b_to_c_b_changes_only_its_leaf_and_roll_ups_follow_t
 fn declaring_an_existing_key_single_reports_objects_holding_several_values_and_changes_none() {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
-    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let mut de = DiskEngine::create(cfg).unwrap();
     let multi = COLLECTIONS.replace("single = true\n", "");
     de.install_ontology_module(parse(&multi).unwrap(), SYNC).unwrap();
     let build_state = de.engine.resolve_tag_name("build-state").unwrap();
@@ -1373,7 +1372,7 @@ fn removing_moving_and_deleting_a_member_read_only_its_own_sequence_key() {
 fn term_ids_are_identical_after_reopen_and_after_journal_replay() {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
-    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let mut de = DiskEngine::create(cfg).unwrap();
     let key = de.engine.register_tag("name");
     let oid = de.create_object(SYNC).unwrap();
     let committed = Value::Text("committed".into());
@@ -1410,37 +1409,40 @@ fn term_ids_are_identical_after_reopen_and_after_journal_replay() {
 fn disk_engine_add_remove_disk_proxies_to_pool() {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
-    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let mut de = DiskEngine::create(cfg).unwrap();
     let initial = de.status().unwrap().pool.disk_count;
 
-    let new_disk = DiskConfigEntry {
-        id: 1,
-        path: tmp.path().join("disk1.img"),
+    let new_disk = DiskSetup {
+        device: DeviceSpec::whole(tmp.path().join("disk1.img")),
         media_type: MediaType::Ssd,
         tier: StorageTier::Warm,
-        capacity_bytes: 16 * 1024 * 1024,
+        capacity_bytes: Some(16 * 1024 * 1024),
     };
-    de.add_disk(new_disk).unwrap();
+    assert_eq!(de.add_disk(new_disk.clone()).unwrap(), 1);
     assert_eq!(de.status().unwrap().pool.disk_count, initial + 1);
 
     de.remove_disk(1).unwrap();
     // remove_disk only marks Draining; disk count stays.
     assert_eq!(de.status().unwrap().pool.disk_count, initial + 1);
+    drop(de);
+    let reopened = DiskEngine::open(&[cfg_path[0].clone(), new_disk.device]).unwrap();
+    assert_eq!(reopened.status().unwrap().pool.disks[1].state, DiskState::Draining);
 }
 
 /// A pool of `count` disks: disk 0 the 32 MiB journal disk, the rest 4 MiB, tiers alternating.
-fn pool_of(tmp: &TempDir, count: u16) -> (PoolConfig, PathBuf) {
-    let (mut cfg, cfg_path) = small_pool(tmp);
+fn pool_of(tmp: &TempDir, count: u16) -> (PoolSetup, Vec<DeviceSpec>) {
+    let (mut cfg, mut devices) = small_pool(tmp);
     for id in 1..count {
-        cfg.disks.push(DiskConfigEntry {
-            id,
-            path: tmp.path().join(format!("disk{id}.img")),
+        let device = DeviceSpec::whole(tmp.path().join(format!("disk{id}.img")));
+        devices.push(device.clone());
+        cfg.disks.push(DiskSetup {
+            device,
             media_type: if id % 2 == 0 { MediaType::Hdd } else { MediaType::SdEmmc },
             tier: if id % 2 == 0 { StorageTier::Cold } else { StorageTier::Warm },
-            capacity_bytes: 4 * 1024 * 1024,
+            capacity_bytes: Some(4 * 1024 * 1024),
         });
     }
-    (cfg, cfg_path)
+    (cfg, devices)
 }
 
 /// The descriptors the committed root's `DiskDescriptors` tree holds on disk.
@@ -1455,7 +1457,7 @@ fn pools_of_one_and_twenty_disks_reopen_listing_every_disk_from_its_descriptor()
     for count in [1u16, 20] {
         let tmp = TempDir::new().unwrap();
         let (cfg, cfg_path) = pool_of(&tmp, count);
-        let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+        let mut de = DiskEngine::create(cfg).unwrap();
         de.checkpoint().unwrap();
         assert_eq!(stored_descriptors(&de).len(), usize::from(count));
         drop(de);
@@ -1478,21 +1480,18 @@ fn pools_of_one_and_twenty_disks_reopen_listing_every_disk_from_its_descriptor()
 fn a_missing_disk_opens_faulted_with_its_descriptor_capacity_and_comes_back_with_its_device() {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = pool_of(&tmp, 3);
-    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let mut de = DiskEngine::create(cfg).unwrap();
     de.checkpoint().unwrap();
     drop(de);
-    let away = tmp.path().join("away.img");
-    std::fs::rename(tmp.path().join("disk2.img"), &away).unwrap();
 
-    let degraded = DiskEngine::open(&cfg_path).unwrap();
+    let degraded = DiskEngine::open(&cfg_path[..2]).unwrap();
     let status = degraded.status().unwrap().pool;
     let missing = status.disks.iter().find(|disk| disk.disk_id == 2).unwrap();
-    assert_eq!((missing.state, missing.present), (DiskState::Faulted, false));
+    assert_eq!((missing.state, missing.device.as_ref()), (DiskState::Faulted, None));
     assert_eq!(missing.capacity_bytes, 4 * 1024 * 1024, "from the descriptor's bucket_count");
     assert_eq!(status.faulted_disks, [2]);
     drop(degraded);
 
-    std::fs::rename(&away, tmp.path().join("disk2.img")).unwrap();
     let whole = DiskEngine::open(&cfg_path).unwrap();
     assert!(whole.status().unwrap().pool.disks.iter().all(|disk| disk.state == DiskState::Online));
 }
@@ -1501,7 +1500,7 @@ fn a_missing_disk_opens_faulted_with_its_descriptor_capacity_and_comes_back_with
 fn a_grown_device_opens_with_its_new_capacity_and_the_descriptor_follows_at_the_next_checkpoint() {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = pool_of(&tmp, 2);
-    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let mut de = DiskEngine::create(cfg).unwrap();
     de.checkpoint().unwrap();
     drop(de);
     std::fs::OpenOptions::new().write(true).open(tmp.path().join("disk1.img")).unwrap().set_len(8 * 1024 * 1024).unwrap();
@@ -1518,7 +1517,7 @@ fn a_grown_device_opens_with_its_new_capacity_and_the_descriptor_follows_at_the_
 fn changing_a_disk_tier_rewrites_no_superblock_and_survives_reopen() {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = pool_of(&tmp, 2);
-    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let mut de = DiskEngine::create(cfg).unwrap();
     let superblocks = || -> Vec<u8> {
         ["disk0.img", "disk1.img"]
             .iter()
@@ -1541,7 +1540,7 @@ fn the_pool_state_record_s_tunables_and_error_log_survive_reopen_through_the_roo
     use mimisbrunnr_pool::{ErrorEntry, PoolStateRecord};
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
-    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let mut de = DiskEngine::create(cfg).unwrap();
     assert_eq!(de.pool.state().record, PoolStateRecord::default());
     let record = &mut de.pool.state_mut().record;
     record.copygc_reserve_pct = 13;
@@ -1559,7 +1558,7 @@ fn the_pool_state_record_s_tunables_and_error_log_survive_reopen_through_the_roo
 fn a_pool_roll_up_threshold_of_8_rolls_up_subtrees_past_8_and_survives_reopen() {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
-    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let mut de = DiskEngine::create(cfg).unwrap();
     de.install_ontology_module(parse(COLLECTIONS).unwrap(), SYNC).unwrap();
     let location = de.engine.resolve_tag_name("location").unwrap();
     let place = |de: &mut DiskEngine, path: String| {
@@ -1590,7 +1589,7 @@ fn a_write_takes_the_pool_default_chunking_above_its_threshold_and_it_survives_r
     use mimisbrunnr_types::{ChunkParams, ChunkingAlgo};
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
-    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let mut de = DiskEngine::create(cfg).unwrap();
     let small = de.create_object(SYNC).unwrap();
     assert_eq!(de.write_blob(small, &[7; 4096], SYNC).unwrap().chunking, None, "the format default is no chunking");
     let fixed = ChunkParams { algo: ChunkingAlgo::FixedSize, min_size: 1024, avg_size: 1024, max_size: 1024 };
@@ -1606,8 +1605,8 @@ fn a_write_takes_the_pool_default_chunking_above_its_threshold_and_it_survives_r
 #[test]
 fn disk_engine_status_carries_index_sizes() {
     let tmp = TempDir::new().unwrap();
-    let (cfg, cfg_path) = small_pool(&tmp);
-    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let (cfg, _) = small_pool(&tmp);
+    let mut de = DiskEngine::create(cfg).unwrap();
     let tag = de.engine.register_tag("s");
     let oid = de.create_object(SYNC).unwrap();
     de.add_tag(oid, tag, SYNC).unwrap();
@@ -1621,8 +1620,8 @@ fn disk_engine_status_carries_index_sizes() {
 #[test]
 fn snapshot_create_returns_not_implemented() {
     let tmp = TempDir::new().unwrap();
-    let (cfg, cfg_path) = small_pool(&tmp);
-    let mut de = DiskEngine::create(cfg, cfg_path).unwrap();
+    let (cfg, _) = small_pool(&tmp);
+    let mut de = DiskEngine::create(cfg).unwrap();
     let err = de.snapshot_create(Some("v1".into())).unwrap_err();
     assert!(matches!(err, EngineError::NotImplemented(_)));
 }
@@ -1630,8 +1629,8 @@ fn snapshot_create_returns_not_implemented() {
 #[test]
 fn reconcile_step_returns_zero() {
     let tmp = TempDir::new().unwrap();
-    let (cfg, cfg_path) = small_pool(&tmp);
-    let mut de = DiskEngine::create(cfg, cfg_path).unwrap();
+    let (cfg, _) = small_pool(&tmp);
+    let mut de = DiskEngine::create(cfg).unwrap();
     assert_eq!(de.reconcile_step(100).unwrap(), 0);
 }
 
@@ -1640,7 +1639,7 @@ fn disk_engine_persists_attr_through_round_trip() {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
 
-    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let mut de = DiskEngine::create(cfg).unwrap();
     let key = de.engine.register_tag("year");
     let oid = de.create_object(SYNC).unwrap();
     de.set_attr(oid, key, Value::Int(2024), SYNC).unwrap();
@@ -1693,7 +1692,7 @@ fn open_read_only_round_trip_preserves_state() {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
 
-    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let mut de = DiskEngine::create(cfg).unwrap();
     let tag = de.engine.register_tag("ro_tag");
     let oid = de.create_object(SYNC).unwrap();
     de.add_tag(oid, tag, SYNC).unwrap();
@@ -1714,7 +1713,7 @@ fn open_read_only_rejects_add_tag() {
     let (cfg, cfg_path) = small_pool(&tmp);
 
     {
-        let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+        let mut de = DiskEngine::create(cfg).unwrap();
         de.checkpoint().unwrap();
     }
 
@@ -1731,7 +1730,7 @@ fn open_read_only_rejects_commit() {
     let (cfg, cfg_path) = small_pool(&tmp);
 
     {
-        let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+        let mut de = DiskEngine::create(cfg).unwrap();
         de.checkpoint().unwrap();
     }
 
@@ -1746,7 +1745,7 @@ fn open_read_only_twice_in_succession_succeeds() {
     let (cfg, cfg_path) = small_pool(&tmp);
 
     {
-        let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+        let mut de = DiskEngine::create(cfg).unwrap();
         de.checkpoint().unwrap();
     }
 
@@ -1762,7 +1761,7 @@ fn read_only_then_mutating_open_sees_subsequent_changes() {
     let (cfg, cfg_path) = small_pool(&tmp);
 
     {
-        let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+        let mut de = DiskEngine::create(cfg).unwrap();
         de.checkpoint().unwrap();
     }
 
@@ -1797,7 +1796,7 @@ fn fresh_pool_open_before_first_commit_sees_empty_migrated_indices() {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
     {
-        let _de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+        let _de = DiskEngine::create(cfg).unwrap();
         // Drop without committing.
     }
     let de = DiskEngine::open(&cfg_path).unwrap();
@@ -1817,7 +1816,7 @@ fn fresh_pool_open_before_first_commit_sees_empty_r1b2_indices() {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
     {
-        let _de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+        let _de = DiskEngine::create(cfg).unwrap();
         // Drop without committing.
     }
     let de = DiskEngine::open(&cfg_path).unwrap();
@@ -1834,7 +1833,7 @@ fn recovery_after_10_000_journal_commits_across_buckets_reproduces_the_state() {
     // TODO(TOOLING13): run on the in-memory device; each commit's fsync costs ~46 s in all.
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
-    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let mut de = DiskEngine::create(cfg).unwrap();
     let seen = de.engine.register_tag("seen");
     let objects: Vec<ObjectId> = (0..100).map(|_| de.create_object(SYNC).unwrap()).collect();
     // Rounds of 100 mutations alternately tag and untag every object; round 100 tags
@@ -1871,7 +1870,7 @@ fn r1b2_forward_tag_range_persist_across_commit_drop_open() {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
 
-    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let mut de = DiskEngine::create(cfg).unwrap();
 
     // Tag mutations exercise tag terms + forward_index; set_attr exercises
     // the term dictionary + forward_index.
@@ -1918,7 +1917,7 @@ fn all_five_migrated_indices_round_trip_together() {
     // commit, drop, re-open; every one of them must survive.
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
-    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let mut de = DiskEngine::create(cfg).unwrap();
 
     // ChunkIndex (private mutation surface).
     let blob_ref = mimisbrunnr_storage::BlobRef::new(0, 4242, 0, 4096);
@@ -1962,7 +1961,7 @@ fn migrated_indices_persist_across_commit_drop_open() {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
 
-    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let mut de = DiskEngine::create(cfg).unwrap();
     // ChunkIndex inserts go through the in-memory engine directly — no
     // public DiskEngine surface for them yet, but the persistence
     // round-trip must still cover them.
@@ -2003,13 +2002,14 @@ fn fresh_pool_open_before_first_commit_sees_empty_r1b3_tables() {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
     {
-        let _de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+        let _de = DiskEngine::create(cfg).unwrap();
         // Drop without committing.
     }
     let de = DiskEngine::open(&cfg_path).unwrap();
     assert_eq!(de.engine.object_table.len(), 0);
     assert_eq!(de.engine.backpointer_table.len(), 0);
-    assert_eq!(de.engine.bucket_alloc.len(), 0);
+    // Create's own checkpoint allocated the trees' bucket.
+    assert_eq!(de.engine.bucket_alloc.len(), 1);
     assert_eq!(de.engine.freespace_lru.len(), 0);
 }
 
@@ -2018,7 +2018,7 @@ fn r1b3_object_table_persists_across_commit_drop_open() {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
 
-    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let mut de = DiskEngine::create(cfg).unwrap();
     let watched = de.engine.register_tag("watched");
     let oid1 = de.create_object(SYNC).unwrap();
     let oid2 = de.create_object(SYNC).unwrap();
@@ -2042,7 +2042,7 @@ fn r1b3_object_table_persists_across_commit_drop_open() {
 fn tagging_leaves_the_record_untouched_while_the_forward_entry_times_the_change() {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
-    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let mut de = DiskEngine::create(cfg).unwrap();
     let oid = de.create_object(SYNC).unwrap();
     de.checkpoint().unwrap();
     let record = *de.engine.object_table.get(oid.to_u64()).unwrap();
@@ -2072,7 +2072,7 @@ fn forty_bytes_are_stored_inline_and_forty_one_move_out_of_the_record() {
     use mimisbrunnr_meta::ContentKind;
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
-    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let mut de = DiskEngine::create(cfg).unwrap();
     let oid = de.create_object(SYNC).unwrap();
     let small = [0x42u8; 40];
     de.write_blob(oid, &small, SYNC).unwrap();
@@ -2129,7 +2129,7 @@ fn an_extent_locator_persists_across_checkpoint_drop_open() {
 
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
-    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let mut de = DiskEngine::create(cfg).unwrap();
     let oid = de.create_object(SYNC).unwrap();
 
     // Inject a locator directly (no blob allocation yet, BLOB1); the round-trip is what counts.
@@ -2151,7 +2151,7 @@ fn r1b3_backpointer_table_persists_across_commit_drop_open() {
 
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
-    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let mut de = DiskEngine::create(cfg).unwrap();
 
     // Engine doesn't drive backpointer mutations yet (ENGINE5); insert a few
     // manually so we can prove the round-trip works end-to-end.
@@ -2193,7 +2193,7 @@ fn all_ten_migrated_structures_round_trip_together() {
     // BackpointerTable — commit, drop, re-open; each must survive.
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
-    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let mut de = DiskEngine::create(cfg).unwrap();
 
     // ChunkIndex.
     let blob_ref = mimisbrunnr_storage::BlobRef::new(0, 5050, 0, 4096);
@@ -2268,7 +2268,7 @@ fn r1b4_bucket_alloc_table_persists_across_commit_drop_open() {
 
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
-    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let mut de = DiskEngine::create(cfg).unwrap();
 
     // Engine doesn't drive bucket allocation yet (ALLOCATION1);
     // inject directly so we can prove the round-trip works.
@@ -2309,7 +2309,7 @@ fn r1b4_bucket_alloc_table_persists_across_commit_drop_open() {
 fn r1b4_freespace_lru_persists_across_commit_drop_open() {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
-    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let mut de = DiskEngine::create(cfg).unwrap();
 
     // Inject entries spread across bands 0 (allocator fast path), 100
     // (mid-fragmented), and 255 (saturated).
@@ -2357,7 +2357,7 @@ fn a_module_declaring_an_ad_hoc_name_keeps_the_local_tag_and_its_values_and_make
     // its qualified name, and the bare name becomes an ambiguity error naming both.
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
-    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let mut de = DiskEngine::create(cfg).unwrap();
     let red = de.engine.register_tag("red");
     let year = de.engine.register_tag("year");
     let oid = de.create_object(SYNC).unwrap();
@@ -2406,7 +2406,7 @@ fn all_twelve_migrated_structures_round_trip_together() {
     // drop, re-open; each must survive.
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
-    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let mut de = DiskEngine::create(cfg).unwrap();
     // First, so the bare names `year` and `red` below name the module's and an ad-hoc tag;
     // installed after them, `collections:year` would make `year` ambiguous.
     de.install_ontology_module(parse(COLLECTIONS).unwrap(), SYNC).unwrap();
@@ -2503,8 +2503,9 @@ fn a_checkpoint_names_each_written_tree_at_a_live_node_bucket_past_the_fixed_are
     use mimisbrunnr_storage::{BtreeKind, BucketKind};
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
-    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
-    assert!(de.committed_root().entries().is_empty(), "no tree has a region before a checkpoint");
+    let mut de = DiskEngine::create(cfg).unwrap();
+    assert!(de.committed_root().get(BtreeKind::ObjectTable).is_none(), "no object yet: no object table region");
+    assert!(de.committed_root().get(BtreeKind::DiskDescriptors).is_some(), "create stores the descriptors");
 
     let tag = de.engine.register_tag("red");
     let oid = de.create_object(SYNC).unwrap();
@@ -2535,7 +2536,7 @@ fn a_checkpoint_names_each_written_tree_at_a_live_node_bucket_past_the_fixed_are
 fn an_appended_tree_keeps_its_region_and_a_rewritten_one_moves_freeing_the_old_after_commit() {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
-    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let mut de = DiskEngine::create(cfg).unwrap();
     let tag = de.engine.register_tag("red");
     let first = de.create_object(SYNC).unwrap();
     de.add_tag(first, tag, SYNC).unwrap();
@@ -2569,7 +2570,7 @@ fn an_appended_tree_keeps_its_region_and_a_rewritten_one_moves_freeing_the_old_a
 fn trees_written_without_a_committed_root_reopen_on_the_previous_root_intact() {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
-    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let mut de = DiskEngine::create(cfg).unwrap();
     let tag = de.engine.register_tag("red");
     let first = de.create_object(SYNC).unwrap();
     de.add_tag(first, tag, SYNC).unwrap();
@@ -2601,8 +2602,8 @@ fn object_table_on_disk_is_a_region_of_records() {
     use mimisbrunnr_storage::{BtreeKind, region::Region};
 
     let tmp = TempDir::new().unwrap();
-    let (cfg, cfg_path) = small_pool(&tmp);
-    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let (cfg, _) = small_pool(&tmp);
+    let mut de = DiskEngine::create(cfg).unwrap();
     let oid = de.create_object(SYNC).unwrap();
     de.checkpoint().unwrap();
     let written = *de.engine.object_table.get(oid.to_u64()).unwrap();
@@ -2634,8 +2635,8 @@ fn term_regions_carry_their_tree_kinds_and_the_root_carries_the_counter() {
     use mimisbrunnr_storage::{BtreeKind, region::Region};
 
     let tmp = TempDir::new().unwrap();
-    let (cfg, cfg_path) = small_pool(&tmp);
-    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let (cfg, _) = small_pool(&tmp);
+    let mut de = DiskEngine::create(cfg).unwrap();
     let key = de.engine.register_tag("year");
     let oid = de.create_object(SYNC).unwrap();
     de.set_attr(oid, key, Value::Int(2025), SYNC).unwrap();
@@ -2662,7 +2663,7 @@ fn superblock_hint_on_disk(tmp: &TempDir) -> mimisbrunnr_storage::CheckpointHint
 fn a_hundred_checkpoints_write_no_superblock_and_a_crash_after_one_mounts_at_it() {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
-    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let mut de = DiskEngine::create(cfg).unwrap();
     let at_create = superblock_hint_on_disk(&tmp);
     for _ in 0..100 {
         de.create_object(SYNC).unwrap();
@@ -2683,7 +2684,7 @@ fn a_hundred_checkpoints_write_no_superblock_and_a_crash_after_one_mounts_at_it(
 fn a_clean_unmount_writes_the_hint_and_a_clean_mount_reads_one_jset() {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
-    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let mut de = DiskEngine::create(cfg).unwrap();
     let tag = de.engine.register_tag("red");
     let oid = de.create_object(SYNC).unwrap();
     de.add_tag(oid, tag, SYNC).unwrap();
@@ -2711,7 +2712,7 @@ fn a_clean_unmount_writes_the_hint_and_a_clean_mount_reads_one_jset() {
 fn an_upgrade_dropping_a_carried_tag_is_blocked_and_one_dropping_an_unused_tag_applies() {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
-    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let mut de = DiskEngine::create(cfg).unwrap();
     de.install_ontology_module(parse(COLLECTIONS).unwrap(), SYNC).unwrap();
     let (top, queue) = (de.engine.resolve_tag_name("top").unwrap(), de.engine.resolve_tag_name("queue").unwrap());
     let oid = de.create_object(SYNC).unwrap();
@@ -2741,7 +2742,7 @@ fn an_upgrade_dropping_a_carried_tag_is_blocked_and_one_dropping_an_unused_tag_a
 fn a_reopened_pool_reads_its_disk_through_the_bounded_block_cache() {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
-    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let mut de = DiskEngine::create(cfg).unwrap();
     let color = de.engine.register_tag("color");
     let oid = de.create_object(SYNC).unwrap();
     de.add_tag(oid, color, SYNC).unwrap();
@@ -2759,7 +2760,7 @@ fn a_reopened_pool_reads_its_disk_through_the_bounded_block_cache() {
 fn postings_stay_on_disk_after_mount_and_a_bounded_cache_answers_as_an_unbounded_one() {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
-    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let mut de = DiskEngine::create(cfg).unwrap();
     let tags: Vec<TagId> = (0..20).map(|index| de.engine.register_tag(&format!("t{index}"))).collect();
     let year = de.engine.register_tag("year");
     let mut objects = Vec::new();
@@ -2885,7 +2886,7 @@ fn media_engine<const N: usize>(names: [&str; N]) -> (Engine, [TagId; N]) {
 fn a_new_implication_is_posted_for_objects_already_tagged_in_its_install_and_after_reopen() {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
-    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let mut de = DiskEngine::create(cfg).unwrap();
     let builds = de.engine.closure_builds;
     de.install_ontology_module(parse(MEDIA_V1).unwrap(), SYNC).unwrap();
     assert_eq!(de.engine.closure_builds, builds, "no rules changed: the closure tables stand");
@@ -3086,7 +3087,7 @@ fn an_upgrade_dropping_rules_withdraws_what_they_alone_derived_reading_suspects_
 fn removing_a_module_withdraws_what_its_rules_derived_before_and_after_reopen() {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
-    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let mut de = DiskEngine::create(cfg).unwrap();
     de.install_ontology_module(parse(FORMATS).unwrap(), SYNC).unwrap();
     de.install_ontology_module(parse(&listening(1)).unwrap(), SYNC).unwrap();
     let objects = tag_listeners(&mut de.engine);
@@ -3247,7 +3248,7 @@ const DECKS: &str = "[module]\nid = \"decks\"\nversion = \"1.0.0\"\nname = \"Dec
 fn after_removal(policy: mimisbrunnr_ontology::ScrubPolicy) -> ([bool; 3], [bool; 3]) {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
-    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let mut de = DiskEngine::create(cfg).unwrap();
     de.install_ontology_module(parse(MIXING).unwrap(), SYNC).unwrap();
     de.install_ontology_module(parse(DECKS).unwrap(), SYNC).unwrap();
     let ids = ["mixing:shared", "only-mixing", "bpm"].map(|name| de.engine.resolve_tag_name(name).unwrap());
@@ -3353,7 +3354,7 @@ fn a_predicate_is_no_tag_and_a_relation_target_constraint_guards_its_edges() {
 fn deleting_a_whole_deletes_its_parts_each_journaled_and_replay_repeats_them() {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
-    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let mut de = DiskEngine::create(cfg).unwrap();
     de.install_ontology_module(parse(SOFTWARE).unwrap(), SYNC).unwrap();
     let (part_of, derived_from) =
         (de.engine.resolve_tag_name("part-of").unwrap(), de.engine.resolve_tag_name("derived-from").unwrap());
@@ -3388,8 +3389,8 @@ fn deleting_a_whole_deletes_its_parts_each_journaled_and_replay_repeats_them() {
 fn step_alone_runs_node_flushes_in_the_background_band_and_checkpoints_when_due() {
     use mimisbrunnr_engine::{CheckpointReason, IndexNode, ReclaimBand, Work};
     let tmp = TempDir::new().unwrap();
-    let (cfg, cfg_path) = small_pool(&tmp);
-    let mut de = DiskEngine::create(cfg, cfg_path).unwrap();
+    let (cfg, _) = small_pool(&tmp);
+    let mut de = DiskEngine::create(cfg).unwrap();
     let year = de.engine.register_tag("year");
     let oid = de.create_object(SYNC).unwrap();
     de.checkpoint().unwrap();
@@ -3422,7 +3423,7 @@ fn a_reopen_after_node_flushes_without_a_checkpoint_replays_to_the_same_state_an
     use mimisbrunnr_engine::IndexNode;
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
-    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let mut de = DiskEngine::create(cfg).unwrap();
     let (year, flagged) = (de.engine.register_tag("year"), de.engine.register_tag("flagged"));
     let objects: Vec<ObjectId> = (0..4).map(|_| de.create_object(SYNC).unwrap()).collect();
     de.checkpoint().unwrap();
@@ -3458,8 +3459,8 @@ fn a_reopen_after_node_flushes_without_a_checkpoint_replays_to_the_same_state_an
 #[test]
 fn not_is_the_complement_within_the_live_objects_and_system_labels_stay_out_of_forward_entries() {
     let tmp = TempDir::new().unwrap();
-    let (cfg, cfg_path) = small_pool(&tmp);
-    let mut de = DiskEngine::create(cfg, cfg_path).unwrap();
+    let (cfg, _) = small_pool(&tmp);
+    let mut de = DiskEngine::create(cfg).unwrap();
     let flagged = de.engine.register_tag("flagged");
     let (tagged, plain, doomed) = (de.create_object(SYNC).unwrap(), de.create_object(SYNC).unwrap(), de.create_object(SYNC).unwrap());
     de.add_tag(tagged, flagged, SYNC).unwrap();
@@ -3489,7 +3490,7 @@ fn catalog_v2(from: &str, to: &str) -> mimisbrunnr_ontology::CompiledModule {
 fn a_value_type_change_is_blocked_with_counts_and_forced_converts_or_drops_values_through_reopen() {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
-    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let mut de = DiskEngine::create(cfg).unwrap();
     de.install_ontology_module(parse(CATALOG).unwrap(), SYNC).unwrap();
     let bpm = de.engine.resolve_tag_name("bpm").unwrap();
     let (numeric, wordy) = (de.create_object(SYNC).unwrap(), de.create_object(SYNC).unwrap());
@@ -3616,7 +3617,7 @@ fn a_monthly_bucket_on_modified_finds_the_month_and_a_content_rewrite_next_month
 fn replayed_content_and_tag_writes_keep_their_times_and_record_field_buckets() {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
-    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let mut de = DiskEngine::create(cfg).unwrap();
     let module = "[module]\nid = \"recent\"\nversion = \"1.0.0\"\nname = \"Recent\"\n\n[[tags]]\nname = \"modified-day\"\nkind = \"attribute\"\n\n[[tags]]\nname = \"changed-day\"\nkind = \"attribute\"\n\n[[tags]]\nname = \"draft\"\n\n[[rules]]\nkind = \"bucket\"\nkey = \"systems.metta.core:modified\"\nout_key = \"modified-day\"\ngranularity = \"day\"\n\n[[rules]]\nkind = \"bucket\"\nkey = \"systems.metta.core:changed\"\nout_key = \"changed-day\"\ngranularity = \"day\"\n";
     de.install_ontology_module(parse(module).unwrap(), SYNC).unwrap();
     let small = de.create_object(SYNC).unwrap();

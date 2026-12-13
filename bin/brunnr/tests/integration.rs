@@ -30,7 +30,6 @@ fn help_prints_subcommands() {
 #[test]
 fn create_then_status_via_cli() {
     let tmp = TempDir::new().unwrap();
-    let cfg = tmp.path().join("pool.toml");
     let disk = tmp.path().join("disk0.img");
 
     // Pre-allocate the disk file so capacity=auto can pick up its size.
@@ -41,22 +40,11 @@ fn create_then_status_via_cli() {
 
     let spec = format!("{}:tier=hot:media=nvme:capacity=auto", disk.display());
 
-    let out = run_brunnr(&[
-        "--config",
-        cfg.to_str().unwrap(),
-        "create",
-        &spec,
-        "--node-id",
-        "3",
-    ]);
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(cfg.exists(), "pool.toml should be written");
+    let out = run_brunnr(&["create", &spec, "--node-id", "3"]);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(!tmp.path().join("pool.toml").exists(), "nothing names the pool but its devices");
 
-    let out = run_brunnr(&["--config", cfg.to_str().unwrap(), "status"]);
+    let out = run_brunnr(&["--device", disk.to_str().unwrap(), "status"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success());
     assert!(stdout.contains("node_id:           3"), "{stdout}");

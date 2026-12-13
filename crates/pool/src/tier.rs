@@ -2,11 +2,12 @@
 //!
 //! Owns:
 //!
-//! - Open file-backed devices for every disk in the [`crate::PoolConfig`]; a disk whose device
-//!   is absent is `Faulted` while the pool is open (POOL-DESIGN§1.1).
+//! - The pool's devices, named by the host ([`DeviceSpec`]) and recognised by the identities in
+//!   their superblocks (POOL-DESIGN§1.1): nothing in the pool names a host path.
 //! - Format / validate per-disk [`Superblock`]s.
 //! - Every disk's [`DiskDescriptor`], persisted by the engine checkpoint in the
-//!   `DiskDescriptors` tree (POOL-DESIGN§1.1).
+//!   `DiskDescriptors` tree; a disk whose device is not supplied is `Faulted` while the pool is
+//!   open.
 //! - The pool state record (POOL-DESIGN§1.2), persisted by the engine checkpoint in the
 //!   `PoolState` tree.
 //! - The placement rules, persisted by the engine checkpoint (POOL-DESIGN§1.3).
@@ -17,7 +18,6 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
     sync::Arc,
 };
 
@@ -28,7 +28,7 @@ use {
 };
 
 use crate::{
-    config::{DiskConfigEntry, PoolConfig},
+    device::DeviceSpec,
     disk::{DiskDescriptor, DiskDescriptorSet},
     error::PoolError,
     placement::PlacementRuleSet,
@@ -39,10 +39,10 @@ use crate::{
 const FMT_BUCKET_SIZE_LOG2: u8 = 20; // 1 MiB buckets
 /// Bucket 0 holds the first two superblock copies (ENGINE-DESIGN§1.1).
 const FMT_FIRST_USABLE_BUCKET: u32 = 1;
-/// The primary disk's journal (JOURNAL-DESIGN§1.1): buckets 1–4, right after the superblock's.
+/// The first disk's journal (JOURNAL-DESIGN§1.1): buckets 1–4, right after the superblock's.
 // TODO(ENGINE4): the allocator places journal buckets as `Journal` buckets.
 const FMT_JOURNAL_BUCKETS: [u32; 4] = [1, 2, 3, 4];
-/// The primary disk's fixed index area, after the journal: the postings, forward-overflow,
+/// The journal disk's fixed index area, after the journal: the postings, forward-overflow,
 /// bucket-alloc and freespace areas and the legacy blob the engine places in it.
 // TODO(ENGINE4): allocated regions in place of the fixed area.
 pub const INDEX_AREA_OFFSET: u64 = (FMT_JOURNAL_BUCKETS.len() as u64 + 1) << FMT_BUCKET_SIZE_LOG2; // 5 MiB
@@ -50,13 +50,31 @@ pub const INDEX_AREA_OFFSET: u64 = (FMT_JOURNAL_BUCKETS.len() as u64 + 1) << FMT
 pub const INDEX_AREA_LENGTH: u64 = 32 * 1024 * 1024;
 const FMT_FORMAT_VERSION: u32 = 1;
 
+/// One disk of a pool being created or a disk being added: its device and what the pool
+/// decides about it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiskSetup {
+    pub device: DeviceSpec,
+    pub media_type: MediaType,
+    pub tier: StorageTier,
+    /// Size to create or grow a whole-file device to; `None` keeps the device's size.
+    pub capacity_bytes: Option<u64>,
+}
+
+/// A pool to create: its node and disks, the first holding the journal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PoolSetup {
+    pub node_id: NodeId,
+    pub disks: Vec<DiskSetup>,
+}
+
 /// Live runtime view of one present disk in the pool.
 pub struct DiskRuntime {
-    pub config: DiskConfigEntry,
+    /// How the host named the device this time.
+    pub spec: DeviceSpec,
     pub device: Arc<FileBlockDevice>,
-    /// Cached active superblock copy, populated when the runtime is opened
-    /// or freshly formatted. Used by inspectors (e.g. `analyze`) to render
-    /// per-disk header info without re-reading the device.
+    /// Cached active superblock copy, populated when the runtime is opened or freshly
+    /// formatted.
     pub superblock: Superblock,
 }
 
@@ -69,7 +87,7 @@ impl DiskRuntime {
 
 impl std::fmt::Debug for DiskRuntime {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DiskRuntime").field("config", &self.config).finish_non_exhaustive()
+        f.debug_struct("DiskRuntime").field("spec", &self.spec).finish_non_exhaustive()
     }
 }
 
@@ -92,7 +110,8 @@ pub struct DiskStatus {
     /// From the device when present, else from the descriptor's `bucket_count`.
     pub capacity_bytes: u64,
     pub used_bytes: u64,
-    pub present: bool,
+    /// The device as named this time; `None` while it is absent.
+    pub device: Option<DeviceSpec>,
 }
 
 /// Capacity / health snapshot of the pool.
@@ -110,7 +129,11 @@ pub struct PoolStatus {
 /// Live pool orchestrator.
 #[derive(Debug)]
 pub struct PoolManager {
-    config: PoolConfig,
+    node_id: NodeId,
+    /// The pool's identity, every member's `Superblock.fs_uuid`.
+    fs_uuid: [u8; 16],
+    /// The disk whose superblock lists the journal's buckets.
+    journal_disk: DiskId,
     /// The disks whose devices are open.
     disks: BTreeMap<DiskId, DiskRuntime>,
     /// The disks of the pool whose devices are absent: `Faulted` while the pool is open.
@@ -125,146 +148,121 @@ impl PoolManager {
     // Construction
     // --------------------------------------------------------------
 
-    /// Create a fresh pool from `config`: format every disk's superblock, the primary disk with
-    /// the journal, and describe each disk.
-    pub fn create(config: PoolConfig) -> Result<Self, PoolError> {
-        if config.disks.is_empty() {
+    /// Create a fresh pool from `setup`: format each disk's superblock with disk ids from 0 in
+    /// order, the first carrying the journal, and describe each disk.
+    pub fn create(setup: PoolSetup) -> Result<Self, PoolError> {
+        if setup.disks.is_empty() {
             return Err(PoolError::EmptyPool);
         }
-        let mut seen = BTreeSet::new();
-        for entry in &config.disks {
-            if !seen.insert(entry.id) {
-                return Err(PoolError::DuplicateDiskId(entry.id));
-            }
-        }
-
         let mut mgr = Self {
-            config: config.clone(),
+            node_id: setup.node_id,
+            fs_uuid: uuid_for(setup.node_id, None),
+            journal_disk: 0,
             disks: BTreeMap::new(),
             missing: BTreeSet::new(),
             descriptors: DiskDescriptorSet::default(),
             placement_rules: PlacementRuleSet::default(),
             state: PoolState::default(),
         };
-        // TODO(POOL12): the journal stays where its superblock lists it, not on the lowest id.
-        let primary_id = config.primary().map(|primary| primary.id);
-        for entry in &config.disks {
-            let journal_buckets: &[u32] = if Some(entry.id) == primary_id { &FMT_JOURNAL_BUCKETS } else { &[] };
-            mgr.attach(entry.clone(), Self::open_or_format_disk(entry, config.node_id, true, journal_buckets)?);
+        for (index, disk) in setup.disks.into_iter().enumerate() {
+            let disk_id = DiskId::try_from(index).map_err(|_| PoolError::TooManyDisks)?;
+            let journal_buckets: &[u32] = if disk_id == 0 { &FMT_JOURNAL_BUCKETS } else { &[] };
+            mgr.format_and_attach(disk_id, disk, journal_buckets)?;
         }
         Ok(mgr)
     }
 
-    /// Open the pool `config` lists. Each present disk must carry a superblock with the pool's
-    /// `node_id` and its `disk_id`; a disk whose device is absent is `Faulted` while the pool
-    /// is open, but the primary disk, which holds the journal, must be present.
-    pub fn open(config: PoolConfig) -> Result<Self, PoolError> {
-        let primary_id = config.primary().ok_or(PoolError::EmptyPool)?.id;
-        let mut mgr = Self {
-            config: config.clone(),
-            disks: BTreeMap::new(),
+    /// Open the pool `devices` make up (POOL-DESIGN§1.1): every device must carry a superblock
+    /// of the same pool, one of them listing the journal's buckets. Descriptors come later
+    /// from the root list ([`Self::adopt_descriptors`]); until then each device is described
+    /// provisionally.
+    pub fn open(devices: &[DeviceSpec], read_only: bool) -> Result<Self, PoolError> {
+        let mut opened = Vec::with_capacity(devices.len());
+        for spec in devices {
+            trace!("PoolManager::open device {spec}");
+            let device = spec.open(None, read_only)?;
+            let superblock = Superblock::open(&device)?;
+            opened.push(DiskRuntime { spec: spec.clone(), device: Arc::new(device), superblock });
+        }
+        let first = opened.first().ok_or(PoolError::EmptyPool)?;
+        let (fs_uuid, node_id) = (first.superblock.fs_uuid, first.superblock.node_id());
+        let mut disks = BTreeMap::new();
+        for runtime in opened {
+            if runtime.superblock.fs_uuid != fs_uuid {
+                return Err(PoolError::ForeignDevice { device: runtime.spec.to_string() });
+            }
+            let disk_id = runtime.superblock.disk_id();
+            if disks.insert(disk_id, runtime).is_some() {
+                return Err(PoolError::DuplicateDiskId(disk_id));
+            }
+        }
+        let journal_disk = disks
+            .iter()
+            .find(|(_, runtime)| !runtime.superblock.journal_buckets().is_empty())
+            .map(|(disk_id, _)| *disk_id)
+            .ok_or(PoolError::JournalDiskMissing)?;
+        let mut descriptors = DiskDescriptorSet::default();
+        for (disk_id, runtime) in &disks {
+            // Provisional: the stored descriptor replaces it at mount.
+            descriptors.insert(*disk_id, DiskDescriptor::new(runtime.superblock.disk_uuid, MediaType::Ssd, StorageTier::Warm, runtime.bucket_count()));
+        }
+        Ok(Self {
+            node_id,
+            fs_uuid,
+            journal_disk,
+            disks,
             missing: BTreeSet::new(),
-            descriptors: DiskDescriptorSet::default(),
+            descriptors,
             placement_rules: PlacementRuleSet::default(),
             state: PoolState::default(),
-        };
-        for entry in &config.disks {
-            if !entry.path.exists() {
-                if entry.id == primary_id {
-                    return Err(PoolError::JournalDiskMissing(entry.id));
-                }
-                warn!("PoolManager::open disk {} at {} is missing: Faulted", entry.id, entry.path.display());
-                mgr.missing.insert(entry.id);
-                // Until the engine supplies the stored descriptor, the configured one.
-                mgr.descriptors.insert(
-                    entry.id,
-                    DiskDescriptor::new([0; 16], entry.media_type, entry.tier, (entry.capacity_bytes >> FMT_BUCKET_SIZE_LOG2) as u32),
-                );
-                continue;
-            }
-            mgr.attach(entry.clone(), Self::open_or_format_disk(entry, config.node_id, false, &[])?);
-        }
-        Ok(mgr)
+        })
     }
 
-    /// Register a present disk, describing it from its configuration when no descriptor has it.
-    fn attach(&mut self, entry: DiskConfigEntry, (device, superblock): (Arc<FileBlockDevice>, Superblock)) {
-        let runtime = DiskRuntime { config: entry, device, superblock };
-        let descriptor = DiskDescriptor::new(
-            runtime.superblock.disk_uuid,
-            runtime.config.media_type,
-            runtime.config.tier,
-            runtime.bucket_count(),
-        );
-        self.descriptors.insert(runtime.config.id, descriptor);
-        self.disks.insert(runtime.config.id, runtime);
-    }
-
-    /// Take the descriptors the root list's `DiskDescriptors` tree holds (POOL-DESIGN§1.1). Each
-    /// present disk's descriptor must name its device's `disk_uuid`; its `bucket_count` follows
-    /// the device's capacity, refreshed at the next checkpoint. A configured disk without a
-    /// stored descriptor keeps the one opening gave it.
-    pub fn adopt_descriptors(&mut self, stored: DiskDescriptorSet) -> Result<(), PoolError> {
-        let mut adopted = stored;
+    /// Take the descriptors the root list's `DiskDescriptors` tree holds (POOL-DESIGN§1.1).
+    /// A descriptor with no supplied device is `Faulted` while the pool is open; a supplied
+    /// device without a descriptor, or whose `disk_uuid` differs from its descriptor's, is a
+    /// defined error. Each present disk's `bucket_count` follows its device's capacity,
+    /// refreshed at the next checkpoint.
+    pub fn adopt_descriptors(&mut self, mut stored: DiskDescriptorSet) -> Result<(), PoolError> {
         for (disk_id, runtime) in &self.disks {
-            match adopted.get_mut(*disk_id) {
-                Some(descriptor) => {
-                    if descriptor.disk_uuid != runtime.superblock.disk_uuid {
-                        return Err(PoolError::ForeignDisk(*disk_id));
-                    }
-                    descriptor.bucket_count = runtime.bucket_count();
-                }
-                None => adopted.insert(*disk_id, self.descriptors.get(*disk_id).cloned().expect("attached disks are described")),
+            let descriptor = stored.get_mut(*disk_id).ok_or_else(|| PoolError::UndescribedDevice { device: runtime.spec.to_string() })?;
+            if descriptor.disk_uuid != runtime.superblock.disk_uuid {
+                return Err(PoolError::ForeignDevice { device: runtime.spec.to_string() });
             }
+            descriptor.bucket_count = runtime.bucket_count();
         }
+        self.missing = stored.iter().map(|(disk_id, _)| disk_id).filter(|disk_id| !self.disks.contains_key(disk_id)).collect();
         for disk_id in &self.missing {
-            if adopted.get(*disk_id).is_none() {
-                adopted.insert(*disk_id, self.descriptors.get(*disk_id).cloned().expect("missing disks are described"));
-            }
+            warn!("PoolManager: disk {disk_id} has no device: Faulted");
         }
-        self.descriptors = adopted;
+        self.descriptors = stored;
         Ok(())
     }
 
-    /// Open `entry`'s disk, or format it first when `format`; a formatted disk carries the
-    /// journal in `journal_buckets` (empty for none).
-    fn open_or_format_disk(
-        entry: &DiskConfigEntry,
-        node_id: NodeId,
-        format: bool,
-        journal_buckets: &[u32],
-    ) -> Result<(Arc<FileBlockDevice>, Superblock), PoolError> {
-        trace!("open_or_format_disk id={} path={} format={}", entry.id, entry.path.display(), format);
-        let dev = if format {
-            FileBlockDevice::open(&entry.path, entry.capacity_bytes)?
-        } else {
-            FileBlockDevice::open(&entry.path, 0)?
-        };
-        if format {
-            Superblock::format(
-                &dev,
-                SuperblockIdentity {
-                    fs_uuid: uuid_for(node_id, None),
-                    disk_uuid: uuid_for(node_id, Some(entry.id)),
-                    node_id,
-                    disk_id: entry.id,
-                    bucket_size_log2: FMT_BUCKET_SIZE_LOG2,
-                    first_usable_bucket: FMT_FIRST_USABLE_BUCKET,
-                    journal_buckets,
-                    format_version: FMT_FORMAT_VERSION,
-                },
-            )?;
-        }
-        let sb = Superblock::open(&dev)?;
-        if !format {
-            if sb.node_id() != node_id {
-                return Err(PoolError::NodeIdMismatch { disk: entry.id, pool: node_id, disk_says: sb.node_id() });
-            }
-            if sb.disk_id() != entry.id {
-                return Err(PoolError::DiskIdMismatch { expected: entry.id, actual: sb.disk_id() });
-            }
-        }
-        Ok((Arc::new(dev), sb))
+    /// Format disk `disk_id` on `disk.device`, the journal in `journal_buckets` (empty for
+    /// none), and describe it.
+    fn format_and_attach(&mut self, disk_id: DiskId, disk: DiskSetup, journal_buckets: &[u32]) -> Result<(), PoolError> {
+        trace!("PoolManager format disk {disk_id} on {}", disk.device);
+        let device = disk.device.open(disk.capacity_bytes, false)?;
+        let disk_uuid = uuid_for(self.node_id, Some(disk_id));
+        Superblock::format(
+            &device,
+            SuperblockIdentity {
+                fs_uuid: self.fs_uuid,
+                disk_uuid,
+                node_id: self.node_id,
+                disk_id,
+                bucket_size_log2: FMT_BUCKET_SIZE_LOG2,
+                first_usable_bucket: FMT_FIRST_USABLE_BUCKET,
+                journal_buckets,
+                format_version: FMT_FORMAT_VERSION,
+            },
+        )?;
+        let superblock = Superblock::open(&device)?;
+        let runtime = DiskRuntime { spec: disk.device, device: Arc::new(device), superblock };
+        self.descriptors.insert(disk_id, DiskDescriptor::new(disk_uuid, disk.media_type, disk.tier, runtime.bucket_count()));
+        self.disks.insert(disk_id, runtime);
+        Ok(())
     }
 
     // --------------------------------------------------------------
@@ -272,16 +270,13 @@ impl PoolManager {
     // --------------------------------------------------------------
 
     /// Add a disk to the pool: format its superblock and describe it. The descriptor is
-    /// persisted by the next checkpoint.
-    pub fn add_disk(&mut self, entry: DiskConfigEntry) -> Result<DiskId, PoolError> {
-        if self.descriptors.get(entry.id).is_some() {
-            return Err(PoolError::DuplicateDiskId(entry.id));
-        }
-        let opened = Self::open_or_format_disk(&entry, self.config.node_id, true, &[])?;
-        let id = entry.id;
-        self.config.disks.push(entry.clone());
-        self.attach(entry, opened);
-        Ok(id)
+    /// persisted by the next checkpoint. Returns its disk id.
+    pub fn add_disk(&mut self, disk: DiskSetup) -> Result<DiskId, PoolError> {
+        // TODO(POOL12): from the `Disk` id counter, never reused.
+        let next = self.descriptors.iter().map(|(disk_id, _)| u32::from(disk_id) + 1).max().unwrap_or(0);
+        let disk_id = DiskId::try_from(next).map_err(|_| PoolError::TooManyDisks)?;
+        self.format_and_attach(disk_id, disk, &[])?;
+        Ok(disk_id)
     }
 
     /// Begin removing a disk: its descriptor goes `Draining`. No data moves yet.
@@ -305,6 +300,16 @@ impl PoolManager {
     // Status / queries
     // --------------------------------------------------------------
 
+    /// The node that owns the pool.
+    pub fn node_id(&self) -> NodeId {
+        self.node_id
+    }
+
+    /// The disk whose superblock lists the journal's buckets.
+    pub fn journal_disk(&self) -> DiskId {
+        self.journal_disk
+    }
+
     /// The disk's state while the pool is open: `Faulted` when its device is absent.
     fn live_state(&self, disk_id: DiskId, descriptor: &DiskDescriptor) -> DiskState {
         if self.missing.contains(&disk_id) { DiskState::Faulted } else { descriptor.state }
@@ -313,30 +318,27 @@ impl PoolManager {
     /// Snapshot of pool capacity / health, one entry per descriptor.
     // TODO(ALLOCATION4): used bytes from each disk's alloc table.
     pub fn status(&self) -> PoolStatus {
-        let primary_log2 = self.disks.values().next().map_or(FMT_BUCKET_SIZE_LOG2, |runtime| runtime.superblock.bucket_size_log2);
+        let bucket_size_log2 = self.disks.get(&self.journal_disk).map_or(FMT_BUCKET_SIZE_LOG2, |runtime| runtime.superblock.bucket_size_log2);
         let mut disks = Vec::with_capacity(self.descriptors.len());
         let mut by_tier: BTreeMap<StorageTier, TierBreakdown> = BTreeMap::new();
         for (disk_id, descriptor) in self.descriptors.iter() {
-            let capacity_bytes = match self.disks.get(&disk_id) {
-                Some(runtime) => runtime.device.capacity(),
-                None => u64::from(descriptor.bucket_count) << primary_log2,
-            };
-            let state = self.live_state(disk_id, descriptor);
+            let runtime = self.disks.get(&disk_id);
+            let capacity_bytes = runtime.map_or(u64::from(descriptor.bucket_count) << bucket_size_log2, |runtime| runtime.device.capacity());
             let tier_totals = by_tier.entry(descriptor.tier).or_default();
             tier_totals.disk_count += 1;
             tier_totals.capacity_bytes = tier_totals.capacity_bytes.saturating_add(capacity_bytes);
             disks.push(DiskStatus {
                 disk_id,
-                state,
+                state: self.live_state(disk_id, descriptor),
                 media_type: descriptor.media_type,
                 tier: descriptor.tier,
                 capacity_bytes,
                 used_bytes: 0,
-                present: self.disks.contains_key(&disk_id),
+                device: runtime.map(|runtime| runtime.spec.clone()),
             });
         }
         PoolStatus {
-            node_id: self.config.node_id,
+            node_id: self.node_id,
             disk_count: disks.len() as u32,
             total_capacity: disks.iter().map(|disk| disk.capacity_bytes).sum(),
             total_used: 0,
@@ -371,14 +373,14 @@ impl PoolManager {
         self.placement_rules.add(rule)
     }
 
-    /// Pool's TOML-serialisable config view.
-    pub fn config(&self) -> &PoolConfig {
-        &self.config
-    }
-
     /// Borrow the runtime view of a present disk.
     pub fn runtime(&self, disk_id: DiskId) -> Option<&DiskRuntime> {
         self.disks.get(&disk_id)
+    }
+
+    /// The present disks in `disk_id` order.
+    pub fn runtimes(&self) -> impl Iterator<Item = (DiskId, &DiskRuntime)> {
+        self.disks.iter().map(|(disk_id, runtime)| (*disk_id, runtime))
     }
 
     /// Borrow the cached superblock of a present disk.
@@ -403,15 +405,6 @@ impl PoolManager {
             .map(|(disk_id, _)| *disk_id)
     }
 
-    // --------------------------------------------------------------
-    // Persistence
-    // --------------------------------------------------------------
-
-    /// Persist the manager's authoritative [`PoolConfig`] to `path` as TOML.
-    pub fn save_config(&self, path: &Path) -> Result<(), PoolError> {
-        self.config.save_toml(path)
-    }
-
     /// The pool state record and its persistence, written by the engine checkpoint.
     pub fn state(&self) -> &PoolState {
         &self.state
@@ -429,7 +422,7 @@ impl PoolManager {
 }
 
 /// The pool's identity (`disk` `None`) or one disk's, derived from the node and disk ids.
-// TODO(POOL7): identities generated at format, the pool assembled by them.
+// TODO(POOL12): identities generated at format.
 fn uuid_for(node_id: NodeId, disk: Option<DiskId>) -> [u8; 16] {
     let mut uuid = [0u8; 16];
     uuid[..2].copy_from_slice(&node_id.to_le_bytes());
@@ -446,164 +439,117 @@ fn uuid_for(node_id: NodeId, disk: Option<DiskId>) -> [u8; 16] {
 
 #[cfg(test)]
 mod tests {
-    use {super::*, std::path::PathBuf, tempfile::TempDir};
+    use {super::*, tempfile::TempDir};
 
-    fn entry(id: DiskId, path: PathBuf, tier: StorageTier, media: MediaType, cap: u64) -> DiskConfigEntry {
-        DiskConfigEntry { id, path, media_type: media, tier, capacity_bytes: cap }
+    fn disk(tmp: &TempDir, name: &str, tier: StorageTier, media_type: MediaType) -> DiskSetup {
+        DiskSetup { device: DeviceSpec::whole(tmp.path().join(name)), media_type, tier, capacity_bytes: Some(32 * 1024 * 1024) }
     }
 
-    fn small_pool(tmp: &TempDir) -> PoolConfig {
-        let p0 = tmp.path().join("disk0.img");
-        let p1 = tmp.path().join("disk1.img");
-        PoolConfig {
+    fn small_pool(tmp: &TempDir) -> PoolSetup {
+        PoolSetup {
             node_id: 1,
-            disks: vec![
-                entry(0, p0, StorageTier::Hot, MediaType::NVMe, 32 * 1024 * 1024),
-                entry(1, p1, StorageTier::Cold, MediaType::Hdd, 32 * 1024 * 1024),
-            ],
+            disks: vec![disk(tmp, "disk0.img", StorageTier::Hot, MediaType::NVMe), disk(tmp, "disk1.img", StorageTier::Cold, MediaType::Hdd)],
         }
     }
 
-    fn state_of(status: &PoolStatus, disk_id: DiskId) -> DiskState {
-        status.disks.iter().find(|disk| disk.disk_id == disk_id).unwrap().state
+    fn devices(setup: &PoolSetup) -> Vec<DeviceSpec> {
+        setup.disks.iter().map(|disk| disk.device.clone()).collect()
     }
 
     #[test]
-    fn create_then_open_round_trip() {
+    fn create_then_open_in_either_order_finds_every_disk_by_its_superblock() {
         let tmp = TempDir::new().unwrap();
-        let cfg = small_pool(&tmp);
-        let mgr = PoolManager::create(cfg.clone()).unwrap();
-        let s = mgr.status();
-        assert_eq!((s.node_id, s.disk_count), (1, 2));
-        drop(mgr);
-        let opened = PoolManager::open(cfg).unwrap();
-        let s = opened.status();
-        assert_eq!(s.disk_count, 2);
-        assert!(s.disks.iter().all(|disk| disk.state == DiskState::Online && disk.present));
-        assert_eq!(opened.descriptors().get(1).unwrap().disk_uuid, opened.disk_superblock(1).unwrap().disk_uuid);
+        let setup = small_pool(&tmp);
+        let created = PoolManager::create(setup.clone()).unwrap();
+        assert_eq!((created.status().node_id, created.status().disk_count), (1, 2));
+        drop(created);
+        let mut reversed = devices(&setup);
+        reversed.reverse();
+        let opened = PoolManager::open(&reversed, false).unwrap();
+        assert_eq!((opened.node_id(), opened.journal_disk()), (1, 0));
+        assert_eq!(opened.runtimes().map(|(disk_id, _)| disk_id).collect::<Vec<_>>(), [0, 1]);
+        assert_eq!(opened.runtime(1).unwrap().spec, setup.disks[1].device);
     }
 
     #[test]
-    fn empty_config_rejected() {
-        assert!(matches!(PoolManager::create(PoolConfig::new(1)), Err(PoolError::EmptyPool)));
-    }
-
-    #[test]
-    fn duplicate_disk_id_rejected() {
+    fn opening_needs_the_journal_disk_and_refuses_a_device_of_another_pool() {
         let tmp = TempDir::new().unwrap();
-        let p = tmp.path().join("dupe.img");
-        let cfg = PoolConfig {
-            node_id: 1,
-            disks: vec![
-                entry(0, p.clone(), StorageTier::Hot, MediaType::Ssd, 8 * 1024 * 1024),
-                entry(0, p, StorageTier::Hot, MediaType::Ssd, 8 * 1024 * 1024),
-            ],
-        };
-        assert!(matches!(PoolManager::create(cfg), Err(PoolError::DuplicateDiskId(0))));
+        let setup = small_pool(&tmp);
+        drop(PoolManager::create(setup.clone()).unwrap());
+        assert!(matches!(PoolManager::open(&devices(&setup)[1..], false), Err(PoolError::JournalDiskMissing)));
+
+        let other = TempDir::new().unwrap();
+        let mut foreign = small_pool(&other);
+        foreign.node_id = 9;
+        drop(PoolManager::create(foreign.clone()).unwrap());
+        let mixed = [devices(&setup)[0].clone(), foreign.disks[1].device.clone()];
+        assert!(matches!(PoolManager::open(&mixed, false), Err(PoolError::ForeignDevice { .. })));
     }
 
     #[test]
-    fn a_missing_disk_is_faulted_and_reports_its_capacity_and_the_journal_disk_must_be_present() {
+    fn a_missing_disk_is_faulted_with_its_descriptor_capacity_and_an_undescribed_device_is_refused() {
         let tmp = TempDir::new().unwrap();
-        let cfg = small_pool(&tmp);
-        drop(PoolManager::create(cfg.clone()).unwrap());
-        std::fs::rename(tmp.path().join("disk1.img"), tmp.path().join("away.img")).unwrap();
-        let opened = PoolManager::open(cfg.clone()).unwrap();
+        let setup = small_pool(&tmp);
+        let created = PoolManager::create(setup.clone()).unwrap();
+        let stored = created.descriptors().clone();
+        drop(created);
+        let mut opened = PoolManager::open(&devices(&setup)[..1], false).unwrap();
+        opened.adopt_descriptors(stored.clone()).unwrap();
         let status = opened.status();
         let missing = status.disks.iter().find(|disk| disk.disk_id == 1).unwrap();
-        assert_eq!((missing.state, missing.present), (DiskState::Faulted, false));
+        assert_eq!((missing.state, missing.device.as_ref()), (DiskState::Faulted, None));
         assert_eq!(missing.capacity_bytes, 32 * 1024 * 1024);
-        assert_eq!(status.faulted_disks, [1]);
-        assert_eq!(opened.pick_disk(StorageTier::Cold, BucketKind::Data), None, "placement skips it");
-        std::fs::rename(tmp.path().join("disk0.img"), tmp.path().join("gone.img")).unwrap();
-        assert!(matches!(PoolManager::open(cfg), Err(PoolError::JournalDiskMissing(0))));
+        assert_eq!(opened.pick_disk(StorageTier::Cold, BucketKind::Data), None);
+
+        let mut whole = PoolManager::open(&devices(&setup), false).unwrap();
+        let mut partial = stored.clone();
+        let mut only_journal = DiskDescriptorSet::default();
+        only_journal.insert(0, partial.get_mut(0).unwrap().clone());
+        assert!(matches!(whole.adopt_descriptors(only_journal), Err(PoolError::UndescribedDevice { .. })));
+        let mut renamed = stored;
+        renamed.get_mut(1).unwrap().disk_uuid = [9; 16];
+        assert!(matches!(whole.adopt_descriptors(renamed), Err(PoolError::ForeignDevice { .. })));
     }
 
     #[test]
-    fn add_disk_describes_it() {
+    fn added_disks_take_the_next_id_and_removed_ones_go_draining() {
         let tmp = TempDir::new().unwrap();
         let mut mgr = PoolManager::create(small_pool(&tmp)).unwrap();
-        mgr.add_disk(entry(2, tmp.path().join("disk2.img"), StorageTier::Warm, MediaType::SdEmmc, 16 * 1024 * 1024)).unwrap();
-        assert_eq!(mgr.status().disk_count, 3);
-        let added = mgr.descriptors().get(2).unwrap();
-        assert_eq!((added.media_type, added.bucket_count), (MediaType::SdEmmc, 16));
-        assert!(mgr.disk_superblock(2).is_some());
-        assert!(matches!(
-            mgr.add_disk(entry(2, tmp.path().join("again.img"), StorageTier::Warm, MediaType::Ssd, 16 << 20)),
-            Err(PoolError::DuplicateDiskId(2))
-        ));
-    }
-
-    #[test]
-    fn remove_disk_marks_draining_and_placement_skips_it() {
-        let tmp = TempDir::new().unwrap();
-        let mut mgr = PoolManager::create(small_pool(&tmp)).unwrap();
+        let added = mgr.add_disk(disk(&tmp, "disk2.img", StorageTier::Warm, MediaType::SdEmmc)).unwrap();
+        assert_eq!(added, 2);
+        assert_eq!(mgr.descriptors().get(2).unwrap().media_type, MediaType::SdEmmc);
         mgr.remove_disk(0).unwrap();
-        assert_eq!(state_of(&mgr.status(), 0), DiskState::Draining);
+        assert_eq!(mgr.status().disks[0].state, DiskState::Draining);
         assert_eq!(mgr.pick_disk(StorageTier::Hot, BucketKind::Data), None);
         assert!(matches!(mgr.remove_disk(99), Err(PoolError::DiskNotFound(99))));
     }
 
     #[test]
-    fn pick_disk_respects_tier() {
+    fn pick_disk_respects_tier_and_status_breaks_down_by_tier() {
         let tmp = TempDir::new().unwrap();
         let mgr = PoolManager::create(small_pool(&tmp)).unwrap();
         assert_eq!(mgr.pick_disk(StorageTier::Hot, BucketKind::Data), Some(0));
         assert_eq!(mgr.pick_disk(StorageTier::Cold, BucketKind::Data), Some(1));
         assert_eq!(mgr.pick_disk(StorageTier::Warm, BucketKind::Data), None);
+        let status = mgr.status();
+        assert_eq!(status.by_tier[&StorageTier::Hot].disk_count, 1);
+        assert_eq!(status.by_tier[&StorageTier::Cold].disk_count, 1);
     }
 
     #[test]
-    fn placement_rule_round_trip() {
+    fn a_pool_inside_the_second_partition_of_an_image_opens_from_the_image_and_partition() {
         let tmp = TempDir::new().unwrap();
-        let mut mgr = PoolManager::create(small_pool(&tmp)).unwrap();
-        let rule = PlacementRule::Pin {
-            query: mimisbrunnr_types::Query::has_tag(mimisbrunnr_types::TagId::new(7)),
-            tier: StorageTier::Hot,
+        let image = tmp.path().join("disk.img");
+        // 128 MiB image: partition 1 is 1 MiB, partition 2 the 64 MiB after it.
+        crate::device::tests::gpt_image(&image, 262_144, &[(2048, 4095), (4096, 135_167)]);
+        let device: DeviceSpec = format!("{}#2", image.display()).parse().unwrap();
+        let setup = PoolSetup {
+            node_id: 3,
+            disks: vec![DiskSetup { device: device.clone(), media_type: MediaType::Ssd, tier: StorageTier::Hot, capacity_bytes: None }],
         };
-        assert_eq!(mgr.add_placement_rule(rule.clone()), 1);
-        assert_eq!(mgr.placement_rules().iter().collect::<Vec<_>>(), vec![(1, &rule)]);
-    }
-
-    #[test]
-    fn status_tier_breakdown() {
-        let tmp = TempDir::new().unwrap();
-        let s = PoolManager::create(small_pool(&tmp)).unwrap().status();
-        assert_eq!(s.by_tier[&StorageTier::Hot].disk_count, 1);
-        assert_eq!(s.by_tier[&StorageTier::Cold].disk_count, 1);
-    }
-
-    #[test]
-    fn open_with_wrong_node_id_errors() {
-        let tmp = TempDir::new().unwrap();
-        let cfg = small_pool(&tmp);
-        let _mgr = PoolManager::create(cfg.clone()).unwrap();
-        let mut bad = cfg;
-        bad.node_id = 99;
-        assert!(matches!(PoolManager::open(bad), Err(PoolError::NodeIdMismatch { .. })));
-    }
-
-    #[test]
-    fn save_config_persists_post_add_disk() {
-        let tmp = TempDir::new().unwrap();
-        let mut mgr = PoolManager::create(small_pool(&tmp)).unwrap();
-        mgr.add_disk(entry(2, tmp.path().join("dynamic.img"), StorageTier::Warm, MediaType::Ssd, 16 * 1024 * 1024)).unwrap();
-        let toml_path = tmp.path().join("pool.toml");
-        mgr.save_config(&toml_path).unwrap();
-        let reloaded = PoolConfig::load_toml(&toml_path).unwrap();
-        assert_eq!(reloaded.disks.len(), 3);
-        assert!(reloaded.disks.iter().any(|d| d.id == 2));
-    }
-
-    #[test]
-    fn a_stored_descriptor_naming_another_device_is_refused() {
-        let tmp = TempDir::new().unwrap();
-        let cfg = small_pool(&tmp);
-        let created = PoolManager::create(cfg.clone()).unwrap();
-        let mut stored = created.descriptors().clone();
-        stored.get_mut(1).unwrap().disk_uuid = [9; 16];
-        drop(created);
-        let mut opened = PoolManager::open(cfg).unwrap();
-        assert!(matches!(opened.adopt_descriptors(stored), Err(PoolError::ForeignDisk(1))));
+        drop(PoolManager::create(setup).unwrap());
+        let opened = PoolManager::open(&[device], false).unwrap();
+        assert_eq!(opened.node_id(), 3);
+        assert_eq!(opened.runtime(0).unwrap().device.capacity(), 64 * 1024 * 1024);
     }
 }

@@ -35,9 +35,10 @@ keys and collection flavours (grouping, ordered, …), install an ontology modul
 via `mimir ontology install <module.toml>` first."
 )]
 struct Cli {
-    /// Path to `pool.toml` (or a directory containing one).
-    #[arg(long, default_value = "pool.toml", global = true)]
-    pool: PathBuf,
+    /// One of the pool's devices, once per device in any order: a path, `<path>#<n>` for a
+    /// partition, or `<path>@<offset>[+<length>]` for a byte range (sizes in bytes, K, M or G).
+    #[arg(long = "device", global = true)]
+    devices: Vec<mimisbrunnr::pool::DeviceSpec>,
 
     /// Bump log level. Repeat for trace.
     #[arg(short, long, global = true, action = clap::ArgAction::Count)]
@@ -264,14 +265,6 @@ fn init_logging(verbose: u8) {
         .try_init();
 }
 
-fn resolve_pool_toml(p: &std::path::Path) -> PathBuf {
-    if p.is_dir() {
-        p.join("pool.toml")
-    } else {
-        p.to_path_buf()
-    }
-}
-
 /// The module-source commands, which touch no pool: run, or hand the command back.
 fn run_host<W: Write>(out: &mut W, cmd: Commands) -> Result<Option<Commands>, CommandError> {
     use mimir::module_source;
@@ -291,8 +284,7 @@ fn run_host<W: Write>(out: &mut W, cmd: Commands) -> Result<Option<Commands>, Co
 fn dispatch(cli: Cli) -> Result<(), CommandError> {
     let Some(command) = run_host(&mut io::stdout().lock(), cli.command)? else { return Ok(()) };
     let cli = Cli { command, ..cli };
-    let pool_toml = resolve_pool_toml(&cli.pool);
-    let mut engine = DiskEngine::open(&pool_toml).map_err(CommandError::Engine)?;
+    let mut engine = DiskEngine::open(&cli.devices).map_err(CommandError::Engine)?;
     let mut stdout = io::stdout().lock();
 
     let mutated = run(&mut engine, &mut stdout, cli.command)?;

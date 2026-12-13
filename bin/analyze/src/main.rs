@@ -11,10 +11,7 @@
 //! The GUI is read-only and does not poll for changes — it shows a static
 //! snapshot taken at startup.
 
-use std::{
-    collections::BTreeMap,
-    path::{Path, PathBuf},
-};
+use std::collections::BTreeMap;
 
 use clap::Parser;
 use eframe::egui;
@@ -23,7 +20,7 @@ use mimisbrunnr::{
     engine::{DiskEngine, EngineError, OpKind, OpLogEntry},
     meta::ObjectRecord,
     ontology::TagSemantics,
-    pool::{PoolConfig, PoolStatus},
+    pool::{DeviceSpec, PoolStatus},
     storage::{BlockDevice, RootList, Superblock, region::Region},
     types::{
         Assertion, CompressionState, DiskId, MediaType, ObjectId, ObjectState, StorageTier, TagId,
@@ -42,9 +39,10 @@ use mimisbrunnr::{
     about = "Read-only visual inspector for a Mímisbrunnr pool"
 )]
 struct Cli {
-    /// Path to pool.toml.
-    #[arg(long)]
-    pool: PathBuf,
+    /// One of the pool's devices, once per device in any order: a path, `<path>#<n>` or
+    /// `<path>@<offset>[+<length>]`.
+    #[arg(long = "device", required = true)]
+    devices: Vec<DeviceSpec>,
 
     /// Print a plain-text dump and exit (no GUI). Useful for CI.
     #[arg(long, conflicts_with = "json")]
@@ -64,8 +62,8 @@ struct Cli {
 /// Captured *once* by [`build_snapshot`]; the GUI never re-reads the disk.
 #[derive(Debug, Clone)]
 pub struct PoolSnapshot {
-    /// `pool.toml` configuration as supplied to the engine.
-    pub pool_config: PoolConfig,
+    /// The disk holding the journal and the trees.
+    pub journal_disk: DiskId,
     /// Live `PoolManager` capacity / health view at snapshot time.
     pub pool_status: PoolStatus,
     /// Engine-level node id.
@@ -123,7 +121,8 @@ pub struct RegionFill {
 #[derive(Debug, Clone)]
 pub struct DiskSummary {
     pub disk_id: DiskId,
-    pub path: PathBuf,
+    /// The device as named this time, or "(device missing)".
+    pub device: String,
     pub media_type: MediaType,
     pub tier: StorageTier,
     pub capacity_bytes: u64,
@@ -236,11 +235,11 @@ pub struct OpLogEntryView {
 /// Reads the primary device's superblock + journal straight from disk (read
 /// path only) and walks the in-memory engine mirrors for the rest.
 pub fn build_snapshot(engine: &DiskEngine) -> Result<PoolSnapshot, EngineError> {
-    let pool_config = engine.config.clone();
+    let journal_disk = engine.pool.journal_disk();
     let pool_status = engine.pool.status();
     let node_id = engine.engine.node_id;
 
-    let disks = collect_disks(engine, &pool_config);
+    let disks = collect_disks(engine);
     let tags = collect_tags(engine)?;
     let objects = collect_objects(engine)?;
     let oplog = collect_oplog(&engine.engine.oplog);
@@ -259,7 +258,7 @@ pub fn build_snapshot(engine: &DiskEngine) -> Result<PoolSnapshot, EngineError> 
     let total_tags = engine.engine.terms.tag_count()?;
 
     Ok(PoolSnapshot {
-        pool_config,
+        journal_disk,
         pool_status,
         node_id,
         disks,
@@ -329,32 +328,33 @@ fn tree_line(tree: &TreeView) -> String {
     )
 }
 
-fn collect_disks(engine: &DiskEngine, cfg: &PoolConfig) -> Vec<DiskSummary> {
-    let primary_id = cfg.primary().map(|d| d.id);
-    let mut out = Vec::with_capacity(cfg.disks.len());
-    for entry in &cfg.disks {
-        let status = engine.pool.status();
-        let disk_status = status.disks.iter().find(|disk| disk.disk_id == entry.id);
-        let used = disk_status.map_or(0, |disk| disk.used_bytes);
-        let state = disk_status.map_or_else(|| "Unknown".to_string(), |disk| format!("{:?}", disk.state));
-        let (sb, root) = if Some(entry.id) == primary_id {
-            (Some(superblock_view(&engine.superblock)), Some(root_list_view(engine.committed_root())))
-        } else {
-            (engine.pool.disk_superblock(entry.id).map(superblock_view), None)
-        };
-        out.push(DiskSummary {
-            disk_id: entry.id,
-            path: entry.path.clone(),
-            media_type: disk_status.map_or(entry.media_type, |disk| disk.media_type),
-            tier: disk_status.map_or(entry.tier, |disk| disk.tier),
-            capacity_bytes: entry.capacity_bytes,
-            used_bytes: used,
-            state,
-            superblock: sb,
-            root_list: root,
-        });
-    }
-    out
+/// Every disk the descriptors name, present or not.
+fn collect_disks(engine: &DiskEngine) -> Vec<DiskSummary> {
+    let journal_disk = engine.pool.journal_disk();
+    engine
+        .pool
+        .status()
+        .disks
+        .into_iter()
+        .map(|disk| {
+            let (superblock, root_list) = if disk.disk_id == journal_disk {
+                (Some(superblock_view(&engine.superblock)), Some(root_list_view(engine.committed_root())))
+            } else {
+                (engine.pool.disk_superblock(disk.disk_id).map(superblock_view), None)
+            };
+            DiskSummary {
+                disk_id: disk.disk_id,
+                device: disk.device.as_ref().map_or_else(|| "(device missing)".to_string(), ToString::to_string),
+                media_type: disk.media_type,
+                tier: disk.tier,
+                capacity_bytes: disk.capacity_bytes,
+                used_bytes: disk.used_bytes,
+                state: format!("{:?}", disk.state),
+                superblock,
+                root_list,
+            }
+        })
+        .collect()
 }
 
 fn superblock_view(sb: &Superblock) -> SuperblockView {
@@ -660,7 +660,7 @@ pub fn render_dump(snap: &PoolSnapshot) -> String {
         out.push_str(&format!(
             "  disk{:<3} {:<24}  {:?} {} {} (used {}, state {})\n",
             d.disk_id,
-            d.path.display(),
+            d.device,
             d.media_type,
             d.tier.name(),
             format_bytes(d.capacity_bytes),
@@ -908,7 +908,7 @@ impl AnalyzerApp {
                     d.disk_id,
                     d.media_type,
                     d.tier.name(),
-                    d.path.display(),
+                    d.device,
                     format_bytes(d.used_bytes),
                     format_bytes(d.capacity_bytes),
                     d.state,
@@ -954,7 +954,7 @@ impl AnalyzerApp {
         let idx = self.selected_disk.min(self.snap.disks.len() - 1);
         let d = &self.snap.disks[idx];
         egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.heading(format!("disk{} ({})", d.disk_id, d.path.display()));
+            ui.heading(format!("disk{} ({})", d.disk_id, d.device));
             ui.label(format!(
                 "media={:?} tier={} capacity={} used={} state={}",
                 d.media_type,
@@ -1000,7 +1000,7 @@ impl AnalyzerApp {
                 }
             }
 
-            if self.snap.pool_config.primary().map(|primary| primary.id) == Some(d.disk_id) {
+            if self.snap.journal_disk == d.disk_id {
                 ui.add_space(8.0);
                 ui.strong("Trees at their buckets");
                 for tree in &self.snap.trees {
@@ -1259,9 +1259,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     env_logger::init();
     let cli = Cli::parse();
 
-    let engine = open_pool_read_only(&cli.pool)?;
+    let engine = DiskEngine::open_read_only(&cli.devices)?;
     let snap = build_snapshot(&engine)?;
-    let pool_path = cli.pool.display().to_string();
+    let pool_path = cli.devices.iter().map(ToString::to_string).collect::<Vec<_>>().join(" ");
 
     if cli.dump {
         print!("{}", render_dump(&snap));
@@ -1287,13 +1287,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Open a pool read-only via [`DiskEngine::open_read_only`]. The primary
-/// device, the journal, and every mutation method on `DiskEngine` all reject
-/// writes — the analyze tool itself never tries.
-fn open_pool_read_only(config_path: &Path) -> Result<DiskEngine, Box<dyn std::error::Error>> {
-    Ok(DiskEngine::open_read_only(config_path)?)
-}
-
 // Silence unused-import warning when `OBJECT_RECORD_SIZE` constant is added
 // to the imports later. Keeps `meta::ObjectRecord` referenced explicitly.
 #[allow(dead_code)]
@@ -1308,23 +1301,25 @@ fn _record_size_proof() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mimisbrunnr::{engine::Durability, pool::DiskConfigEntry};
+    use mimisbrunnr::{
+        engine::Durability,
+        pool::{DiskSetup, PoolSetup},
+    };
     use tempfile::TempDir;
 
-    fn fresh_pool(tmp: &TempDir) -> (PathBuf, DiskEngine) {
-        let toml_path = tmp.path().join("pool.toml");
-        let cfg = PoolConfig {
+    fn fresh_pool(tmp: &TempDir) -> (Vec<DeviceSpec>, DiskEngine) {
+        let device = DeviceSpec::whole(tmp.path().join("disk0.img"));
+        let setup = PoolSetup {
             node_id: 1,
-            disks: vec![DiskConfigEntry {
-                id: 1,
-                path: tmp.path().join("disk0.img"),
+            disks: vec![DiskSetup {
+                device: device.clone(),
                 media_type: MediaType::Ssd,
                 tier: StorageTier::Hot,
-                capacity_bytes: 64 * 1024 * 1024,
+                capacity_bytes: Some(64 * 1024 * 1024),
             }],
         };
-        let engine = DiskEngine::create(cfg, toml_path.clone()).expect("create pool");
-        (toml_path, engine)
+        let engine = DiskEngine::create(setup).expect("create pool");
+        (vec![device], engine)
     }
 
     #[test]

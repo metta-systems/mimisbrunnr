@@ -10,10 +10,8 @@ mimisbrunnr-storage = { workspace = true }
 mimisbrunnr-types = { workspace = true }
 bytemuck = { workspace = true }
 log = { workspace = true }
-serde = { workspace = true }
 static_assertions = { workspace = true }
 thiserror = { workspace = true }
-toml = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

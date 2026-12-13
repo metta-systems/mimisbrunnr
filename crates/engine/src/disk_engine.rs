@@ -55,11 +55,7 @@
 //! that the legacy blob can be retired entirely modulo the few scalars,
 //! which can move to the superblock.
 
-use std::{
-    collections::HashMap,
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{collections::HashMap, sync::Arc};
 
 use ciborium::{de::from_reader, ser::into_writer};
 use log::trace;
@@ -211,8 +207,8 @@ fn find_committed_root(entries: &[WalEntry]) -> Result<RootList, EngineError> {
 use mimisbrunnr_cache::BlockCache;
 use mimisbrunnr_ontology::{CompiledModule, InstallResult, OntologyModule, OntologyState, ScrubPolicy};
 use mimisbrunnr_pool::{
-    DiskConfigEntry, DiskDescriptorSet, INDEX_AREA_LENGTH, INDEX_AREA_OFFSET, PlacementRuleSet, PoolConfig, PoolManager,
-    PoolState, PoolStatus,
+    DeviceSpec, DiskDescriptorSet, DiskSetup, INDEX_AREA_LENGTH, INDEX_AREA_OFFSET, PlacementRuleSet, PoolManager,
+    PoolSetup, PoolState, PoolStatus,
 };
 use mimisbrunnr_storage::{
     BLOCK_SIZE, BlockDevice, BlockRef, BtreeKind, BucketAllocTable, BucketAllocator, BucketKind, CheckpointHint,
@@ -277,8 +273,6 @@ pub struct DiskEngine {
     pub primary_device: Arc<PrimaryDevice>,
     pub superblock: Superblock,
     pub wal: Wal,
-    pub config: PoolConfig,
-    pub config_path: PathBuf,
     /// `true` when constructed via [`DiskEngine::open_read_only`]. Every
     /// mutation method (`create_object`, `add_tag`, `checkpoint`, …) returns
     /// [`EngineError::ReadOnly`] in this mode.
@@ -321,21 +315,16 @@ impl DiskEngine {
     // Construction.
     // -------------------------------------------------------------------
 
-    /// Format a new pool, initialise the engine on top of it, and install the core ontology.
-    pub fn create(config: PoolConfig, config_path: PathBuf) -> Result<Self, EngineError> {
-        trace!("DiskEngine::create config_path={}", config_path.display());
+    /// Format a new pool on `setup`'s devices, initialise the engine on top of it, install the
+    /// core ontology and commit it all with a checkpoint, so the disk descriptors are stored.
+    pub fn create(setup: PoolSetup) -> Result<Self, EngineError> {
+        trace!("DiskEngine::create {} disk(s)", setup.disks.len());
+        let node_id = setup.node_id;
         // 1. Create + format every disk in the pool.
-        let pool = PoolManager::create(config.clone())?;
-        // 2. Open primary disk's runtime view.
-        let primary_id = config
-            .primary()
-            .ok_or(EngineError::Pool(mimisbrunnr_pool::PoolError::EmptyPool))?
-            .id;
+        let pool = PoolManager::create(setup)?;
+        // 2. The journal disk's runtime view.
         let primary_dev = cached(
-            pool.runtime(primary_id)
-                .ok_or(EngineError::Pool(mimisbrunnr_pool::PoolError::DiskNotFound(primary_id)))?
-                .device
-                .clone(),
+            pool.runtime(pool.journal_disk()).ok_or(EngineError::Pool(mimisbrunnr_pool::PoolError::JournalDiskMissing))?.device.clone(),
         );
 
         // 3. Read the superblock written by `PoolManager::create`.
@@ -348,14 +337,11 @@ impl DiskEngine {
         )?;
 
         // 5. Build empty engine.
-        let engine = Engine::new(config.node_id);
+        let engine = Engine::new(node_id);
 
         // 6. The root list is empty until a checkpoint names each tree written (ENGINE-DESIGN
         //    §1.2); the superblock's hint names no checkpoint, so mount recovers the journal.
         let root = RootList::new(METADATA_REPLICAS)?;
-
-        // 7. Persist the pool config to TOML.
-        config.save_toml(&config_path)?;
 
         let mut disk_engine = Self {
             engine,
@@ -364,8 +350,6 @@ impl DiskEngine {
             primary_device: primary_dev,
             superblock,
             wal,
-            config,
-            config_path,
             read_only: false,
             pressure_hook: None,
             flushed_bytes_since_checkpoint: 0,
@@ -377,32 +361,39 @@ impl DiskEngine {
         };
         // 8. Every pool starts with the core ontology (ONTOLOGY-DESIGN "Modules").
         disk_engine.install_compiled_module(mimisbrunnr_ontology::core_module()?, CORE_INSTALLER, Durability::Sync)?;
+        // 9. The disk descriptors and pool state are stored only by a checkpoint.
+        disk_engine.checkpoint()?;
         Ok(disk_engine)
     }
 
-    /// Open an existing pool, replay the WAL, restore index state.
-    pub fn open(config_path: &Path) -> Result<Self, EngineError> {
-        trace!("DiskEngine::open config_path={}", config_path.display());
-        let config = PoolConfig::load_toml(config_path)?;
-        let pool = PoolManager::open(config.clone())?;
-        let primary_id = config
-            .primary()
-            .ok_or(EngineError::Pool(mimisbrunnr_pool::PoolError::EmptyPool))?
-            .id;
+    /// Open the pool `devices` make up (in any order), replay the journal, restore index state.
+    pub fn open(devices: &[DeviceSpec]) -> Result<Self, EngineError> {
+        Self::open_devices(devices, false)
+    }
+
+    /// Open the pool for **read-only** inspection: its devices and journal read-only, the
+    /// journal replayed only against the in-memory engine, and every mutation method returning
+    /// [`EngineError::ReadOnly`].
+    pub fn open_read_only(devices: &[DeviceSpec]) -> Result<Self, EngineError> {
+        Self::open_devices(devices, true)
+    }
+
+    fn open_devices(devices: &[DeviceSpec], read_only: bool) -> Result<Self, EngineError> {
+        trace!("DiskEngine::open {} device(s) read_only={read_only}", devices.len());
+        let pool = PoolManager::open(devices, read_only)?;
         let primary_dev = cached(
-            pool.runtime(primary_id)
-                .ok_or(EngineError::Pool(mimisbrunnr_pool::PoolError::DiskNotFound(primary_id)))?
-                .device
-                .clone(),
+            pool.runtime(pool.journal_disk()).ok_or(EngineError::Pool(mimisbrunnr_pool::PoolError::JournalDiskMissing))?.device.clone(),
         );
 
         let superblock = Superblock::open(primary_dev.as_ref())?;
-        let (mut wal, entries, jsets_read_at_mount) = mount_journal(primary_dev.as_ref(), &superblock, false)?;
+        let (mut wal, entries, jsets_read_at_mount) = mount_journal(primary_dev.as_ref(), &superblock, read_only)?;
         let root = find_committed_root(&entries)?;
-        // Later jsets name it as the oldest replay needs, though the journal's last ones may not.
-        wal.checkpoint(root.lsn)?;
+        if !read_only {
+            // Later jsets name it as the oldest replay needs, though the journal's last ones may not.
+            wal.checkpoint(root.lsn)?;
+        }
 
-        let mut engine = Engine::new(config.node_id);
+        let mut engine = Engine::new(pool.node_id());
 
         // 1a. The trees the committed root names.
         load_all_regions(&mut engine, &primary_dev, primary_addressing(&superblock), &root)?;
@@ -422,9 +413,7 @@ impl DiskEngine {
             primary_device: primary_dev,
             superblock,
             wal,
-            config,
-            config_path: config_path.to_path_buf(),
-            read_only: false,
+            read_only,
             pressure_hook: None,
             flushed_bytes_since_checkpoint: 0,
             write_points: WritePoints::new(),
@@ -434,91 +423,7 @@ impl DiskEngine {
             jsets_read_at_mount,
         };
 
-        // 2. Replay WAL entries past the last applied LSN.
-        de.load_pool_state()?;
-        de.replay_wal(entries)?;
-        de.load_placement_rules()?;
-        Ok(de)
-    }
-
-    /// Open the pool for **read-only** inspection.
-    ///
-    /// The primary device is opened via
-    /// [`FileBlockDevice::open_read_only`] and the journal via
-    /// [`Wal::open_read_only`], so any stray write attempts fail at the device
-    /// or WAL layer with the corresponding `ReadOnly` error.
-    ///
-    /// Compared to [`DiskEngine::open`], this constructor:
-    ///
-    /// - never writes back to the index zone (no `save_index_state`);
-    /// - never persists `pool.toml`;
-    /// - replays the WAL **only against the in-memory engine** — that replay
-    ///   doesn't touch the disk, so a read-only WAL is fine. WAL entries that
-    ///   would otherwise still be present after the in-memory replay remain
-    ///   on disk; we don't trim them;
-    /// - sets `read_only = true`, so every mutation method returns
-    ///   [`EngineError::ReadOnly`].
-    pub fn open_read_only(config_path: &Path) -> Result<Self, EngineError> {
-        trace!(
-            "DiskEngine::open_read_only config_path={}",
-            config_path.display()
-        );
-        let config = PoolConfig::load_toml(config_path)?;
-        // The PoolManager uses RW devices internally — use it for reads of
-        // the pool state root, but build our own read-only primary device for
-        // the engine-side WAL/superblock/index work.
-        let pool = PoolManager::open(config.clone())?;
-        let primary_id = config
-            .primary()
-            .ok_or(EngineError::Pool(mimisbrunnr_pool::PoolError::EmptyPool))?
-            .id;
-        let primary_entry = config
-            .disks
-            .iter()
-            .find(|d| d.id == primary_id)
-            .ok_or(EngineError::Pool(
-                mimisbrunnr_pool::PoolError::DiskNotFound(primary_id),
-            ))?;
-        let primary_dev = cached(Arc::new(FileBlockDevice::open_read_only(&primary_entry.path)?));
-
-        let superblock = Superblock::open(primary_dev.as_ref())?;
-        let (wal, entries, jsets_read_at_mount) = mount_journal(primary_dev.as_ref(), &superblock, true)?;
-        let root = find_committed_root(&entries)?;
-
-        let mut engine = Engine::new(config.node_id);
-
-        // The trees the committed root names.
-        load_all_regions(&mut engine, &primary_dev, primary_addressing(&superblock), &root)?;
-
-        // Restore everything else from the legacy CBOR blob (if any).
-        let index_blob = read_index_blob(primary_dev.as_ref())?;
-        let mut blobs: HashMap<u64, Vec<u8>> = HashMap::new();
-        if let Some(blob) = index_blob {
-            blobs = blob.blobs.clone();
-            apply_index_blob(&mut engine, blob);
-        }
-
-        let mut de = Self {
-            engine,
-            blobs,
-            pool,
-            primary_device: primary_dev,
-            superblock,
-            wal,
-            config,
-            config_path: config_path.to_path_buf(),
-            read_only: true,
-            pressure_hook: None,
-            flushed_bytes_since_checkpoint: 0,
-            write_points: WritePoints::new(),
-            placed: BTreeMap::new(),
-            hint: superblock.checkpoint_hint,
-            root,
-            jsets_read_at_mount,
-        };
-
-        // Replay WAL entries past last_applied_lsn — purely in-memory; the
-        // WAL is read-only so no on-disk side effects occur.
+        // 2. Replay journal entries past the committed root, in memory alone when read-only.
         de.load_pool_state()?;
         de.replay_wal(entries)?;
         de.load_placement_rules()?;
@@ -931,17 +836,12 @@ impl DiskEngine {
     // Disk lifecycle proxies.
     // -------------------------------------------------------------------
 
-    pub fn add_disk(&mut self, entry: DiskConfigEntry) -> Result<DiskId, EngineError> {
+    /// Add a disk on `disk.device`, committed by a checkpoint; returns its disk id.
+    pub fn add_disk(&mut self, disk: DiskSetup) -> Result<DiskId, EngineError> {
         if self.read_only {
             return Err(EngineError::ReadOnly);
         }
-        let id = self.pool.add_disk(entry)?;
-        // The pool wrote its state around the cache.
-        self.primary_device.clear();
-        // Keep the in-engine `config` mirror in sync, then let the pool
-        // manager persist its authoritative copy.
-        self.config = self.pool.config().clone();
-        self.pool.save_config(&self.config_path)?;
+        let id = self.pool.add_disk(disk)?;
         // The new descriptor commits with a checkpoint (POOL-DESIGN§1.2).
         self.checkpoint()?;
         Ok(id)

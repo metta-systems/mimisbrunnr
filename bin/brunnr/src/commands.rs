@@ -5,10 +5,10 @@
 //! against `tempfile::TempDir`) can call them directly without spawning a
 //! subprocess.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use mimisbrunnr_engine::{DiskEngine, EngineStatus};
-use mimisbrunnr_pool::{DiskConfigEntry, PoolConfig};
+use mimisbrunnr_pool::{DevicePart, DeviceSpec, DiskSetup, PoolSetup};
 use mimisbrunnr_types::{ChunkParams, ChunkingAlgo, DiskId, DiskState, MediaType, NodeId, StorageTier};
 
 /// Application-level error type for the CLI. Library errors flow in via
@@ -52,10 +52,11 @@ pub enum BrunnrError {
 // Disk-spec parsing.
 // ----------------------------------------------------------------------
 
-/// Parsed `<path>[:key=value]...` specification.
+/// Parsed `<device>[:key=value]...` specification; the device is a path, `<path>#<n>` or
+/// `<path>@<offset>[+<length>]` ([`DeviceSpec`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiskSpec {
-    pub path: PathBuf,
+    pub device: DeviceSpec,
     pub tier: StorageTier,
     pub media: MediaType,
     /// `None` means "use existing file size" (capacity = auto).
@@ -113,26 +114,23 @@ impl DiskSpec {
             }
         }
 
-        Ok(Self {
-            path: PathBuf::from(path),
-            tier,
-            media,
-            capacity,
-        })
+        let device = path.parse().map_err(|error: mimisbrunnr_pool::PoolError| BrunnrError::InvalidDiskSpec {
+            spec: spec.to_string(),
+            reason: error.to_string(),
+        })?;
+        Ok(Self { device, tier, media, capacity })
     }
 
-    /// Resolve the capacity, consulting the filesystem when the spec said
-    /// `capacity=auto`. Returns an error if the file does not exist and the
-    /// spec did not provide an explicit byte count.
-    pub fn resolved_capacity(&self) -> Result<u64, BrunnrError> {
-        if let Some(c) = self.capacity {
-            return Ok(c);
+    /// What the disk is set up with: a whole file that does not exist yet is created at
+    /// `capacity`, or 256 MiB under `capacity=auto`; any other device keeps its size.
+    pub fn setup(&self) -> DiskSetup {
+        let creates_file = self.device.part == DevicePart::Whole && !self.device.exists();
+        DiskSetup {
+            device: self.device.clone(),
+            media_type: self.media,
+            tier: self.tier,
+            capacity_bytes: self.capacity.or(creates_file.then_some(DEFAULT_NEW_DISK_BYTES)),
         }
-        let meta = std::fs::metadata(&self.path).map_err(|e| BrunnrError::InvalidDiskSpec {
-            spec: self.path.display().to_string(),
-            reason: format!("capacity=auto requires the file to exist: {e}"),
-        })?;
-        Ok(meta.len())
     }
 }
 
@@ -225,14 +223,13 @@ pub fn chunking_spec(params: &ChunkParams) -> String {
 
 /// `brunnr create` with the pool's default chunking left at the format default.
 #[cfg(test)]
-pub fn cmd_create(config_path: &Path, disk_specs: &[String], node_id: NodeId) -> Result<(), BrunnrError> {
-    cmd_create_with_chunking(config_path, disk_specs, node_id, None, None)
+pub fn cmd_create(disk_specs: &[String], node_id: NodeId) -> Result<(), BrunnrError> {
+    cmd_create_with_chunking(disk_specs, node_id, None, None)
 }
 
 /// `brunnr create`, its default `chunking` spec and `threshold` size given, or left at the
 /// format defaults (no chunking, threshold 0) when `None`.
 pub fn cmd_create_with_chunking(
-    config_path: &Path,
     disk_specs: &[String],
     node_id: NodeId,
     chunking: Option<&str>,
@@ -247,61 +244,26 @@ pub fn cmd_create_with_chunking(
             })
         })
         .transpose()?;
-    let mut entries: Vec<DiskConfigEntry> = Vec::with_capacity(disk_specs.len());
-    for (i, raw) in disk_specs.iter().enumerate() {
-        let spec = DiskSpec::parse(raw)?;
-        // capacity=auto: when the file does not yet exist we default to a
-        // generous 256 MiB so `brunnr create /tmp/disk0.img` Just Works on a
-        // fresh system. If the caller explicitly typed `capacity=auto` for a
-        // missing file, surface that as an error via `resolved_capacity`.
-        let capacity = match spec.capacity {
-            Some(c) => c,
-            None => {
-                if spec.path.exists() {
-                    spec.resolved_capacity()?
-                } else {
-                    DEFAULT_NEW_DISK_BYTES
-                }
-            }
-        };
-        entries.push(DiskConfigEntry {
-            id: i as DiskId,
-            path: absolute_path(&spec.path),
-            media_type: spec.media,
-            tier: spec.tier,
-            capacity_bytes: capacity,
-        });
-    }
-
-    let config = PoolConfig {
-        node_id,
-        disks: entries,
-    };
-
-    let mut de = DiskEngine::create(config.clone(), config_path.to_path_buf())?;
+    let disks = disk_specs.iter().map(|raw| DiskSpec::parse(raw).map(|spec| spec.setup())).collect::<Result<Vec<_>, _>>()?;
+    let mut de = DiskEngine::create(PoolSetup { node_id, disks })?;
     if chunking.is_some() || threshold.is_some() {
         let params = chunking.unwrap_or(de.engine.default_chunking);
         de.set_default_chunking(params, threshold.unwrap_or(de.engine.default_chunking_threshold))?;
         println!("Default chunking: {} (threshold {} bytes).", chunking_spec(&params), de.engine.default_chunking_threshold);
     }
-    let assigned = de.config.disks.clone();
+    let status = de.status()?.pool;
     de.close()?;
 
-    println!(
-        "Pool created at {} (node_id={node_id}, {} disk(s)).",
-        config_path.display(),
-        assigned.len()
-    );
-    for d in &assigned {
+    println!("Pool created (node_id={node_id}, {} disk(s)).", status.disks.len());
+    for disk in &status.disks {
+        let device = disk.device.as_ref().map_or_else(String::new, ToString::to_string);
         println!(
-            "  disk {} → {} ({} bytes, tier={tier:?}, media={media:?})",
-            d.id,
-            d.path.display(),
-            d.capacity_bytes,
-            tier = d.tier,
-            media = d.media_type,
+            "  disk {} → {device} ({} bytes, tier={:?}, media={:?})",
+            disk.disk_id, disk.capacity_bytes, disk.tier, disk.media_type,
         );
     }
+    let arguments: Vec<String> = status.disks.iter().filter_map(|disk| disk.device.as_ref()).map(|device| format!("--device {device}")).collect();
+    println!("Open it with: {}", arguments.join(" "));
     Ok(())
 }
 
@@ -313,8 +275,8 @@ const DEFAULT_NEW_DISK_BYTES: u64 = 256 * 1024 * 1024;
 // `brunnr status`
 // ----------------------------------------------------------------------
 
-pub fn cmd_status(config_path: &Path) -> Result<(), BrunnrError> {
-    let de = DiskEngine::open(config_path)?;
+pub fn cmd_status(devices: &[DeviceSpec]) -> Result<(), BrunnrError> {
+    let de = DiskEngine::open_read_only(devices)?;
     print_status(&de.status()?);
     println!();
     println!("{}", default_chunking_line(&de));
@@ -371,7 +333,7 @@ fn print_status(s: &EngineStatus) {
             disk.tier.name(),
             disk.capacity_bytes,
             disk.used_bytes,
-            if disk.present { "" } else { "  (device missing)" }
+            disk.device.as_ref().map_or_else(|| "  (device missing)".to_string(), |device| format!("  {device}"))
         );
     }
 
@@ -393,46 +355,22 @@ fn print_status(s: &EngineStatus) {
 // ----------------------------------------------------------------------
 
 pub fn cmd_add_disk(
-    config_path: &Path,
-    path: &Path,
+    devices: &[DeviceSpec],
+    new_device: &str,
     tier_str: &str,
     media_str: &str,
     capacity: Option<u64>,
 ) -> Result<(), BrunnrError> {
-    let mut de = DiskEngine::open(config_path)?;
-    let next_id: DiskId = de
-        .config
-        .disks
-        .iter()
-        .map(|d| d.id)
-        .max()
-        .map(|m| m + 1)
-        .unwrap_or(0);
-
-    let capacity_bytes = match capacity {
-        Some(c) => c,
-        None => {
-            if path.exists() {
-                std::fs::metadata(path)?.len()
-            } else {
-                DEFAULT_NEW_DISK_BYTES
-            }
-        }
-    };
-
-    let entry = DiskConfigEntry {
-        id: next_id,
-        path: absolute_path(path),
-        media_type: parse_media(media_str)?,
+    let mut de = DiskEngine::open(devices)?;
+    let spec = DiskSpec {
+        device: new_device.parse()?,
         tier: parse_tier(tier_str)?,
-        capacity_bytes,
+        media: parse_media(media_str)?,
+        capacity,
     };
-    let id = de.add_disk(entry)?;
-    println!(
-        "Added disk {id} → {} ({} bytes).",
-        path.display(),
-        capacity_bytes
-    );
+    let id = de.add_disk(spec.setup())?;
+    de.close()?;
+    println!("Added disk {id} → {}. Add `--device {}` when opening the pool.", spec.device, spec.device);
     Ok(())
 }
 
@@ -440,19 +378,18 @@ pub fn cmd_add_disk(
 // `brunnr remove-disk`
 // ----------------------------------------------------------------------
 
-pub fn cmd_remove_disk(config_path: &Path, target: &str) -> Result<(), BrunnrError> {
-    let mut de = DiskEngine::open(config_path)?;
+pub fn cmd_remove_disk(devices: &[DeviceSpec], target: &str) -> Result<(), BrunnrError> {
+    let mut de = DiskEngine::open(devices)?;
 
     let disk_id = match target.parse::<DiskId>() {
-        Ok(id) if de.config.find_disk(id).is_some() => id,
+        Ok(id) if de.pool.descriptors().get(id).is_some() => id,
+        // Else the device as named this time.
         _ => {
-            // Fall back to a path match.
-            let target_path = absolute_path(Path::new(target));
-            de.config
-                .disks
-                .iter()
-                .find(|d| d.path == target_path)
-                .map(|d| d.id)
+            let named: DeviceSpec = target.parse()?;
+            de.pool
+                .runtimes()
+                .find(|(_, runtime)| runtime.spec == named)
+                .map(|(disk_id, _)| disk_id)
                 .ok_or_else(|| BrunnrError::DiskNotFound(target.to_string()))?
         }
     };
@@ -476,7 +413,7 @@ pub fn cmd_remove_disk(config_path: &Path, target: &str) -> Result<(), BrunnrErr
 
 #[cfg(feature = "fuse")]
 pub fn cmd_mount(
-    config_path: &Path,
+    devices: &[DeviceSpec],
     mountpoint: &Path,
     unix_view_only: bool,
     mount_options: &[String],
@@ -492,7 +429,7 @@ pub fn cmd_mount(
         std::fs::create_dir_all(mountpoint)?;
     }
 
-    let de = DiskEngine::open(config_path)?;
+    let de = DiskEngine::open(devices)?;
 
     // The `fuser::Filesystem` trait is `: 'static`; `TagVfs<'a>` borrows from
     // the engine's mirrors. We resolve the lifetime by leaking the engine so
@@ -609,7 +546,7 @@ pub fn macfuse_mount_hint(
 
 #[cfg(not(feature = "fuse"))]
 pub fn cmd_mount(
-    _config_path: &Path,
+    _devices: &[DeviceSpec],
     _mountpoint: &Path,
     _unix_view_only: bool,
     _mount_options: &[String],
@@ -642,20 +579,6 @@ pub fn cmd_unmount(mountpoint: &Path) -> Result<(), BrunnrError> {
             "unmount of {mp} exited with status {status}"
         ))),
         Err(e) => Err(BrunnrError::Mount(format!("failed to spawn unmount: {e}"))),
-    }
-}
-
-// ----------------------------------------------------------------------
-// Helpers.
-// ----------------------------------------------------------------------
-
-fn absolute_path(p: &Path) -> PathBuf {
-    if p.is_absolute() {
-        return p.to_path_buf();
-    }
-    match std::env::current_dir() {
-        Ok(cwd) => cwd.join(p),
-        Err(_) => p.to_path_buf(),
     }
 }
 
@@ -696,10 +619,9 @@ mod tests {
     #[test]
     fn a_pool_created_with_chunking_defaults_reports_them_after_reopen() {
         let tmp = TempDir::new().unwrap();
-        let cfg = tmp.path().join("pool.toml");
-        let disk = format!("{}:capacity=33554432", tmp.path().join("d0.img").display());
-        cmd_create_with_chunking(&cfg, &[disk], 0, Some("fastcdc-small"), Some("1M")).unwrap();
-        let de = DiskEngine::open(&cfg).unwrap();
+        let path = tmp.path().join("d0.img");
+        cmd_create_with_chunking(&[format!("{}:capacity=33554432", path.display())], 0, Some("fastcdc-small"), Some("1M")).unwrap();
+        let de = DiskEngine::open(&[DeviceSpec::whole(path)]).unwrap();
         assert_eq!(de.engine.default_chunking, parse_chunking("fastcdc:4K,16K,64K").unwrap());
         assert_eq!(de.engine.default_chunking_threshold, 1 << 20);
         assert_eq!(
@@ -713,7 +635,7 @@ mod tests {
     #[test]
     fn disk_spec_path_only_uses_defaults() {
         let s = DiskSpec::parse("/tmp/x").unwrap();
-        assert_eq!(s.path, PathBuf::from("/tmp/x"));
+        assert_eq!(s.device, DeviceSpec::whole("/tmp/x"));
         assert_eq!(s.tier, StorageTier::Hot);
         assert_eq!(s.media, MediaType::NVMe);
         assert_eq!(s.capacity, None);
@@ -721,8 +643,8 @@ mod tests {
 
     #[test]
     fn disk_spec_full_form_parses() {
-        let s = DiskSpec::parse("/tmp/x:tier=cold:media=hdd:capacity=1073741824").unwrap();
-        assert_eq!(s.path, PathBuf::from("/tmp/x"));
+        let s = DiskSpec::parse("/tmp/x#2:tier=cold:media=hdd:capacity=1073741824").unwrap();
+        assert_eq!(s.device, "/tmp/x#2".parse().unwrap());
         assert_eq!(s.tier, StorageTier::Cold);
         assert_eq!(s.media, MediaType::Hdd);
         assert_eq!(s.capacity, Some(1_073_741_824));
@@ -764,20 +686,25 @@ mod tests {
     }
 
     #[test]
-    fn disk_spec_resolved_capacity_uses_file_size() {
+    fn disk_spec_capacity_auto_keeps_an_existing_file_and_creates_a_missing_one_at_256_mib() {
         let tmp = TempDir::new().unwrap();
         let p = tmp.path().join("d.img");
         create_empty_file(&p, 4 * 1024 * 1024);
-        let s = DiskSpec::parse(&format!("{}:capacity=auto", p.display())).unwrap();
-        assert_eq!(s.resolved_capacity().unwrap(), 4 * 1024 * 1024);
+        assert_eq!(DiskSpec::parse(&format!("{}:capacity=auto", p.display())).unwrap().setup().capacity_bytes, None);
+        let missing = tmp.path().join("new.img");
+        assert_eq!(DiskSpec::parse(&missing.display().to_string()).unwrap().setup().capacity_bytes, Some(DEFAULT_NEW_DISK_BYTES));
     }
 
     // ----- create / status -----
 
+    /// The devices of `paths`, as `--device` would name them.
+    fn devices(paths: &[&Path]) -> Vec<DeviceSpec> {
+        paths.iter().map(|path| DeviceSpec::whole(*path)).collect()
+    }
+
     #[test]
     fn create_two_disk_pool_round_trip() {
         let tmp = TempDir::new().unwrap();
-        let cfg = tmp.path().join("pool.toml");
         let p0 = tmp.path().join("d0.img");
         let p1 = tmp.path().join("d1.img");
         create_empty_file(&p0, 32 * 1024 * 1024);
@@ -787,15 +714,10 @@ mod tests {
             format!("{}:tier=hot:media=nvme:capacity=auto", p0.display()),
             format!("{}:tier=cold:media=hdd:capacity=auto", p1.display()),
         ];
-        cmd_create(&cfg, &specs, 7).unwrap();
+        cmd_create(&specs, 7).unwrap();
 
-        // pool.toml exists.
-        assert!(cfg.exists());
-        // both disk files exist with the requested size.
-        assert!(p0.exists() && p1.exists());
-
-        // re-open succeeds and reports two disks.
-        let de = DiskEngine::open(&cfg).unwrap();
+        // Re-open from the two devices, in either order, reports both disks.
+        let de = DiskEngine::open(&devices(&[&p1, &p0])).unwrap();
         let s = de.status().unwrap();
         assert_eq!(s.pool.node_id, 7);
         assert_eq!(s.pool.disk_count, 2);
@@ -804,7 +726,6 @@ mod tests {
     #[test]
     fn status_reports_disk_counts_and_tier_breakdown() {
         let tmp = TempDir::new().unwrap();
-        let cfg = tmp.path().join("pool.toml");
         let p0 = tmp.path().join("d0.img");
         let p1 = tmp.path().join("d1.img");
         create_empty_file(&p0, 32 * 1024 * 1024);
@@ -814,9 +735,9 @@ mod tests {
             format!("{}:tier=hot:media=nvme:capacity=auto", p0.display()),
             format!("{}:tier=cold:media=hdd:capacity=auto", p1.display()),
         ];
-        cmd_create(&cfg, &specs, 1).unwrap();
+        cmd_create(&specs, 1).unwrap();
 
-        let de = DiskEngine::open(&cfg).unwrap();
+        let de = DiskEngine::open(&devices(&[&p0, &p1])).unwrap();
         let s = de.status().unwrap();
         assert_eq!(s.pool.disk_count, 2);
         assert_eq!(
@@ -832,54 +753,34 @@ mod tests {
     // ----- add-disk / remove-disk -----
 
     #[test]
-    fn add_disk_increments_count_and_persists_config() {
+    fn an_added_disk_is_described_in_the_pool_and_reopens_with_its_device() {
         let tmp = TempDir::new().unwrap();
-        let cfg = tmp.path().join("pool.toml");
         let p0 = tmp.path().join("d0.img");
         create_empty_file(&p0, 32 * 1024 * 1024);
-        cmd_create(
-            &cfg,
-            &[format!("{}:capacity=auto", p0.display())],
-            0,
-        )
-        .unwrap();
+        cmd_create(&[format!("{}:capacity=auto", p0.display())], 0).unwrap();
 
         let p1 = tmp.path().join("d1.img");
         create_empty_file(&p1, 32 * 1024 * 1024);
-        cmd_add_disk(&cfg, &p1, "warm", "ssd", None).unwrap();
+        cmd_add_disk(&devices(&[&p0]), p1.to_str().unwrap(), "warm", "ssd", None).unwrap();
 
-        // pool.toml updated.
-        let cfg_data = PoolConfig::load_toml(&cfg).unwrap();
-        assert_eq!(cfg_data.disks.len(), 2);
-        assert_eq!(cfg_data.disks[1].tier, StorageTier::Warm);
-        assert_eq!(cfg_data.disks[1].media_type, MediaType::Ssd);
-
-        // re-open sees both disks.
-        let de = DiskEngine::open(&cfg).unwrap();
-        assert_eq!(de.status().unwrap().pool.disk_count, 2);
+        let de = DiskEngine::open(&devices(&[&p0, &p1])).unwrap();
+        let status = de.status().unwrap().pool;
+        assert_eq!(status.disk_count, 2);
+        assert_eq!((status.disks[1].tier, status.disks[1].media_type), (StorageTier::Warm, MediaType::Ssd));
     }
 
     #[test]
     fn remove_disk_marks_draining() {
         let tmp = TempDir::new().unwrap();
-        let cfg = tmp.path().join("pool.toml");
         let p0 = tmp.path().join("d0.img");
         let p1 = tmp.path().join("d1.img");
         create_empty_file(&p0, 32 * 1024 * 1024);
         create_empty_file(&p1, 32 * 1024 * 1024);
-        cmd_create(
-            &cfg,
-            &[
-                format!("{}:capacity=auto", p0.display()),
-                format!("{}:capacity=auto", p1.display()),
-            ],
-            0,
-        )
-        .unwrap();
+        cmd_create(&[format!("{}:capacity=auto", p0.display()), format!("{}:capacity=auto", p1.display())], 0).unwrap();
 
-        cmd_remove_disk(&cfg, "1").unwrap();
+        cmd_remove_disk(&devices(&[&p0, &p1]), "1").unwrap();
 
-        let de = DiskEngine::open(&cfg).unwrap();
+        let de = DiskEngine::open(&devices(&[&p0, &p1])).unwrap();
         let s = de.status().unwrap();
         assert_eq!(s.pool.disks.iter().find(|disk| disk.disk_id == 1).unwrap().state, DiskState::Draining);
     }
@@ -887,24 +788,15 @@ mod tests {
     #[test]
     fn remove_disk_by_path() {
         let tmp = TempDir::new().unwrap();
-        let cfg = tmp.path().join("pool.toml");
         let p0 = tmp.path().join("d0.img");
         let p1 = tmp.path().join("d1.img");
         create_empty_file(&p0, 32 * 1024 * 1024);
         create_empty_file(&p1, 32 * 1024 * 1024);
-        cmd_create(
-            &cfg,
-            &[
-                format!("{}:capacity=auto", p0.display()),
-                format!("{}:capacity=auto", p1.display()),
-            ],
-            0,
-        )
-        .unwrap();
+        cmd_create(&[format!("{}:capacity=auto", p0.display()), format!("{}:capacity=auto", p1.display())], 0).unwrap();
 
-        cmd_remove_disk(&cfg, p1.to_str().unwrap()).unwrap();
+        cmd_remove_disk(&devices(&[&p0, &p1]), p1.to_str().unwrap()).unwrap();
 
-        let de = DiskEngine::open(&cfg).unwrap();
+        let de = DiskEngine::open(&devices(&[&p0, &p1])).unwrap();
         let s = de.status().unwrap();
         assert_eq!(s.pool.disks.iter().find(|disk| disk.disk_id == 1).unwrap().state, DiskState::Draining);
     }
@@ -912,17 +804,11 @@ mod tests {
     #[test]
     fn remove_disk_unknown_target_errors() {
         let tmp = TempDir::new().unwrap();
-        let cfg = tmp.path().join("pool.toml");
         let p0 = tmp.path().join("d0.img");
         create_empty_file(&p0, 32 * 1024 * 1024);
-        cmd_create(
-            &cfg,
-            &[format!("{}:capacity=auto", p0.display())],
-            0,
-        )
-        .unwrap();
+        cmd_create(&[format!("{}:capacity=auto", p0.display())], 0).unwrap();
 
-        let err = cmd_remove_disk(&cfg, "/no/such/path").unwrap_err();
+        let err = cmd_remove_disk(&devices(&[&p0]), "/no/such/path").unwrap_err();
         match err {
             BrunnrError::DiskNotFound(_) | BrunnrError::Pool(_) => {}
             other => panic!("expected DiskNotFound/Pool error, got {other:?}"),
@@ -941,17 +827,11 @@ mod tests {
         use mimisbrunnr_fuse::{ContentProvider, MimisbrunnrFs, TagVfs};
 
         let tmp = TempDir::new().unwrap();
-        let cfg = tmp.path().join("pool.toml");
         let p0 = tmp.path().join("d0.img");
         create_empty_file(&p0, 32 * 1024 * 1024);
-        cmd_create(
-            &cfg,
-            &[format!("{}:capacity=auto", p0.display())],
-            0,
-        )
-        .unwrap();
+        cmd_create(&[format!("{}:capacity=auto", p0.display())], 0).unwrap();
 
-        let de = DiskEngine::open(&cfg).unwrap();
+        let de = DiskEngine::open(&devices(&[&p0])).unwrap();
         // We don't leak in tests — just take borrowed references with a
         // short-lived 'a lifetime; that's enough to prove the FUSE
         // filesystem can be assembled from the engine without going through
@@ -970,7 +850,7 @@ mod tests {
     #[test]
     fn mount_without_fuse_feature_errors() {
         let tmp = TempDir::new().unwrap();
-        let err = cmd_mount(tmp.path(), tmp.path(), false, &[]).unwrap_err();
+        let err = cmd_mount(&[], tmp.path(), false, &[]).unwrap_err();
         assert!(matches!(err, BrunnrError::FuseNotEnabled));
     }
 
