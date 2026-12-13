@@ -217,12 +217,10 @@ impl Field for BlockRef {
 impl Field for ChunkParamsRecord {
     const ALIGN: usize = 4;
     fn write(&self, writer: &mut PayloadWriter) {
-        writer.put(Self::ALIGN, &self.bytes);
+        writer.put(Self::ALIGN, &self.to_bytes());
     }
     fn read(reader: &mut PayloadReader<'_>) -> Result<Self, WalError> {
-        Ok(Self {
-            bytes: reader.get(Self::ALIGN)?,
-        })
+        Ok(Self::from_bytes(reader.get(Self::ALIGN)?))
     }
 }
 

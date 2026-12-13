@@ -1586,6 +1586,24 @@ fn a_pool_roll_up_threshold_of_8_rolls_up_subtrees_past_8_and_survives_reopen() 
 }
 
 #[test]
+fn a_write_takes_the_pool_default_chunking_above_its_threshold_and_it_survives_reopen() {
+    use mimisbrunnr_types::{ChunkParams, ChunkingAlgo};
+    let tmp = TempDir::new().unwrap();
+    let (cfg, cfg_path) = small_pool(&tmp);
+    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let small = de.create_object(SYNC).unwrap();
+    assert_eq!(de.write_blob(small, &[7; 4096], SYNC).unwrap().chunking, None, "the format default is no chunking");
+    let fixed = ChunkParams { algo: ChunkingAlgo::FixedSize, min_size: 1024, avg_size: 1024, max_size: 1024 };
+    de.set_default_chunking(fixed, 2048).unwrap();
+    assert_eq!(de.write_blob(small, &[7; 2048], SYNC).unwrap().chunking, None, "at the threshold: never cut");
+    assert_eq!(de.write_blob(small, &[7; 2049], SYNC).unwrap().chunking, Some(fixed));
+    drop(de);
+    let reopened = DiskEngine::open(&cfg_path).unwrap();
+    assert_eq!((reopened.engine.default_chunking, reopened.engine.default_chunking_threshold), (fixed, 2048));
+    assert_eq!(reopened.pool.state().record.default_chunking.params(), Some(fixed));
+}
+
+#[test]
 fn disk_engine_status_carries_index_sizes() {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);

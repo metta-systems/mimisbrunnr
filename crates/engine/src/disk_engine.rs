@@ -711,7 +711,32 @@ impl DiskEngine {
             let offset = block_ref_offset(state, primary_addressing(&self.superblock))?;
             self.pool.adopt_state(PoolState::load_from_region(self.primary_device.as_ref(), offset)?);
         }
+        self.apply_default_chunking()?;
         Ok(self.engine.terms.set_rollup_threshold(self.pool.state().record.rollup_threshold)?)
+    }
+
+    /// Put the pool state record's default chunking and threshold in force for writes.
+    fn apply_default_chunking(&mut self) -> Result<(), EngineError> {
+        let record = &self.pool.state().record;
+        self.engine.default_chunking = record
+            .default_chunking
+            .params()
+            .ok_or(EngineError::NotImplemented("a default chunking algorithm this build does not know"))?;
+        self.engine.default_chunking_threshold = record.default_chunking_threshold;
+        Ok(())
+    }
+
+    /// Set the pool's default chunking and the size at or below which objects are never cut
+    /// (POOL-DESIGN§1.2), committed with a checkpoint.
+    pub fn set_default_chunking(&mut self, chunking: mimisbrunnr_types::ChunkParams, threshold: u64) -> Result<(), EngineError> {
+        if self.read_only {
+            return Err(EngineError::ReadOnly);
+        }
+        let record = &mut self.pool.state_mut().record;
+        record.default_chunking = mimisbrunnr_storage::ChunkParamsRecord::of(&chunking);
+        record.default_chunking_threshold = threshold;
+        self.apply_default_chunking()?;
+        self.checkpoint()
     }
 
     /// Set the pool's roll-up threshold (POOL-DESIGN§1.2), rework every hierarchical key's
@@ -1148,7 +1173,7 @@ impl DiskEngine {
             self.blobs.remove(&oid.local_seq());
             self.append_wal(&OpKind::WriteInline { oid, content_hash, data: plaintext.to_vec() }, durability)?;
             let size = plaintext.len() as u64;
-            return Ok(BlobWriteResult { content_hash, original_size: size, stored_size: size, data: plaintext.to_vec() });
+            return Ok(BlobWriteResult { content_hash, original_size: size, stored_size: size, data: plaintext.to_vec(), chunking: None });
         }
         let res = self.engine.write_blob(oid, plaintext)?;
         self.blobs.insert(oid.local_seq(), res.data.clone());

@@ -595,7 +595,7 @@ pub(crate) mod tests {
                 oid: 1,
                 content_hash: [9; 32],
                 total_length: 100,
-                chunk_params: ChunkParamsRecord { bytes: [3; 16] },
+                chunk_params: ChunkParamsRecord { algo: 1, min_size: 3, avg_size: 4, max_size: 5, ..ChunkParamsRecord::none() },
             }),
             WalOp::ReclaimTerms(ReclaimTerms {
                 term_ids: vec![1 << 32, (1 << 32) + 1],

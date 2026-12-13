@@ -11,8 +11,8 @@
 //! Public surface:
 //!
 //! - On-disk wire structs (`ForwardHead`, `ForwardOverflowHeader`,
-//!   `DictEntry`, `TermRecordHead`, `ContainerHead`, `ChunkParamsRecord`,
-//!   `ChunkListEntry`, `ChunkIndexLeafEntry`).
+//!   `DictEntry`, `TermRecordHead`, `ContainerHead`, `ChunkListEntry`,
+//!   `ChunkIndexLeafEntry`).
 //! - `NormalisedValue` — order-preserving 16-byte encoding of `Value`.
 //! - In-memory mirrors:
 //!   - `TermIndex` (tag and attribute terms with their postings), `ForwardIndex`, `ChunkIndex`.
@@ -40,10 +40,7 @@ pub use {
         CHUNK_INDEX_LEAF_ENTRY_SIZE, CHUNK_INDEX_VALUE_SIZE, ChunkHashKey, ChunkIndex,
         ChunkIndexLeafEntry, ChunkIndexValue,
     },
-    chunk_list::{
-        CHUNK_LIST_ENTRY_SIZE, CHUNK_PARAMS_RECORD_SIZE, ChunkListEntry,
-        ChunkParamsRecord,
-    },
+    chunk_list::{CHUNK_LIST_ENTRY_SIZE, ChunkListEntry},
     error::IndexError,
     faceted::{FacetCount, FacetedExplorer},
     live_tree::LiveTree,

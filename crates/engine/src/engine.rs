@@ -18,7 +18,7 @@ use mimisbrunnr_query::QueryExecutor;
 use mimisbrunnr_storage::{BucketAllocTable, FreespaceLru, JournalPin};
 use mimisbrunnr_transform::{TransformPipeline, TransformResult};
 use mimisbrunnr_types::{
-    Assertion, ChangeInterest, NodeId, ObjectId, ObjectState, Query, RecordField, SubscriptionId, SystemLabel, TagId,
+    Assertion, ChangeInterest, ChunkParams, ChunkingAlgo, NodeId, ObjectId, ObjectState, Query, RecordField, SubscriptionId, SystemLabel, TagId,
     TagOrigin, TagSemantics, Value, ValueType,
 };
 
@@ -104,6 +104,9 @@ pub struct BlobWriteResult {
     pub stored_size: u64,
     /// Post-transform bytes (compressed / padded / encrypted as configured).
     pub data: Vec<u8>,
+    /// How the content is to be cut ([`Engine::chunking_for`]); `None` is one extent.
+    // TODO(BLOB4): the write cuts the content by it.
+    pub chunking: Option<ChunkParams>,
 }
 
 /// The rules an ontology holds, compared before and after a change to it.
@@ -168,6 +171,11 @@ pub struct Engine {
     /// idempotent. Live mutations don't bump this (they go through the
     /// `record_*` helpers in `DiskEngine` instead).
     pub last_applied_lsn: u64,
+    /// The pool's default chunking (POOL-DESIGN§1.2): what applies when neither the
+    /// ontology nor a placement rule resolves the chunking axis (SPECIFICATION-DESIGN§3.5).
+    pub default_chunking: ChunkParams,
+    /// Objects at most this many bytes are one chunk, never cut.
+    pub default_chunking_threshold: u64,
 }
 
 impl std::fmt::Debug for Engine {
@@ -210,7 +218,23 @@ impl Engine {
             transform: TransformPipeline::passthrough(),
             next_oid_local: 1,
             last_applied_lsn: 0,
+            default_chunking: ChunkParams { algo: ChunkingAlgo::None, ..ChunkParams::default() },
+            default_chunking_threshold: 0,
         }
+    }
+
+    /// How `oid`'s content of `length` bytes is cut (SPECIFICATION-DESIGN§3.5): the chunking
+    /// its tags' storage policy resolves, else the pool's default; `None` when that is no
+    /// chunking or the content is at most the pool's threshold.
+    // TODO(POOL4): a placement rule's `Chunk` between the ontology's and the pool's.
+    pub fn chunking_for(&self, oid: ObjectId, length: u64) -> Result<Option<ChunkParams>, EngineError> {
+        if length <= self.default_chunking_threshold {
+            return Ok(None);
+        }
+        let direct = self.forward_index.direct_tags(oid)?;
+        let default = mimisbrunnr_types::StoragePolicy { chunking: Some(self.default_chunking), ..Default::default() };
+        let policy = self.ontology.resolve_policy(&direct, &default);
+        Ok(policy.chunking.filter(|params| params.algo != ChunkingAlgo::None))
     }
 
     /// Override the transform pipeline (compression / encryption choice). The
@@ -1267,6 +1291,7 @@ impl Engine {
             original_size: result.original_size,
             stored_size: result.stored_size,
             data: result.data,
+            chunking: self.chunking_for(oid, result.original_size)?,
         })
     }
 

@@ -69,7 +69,7 @@ pub use {
         LAYOUT_VERSION, MAGIC_JOURNAL_SET, MAGIC_PAGE_RUN_INDEX, MAGIC_REGION, MAGIC_RUN_INDEX,
         MAGIC_SUPERBLOCK, Preamble, Structure,
     },
-    chunk_params::ChunkParamsRecord,
+    chunk_params::{CHUNK_PARAMS_RECORD_SIZE, ChunkParamsRecord},
     root_list::{IdKind, RootEntry, RootList, RootListHead},
     root_pointer::{BlobRef, BlockRef},
     superblock::{CheckpointHint, JOURNAL_BUCKETS_MAX, SUPERBLOCK_MAGIC_FULL, Superblock, SuperblockIdentity},

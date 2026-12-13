@@ -762,10 +762,11 @@ pub struct ChunkListEntry {
 const _: () = assert!(size_of::<ChunkListEntry>() == 40);
 
 // =====================================================================
-// INDEX-DESIGN§4.3 ChunkParamsRecord — 16 B, lives in the ChunkList head region only
-// (BTREE-DESIGN§1.1 BTREE_NODE_FLAG_HEAD_OF_CHAIN). Records the chunking parameters
-// resolved at write time (SPECIFICATION-DESIGN§3.5). Reconcile compares this against
-// the currently-resolved policy and re-chunks on mismatch (RECONCILE-DESIGN§1.1).
+// INDEX-DESIGN§4.3 ChunkParamsRecord — 16 B, held by a Chunks object's locator, the pool
+// state record's default (POOL-DESIGN§1.2) and the journal's chunk ops. Records the
+// chunking parameters resolved at write time (SPECIFICATION-DESIGN§3.5). Reconcile
+// compares this against the currently-resolved policy and re-chunks on mismatch
+// (RECONCILE-DESIGN§1.1).
 // =====================================================================
 #[repr(C)]
 pub struct ChunkParamsRecord {

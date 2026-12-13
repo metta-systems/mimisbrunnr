@@ -30,7 +30,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Commands {
     /// Create a fresh pool. Each disk-spec is
-    /// `<path>[:tier=hot|warm|cold|glacier][:media=nvme|ssd|hdd|smr|remote][:capacity=N|auto]`.
+    /// `<path>[:tier=hot|warm|cold|glacier][:media=nvme|ssd|sdemmc|hdd|smr|remote][:capacity=N|auto]`.
     Create {
         /// Disk specifications.
         #[arg(required = true)]
@@ -39,6 +39,16 @@ enum Commands {
         /// Node id for this machine.
         #[arg(long, default_value = "0")]
         node_id: u16,
+
+        /// The pool's default chunking: `none`, `fixed:<size>` or `fastcdc:<min>,<avg>,<max>`
+        /// (sizes in bytes, K or M), or a shorthand: fixed-64k, fixed-1m, fastcdc-small,
+        /// fastcdc-default, fastcdc-large. Default: none.
+        #[arg(long)]
+        chunking: Option<String>,
+
+        /// Objects at or below this size (bytes, K or M) are never cut. Default: 0.
+        #[arg(long)]
+        chunking_threshold: Option<String>,
     },
 
     /// Show pool status.
@@ -105,9 +115,13 @@ fn main() {
     let cli = Cli::parse();
 
     let result = match cli.command {
-        Commands::Create { disks, node_id } => {
-            commands::cmd_create(&cli.config, &disks, node_id)
-        }
+        Commands::Create { disks, node_id, chunking, chunking_threshold } => commands::cmd_create_with_chunking(
+            &cli.config,
+            &disks,
+            node_id,
+            chunking.as_deref(),
+            chunking_threshold.as_deref(),
+        ),
         Commands::Status => commands::cmd_status(&cli.config),
         Commands::AddDisk {
             path,

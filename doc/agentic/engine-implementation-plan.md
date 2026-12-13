@@ -18,10 +18,6 @@ Design: [engine-design.md](engine-design.md) · Decisions: [engine-decisions.md]
 - [ ] **ENGINE7 — Counters from the checkpoint.** `next_oid_local` from the pool's own `ObjectRoots` entry (METADATA-DESIGN§1.4; until [METADATA1](metadata-implementation-plan.md), from the single object-table leaf); `last_applied_lsn` and the `id_counters` of every `IdKind` from the latest checkpoint's `RootListHead` (ENGINE-DESIGN§1.2), advanced by replay; every local id (term, tag, rule, subscription, snapshot, placement rule, disk, scan) allocated from its counter, the tag counter replacing `OntologyState.next_tag_id`'s persistence in the legacy index blob. Acceptance: a tag created on a branch the head is switched away from, followed by deleting the branch's snapshots and reopening, does not have its `TagId` reused; removing the newest subscription, snapshot and disk and reopening gives the next of each a larger id; a crash after allocating ids and before the next checkpoint replays to the same counters; allocating past 65 535 disk ids fails with a defined error.
 - [ ] **ENGINE8 — Delete the legacy blob.** Remove `IndexBlob`, `INDEX_BLOB_MAGIC`, `LEGACY_CBOR_BLOB_OFFSET`, `read_index_blob`, `apply_index_blob`, `build_index_blob`. Prerequisites: ENGINE6, ENGINE7, [UNIX1](unix-implementation-plan.md), [BLOB6](blob-implementation-plan.md). Acceptance: format, insert tags, objects and `unix-path` values, commit, reopen: all state survives with no `MIXI` blob on disk.
 
-## Superblock and root list
-
-- [ ] **ENGINE11 — Typed chunking defaults in pool state.** The format-time default chunking (`ChunkParamsRecord`, INDEX-DESIGN§4.3) and threshold live in the pool state record (POOL-DESIGN§1) instead of 16 opaque superblock bytes; the struct lives in `crates/storage`, below both pool state and the content locator; `brunnr create` writes the default and the write path reads it. Acceptance: a pool created with explicit chunking defaults reports them after reopen.
-
 ## Embedding
 
 

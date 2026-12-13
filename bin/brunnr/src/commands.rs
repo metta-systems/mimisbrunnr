@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use mimisbrunnr_engine::{DiskEngine, EngineStatus};
 use mimisbrunnr_pool::{DiskConfigEntry, PoolConfig};
-use mimisbrunnr_types::{DiskId, DiskState, MediaType, NodeId, StorageTier};
+use mimisbrunnr_types::{ChunkParams, ChunkingAlgo, DiskId, DiskState, MediaType, NodeId, StorageTier};
 
 /// Application-level error type for the CLI. Library errors flow in via
 /// `From` impls; the CLI itself only adds a small set of own variants for
@@ -31,8 +31,11 @@ pub enum BrunnrError {
     #[error("unknown tier '{0}' (expected hot|warm|cold|glacier)")]
     UnknownTier(String),
 
-    #[error("unknown media '{0}' (expected nvme|ssd|hdd|smr|remote)")]
+    #[error("unknown media '{0}' (expected nvme|ssd|sdemmc|hdd|smr|remote)")]
     UnknownMedia(String),
+
+    #[error("invalid chunking '{spec}': {reason}")]
+    InvalidChunking { spec: String, reason: String },
 
     #[error("disk '{0}' not found in pool")]
     DiskNotFound(String),
@@ -147,6 +150,7 @@ pub(crate) fn parse_media(s: &str) -> Result<MediaType, BrunnrError> {
     match s.to_ascii_lowercase().as_str() {
         "nvme" => Ok(MediaType::NVMe),
         "ssd" => Ok(MediaType::Ssd),
+        "sdemmc" | "emmc" | "sd" => Ok(MediaType::SdEmmc),
         "hdd" => Ok(MediaType::Hdd),
         "smr" | "smrhdd" | "smr-hdd" => Ok(MediaType::SmrHdd),
         "remote" => Ok(MediaType::Remote),
@@ -154,15 +158,95 @@ pub(crate) fn parse_media(s: &str) -> Result<MediaType, BrunnrError> {
     }
 }
 
+/// A byte size: digits, optionally followed by `K` (KiB) or `M` (MiB), either case.
+fn parse_size(text: &str) -> Option<u64> {
+    let (digits, unit) = match text.char_indices().last()? {
+        (at, 'k' | 'K') => (&text[..at], 1 << 10),
+        (at, 'm' | 'M') => (&text[..at], 1 << 20),
+        _ => (text, 1),
+    };
+    digits.parse::<u64>().ok()?.checked_mul(unit)
+}
+
+/// Shorthands for common chunking specs (SPECIFICATION-DESIGN Appendix A).
+const CHUNKING_SHORTHANDS: &[(&str, &str)] = &[
+    ("fixed-64k", "fixed:64K"),
+    ("fixed-1m", "fixed:1M"),
+    ("fastcdc-small", "fastcdc:4K,16K,64K"),
+    ("fastcdc-default", "fastcdc:16K,64K,256K"),
+    ("fastcdc-large", "fastcdc:256K,1M,4M"),
+];
+
+/// Parse a chunking spec — `none`, `fixed:<size>`, `fastcdc:<min>,<avg>,<max>` — or one of
+/// [`CHUNKING_SHORTHANDS`].
+pub fn parse_chunking(spec: &str) -> Result<ChunkParams, BrunnrError> {
+    let invalid = |reason: &str| BrunnrError::InvalidChunking { spec: spec.to_string(), reason: reason.to_string() };
+    let lowered = spec.to_ascii_lowercase();
+    let expanded = CHUNKING_SHORTHANDS.iter().find(|(name, _)| *name == lowered).map_or(lowered.as_str(), |(_, full)| full);
+    let size = |text: &str| -> Result<u32, BrunnrError> {
+        parse_size(text).and_then(|bytes| u32::try_from(bytes).ok()).filter(|bytes| *bytes > 0).ok_or_else(|| invalid("a size is a positive number of bytes, K or M, below 4 GiB"))
+    };
+    let (algo, arguments) = expanded.split_once(':').unwrap_or((expanded, ""));
+    match algo {
+        "none" if arguments.is_empty() => Ok(ChunkParams { algo: ChunkingAlgo::None, min_size: 0, avg_size: 0, max_size: 0 }),
+        "fixed" => {
+            let size = size(arguments)?;
+            Ok(ChunkParams { algo: ChunkingAlgo::FixedSize, min_size: size, avg_size: size, max_size: size })
+        }
+        "fastcdc" => {
+            let sizes = arguments.split(',').map(size).collect::<Result<Vec<_>, _>>()?;
+            let [min_size, avg_size, max_size] = sizes[..] else { return Err(invalid("fastcdc takes <min>,<avg>,<max>")) };
+            if !(min_size <= avg_size && avg_size <= max_size) {
+                return Err(invalid("fastcdc sizes must satisfy min <= avg <= max"));
+            }
+            Ok(ChunkParams { algo: ChunkingAlgo::FastCDC, min_size, avg_size, max_size })
+        }
+        _ => Err(invalid("expected none, fixed:<size>, fastcdc:<min>,<avg>,<max> or a shorthand")),
+    }
+}
+
+/// A chunking spec as `brunnr create` takes it back.
+pub fn chunking_spec(params: &ChunkParams) -> String {
+    let size = |bytes: u32| match bytes {
+        bytes if bytes > 0 && bytes.is_multiple_of(1 << 20) => format!("{}M", bytes >> 20),
+        bytes if bytes > 0 && bytes.is_multiple_of(1 << 10) => format!("{}K", bytes >> 10),
+        bytes => bytes.to_string(),
+    };
+    match params.algo {
+        ChunkingAlgo::None => "none".to_string(),
+        ChunkingAlgo::FixedSize => format!("fixed:{}", size(params.avg_size)),
+        ChunkingAlgo::FastCDC => format!("fastcdc:{},{},{}", size(params.min_size), size(params.avg_size), size(params.max_size)),
+    }
+}
+
 // ----------------------------------------------------------------------
 // `brunnr create`
 // ----------------------------------------------------------------------
 
-pub fn cmd_create(
+/// `brunnr create` with the pool's default chunking left at the format default.
+#[cfg(test)]
+pub fn cmd_create(config_path: &Path, disk_specs: &[String], node_id: NodeId) -> Result<(), BrunnrError> {
+    cmd_create_with_chunking(config_path, disk_specs, node_id, None, None)
+}
+
+/// `brunnr create`, its default `chunking` spec and `threshold` size given, or left at the
+/// format defaults (no chunking, threshold 0) when `None`.
+pub fn cmd_create_with_chunking(
     config_path: &Path,
     disk_specs: &[String],
     node_id: NodeId,
+    chunking: Option<&str>,
+    threshold: Option<&str>,
 ) -> Result<(), BrunnrError> {
+    let chunking = chunking.map(parse_chunking).transpose()?;
+    let threshold = threshold
+        .map(|text| {
+            parse_size(text).ok_or_else(|| BrunnrError::InvalidChunking {
+                spec: text.to_string(),
+                reason: "the threshold is a number of bytes, K or M".into(),
+            })
+        })
+        .transpose()?;
     let mut entries: Vec<DiskConfigEntry> = Vec::with_capacity(disk_specs.len());
     for (i, raw) in disk_specs.iter().enumerate() {
         let spec = DiskSpec::parse(raw)?;
@@ -194,9 +278,14 @@ pub fn cmd_create(
         disks: entries,
     };
 
-    let de = DiskEngine::create(config.clone(), config_path.to_path_buf())?;
+    let mut de = DiskEngine::create(config.clone(), config_path.to_path_buf())?;
+    if chunking.is_some() || threshold.is_some() {
+        let params = chunking.unwrap_or(de.engine.default_chunking);
+        de.set_default_chunking(params, threshold.unwrap_or(de.engine.default_chunking_threshold))?;
+        println!("Default chunking: {} (threshold {} bytes).", chunking_spec(&params), de.engine.default_chunking_threshold);
+    }
     let assigned = de.config.disks.clone();
-    drop(de);
+    de.close()?;
 
     println!(
         "Pool created at {} (node_id={node_id}, {} disk(s)).",
@@ -227,7 +316,18 @@ const DEFAULT_NEW_DISK_BYTES: u64 = 256 * 1024 * 1024;
 pub fn cmd_status(config_path: &Path) -> Result<(), BrunnrError> {
     let de = DiskEngine::open(config_path)?;
     print_status(&de.status()?);
+    println!();
+    println!("{}", default_chunking_line(&de));
     Ok(())
+}
+
+/// The pool's default chunking as `brunnr status` reports it.
+fn default_chunking_line(de: &DiskEngine) -> String {
+    format!(
+        "Default chunking: {} (objects up to {} bytes are never cut)",
+        chunking_spec(&de.engine.default_chunking),
+        de.engine.default_chunking_threshold
+    )
 }
 
 fn print_status(s: &EngineStatus) {
@@ -572,6 +672,40 @@ mod tests {
     fn create_empty_file(path: &Path, size_bytes: u64) {
         let f = File::create(path).unwrap();
         f.set_len(size_bytes).unwrap();
+    }
+
+    // ----- Chunking specs -----
+
+    #[test]
+    fn chunking_specs_and_shorthands_parse_and_print_back() {
+        let fastcdc = |min, avg, max| ChunkParams { algo: ChunkingAlgo::FastCDC, min_size: min, avg_size: avg, max_size: max };
+        assert_eq!(parse_chunking("none").unwrap().algo, ChunkingAlgo::None);
+        assert_eq!(parse_chunking("fixed:65536").unwrap(), parse_chunking("fixed-64k").unwrap());
+        assert_eq!(parse_chunking("fastcdc:16k,64K,256K").unwrap(), fastcdc(16 << 10, 64 << 10, 256 << 10));
+        assert_eq!(parse_chunking("fastcdc-default").unwrap(), fastcdc(16 << 10, 64 << 10, 256 << 10));
+        assert_eq!(parse_chunking("fastcdc-large").unwrap(), fastcdc(256 << 10, 1 << 20, 4 << 20));
+        for (name, _) in CHUNKING_SHORTHANDS {
+            let params = parse_chunking(name).unwrap();
+            assert_eq!(parse_chunking(&chunking_spec(&params)).unwrap(), params, "{name} prints back");
+        }
+        for bad in ["fastcdc:64K,16K,256K", "fastcdc:16K,64K", "fixed:0", "fixed:5G", "rabin:1K", "none:1K"] {
+            assert!(matches!(parse_chunking(bad), Err(BrunnrError::InvalidChunking { .. })), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_pool_created_with_chunking_defaults_reports_them_after_reopen() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = tmp.path().join("pool.toml");
+        let disk = format!("{}:capacity=33554432", tmp.path().join("d0.img").display());
+        cmd_create_with_chunking(&cfg, &[disk], 0, Some("fastcdc-small"), Some("1M")).unwrap();
+        let de = DiskEngine::open(&cfg).unwrap();
+        assert_eq!(de.engine.default_chunking, parse_chunking("fastcdc:4K,16K,64K").unwrap());
+        assert_eq!(de.engine.default_chunking_threshold, 1 << 20);
+        assert_eq!(
+            default_chunking_line(&de),
+            "Default chunking: fastcdc:4K,16K,64K (objects up to 1048576 bytes are never cut)"
+        );
     }
 
     // ----- Disk-spec parser -----

@@ -3,7 +3,7 @@
 
 use {
     mimisbrunnr_storage::{
-        BlockDevice, BtreeKind, StorageError,
+        BlockDevice, BtreeKind, ChunkParamsRecord, StorageError,
         region::{Placer, Region, RegionParams, RunEntry},
     },
     mimisbrunnr_types::{
@@ -41,8 +41,9 @@ pub struct PoolStateRecord {
     pub cluster_node_count: u64,
     /// Objects at most this size are one chunk, never cut.
     pub default_chunking_threshold: u64,
-    /// The `ChunkParamsRecord` image (INDEX-DESIGN§4.3); all zero is no chunking.
-    pub default_chunking: [u8; 16],
+    /// Chunking when neither the ontology nor a placement rule resolves it
+    /// (SPECIFICATION-DESIGN§3.5); the format-time default is none.
+    pub default_chunking: ChunkParamsRecord,
     pub encoded_extent_max: u64,
     pub rule_rework_inline_max: u64,
     pub move_bytes_in_flight: u64,
@@ -63,7 +64,7 @@ impl Default for PoolStateRecord {
         Self {
             cluster_node_count: 1,
             default_chunking_threshold: 0,
-            default_chunking: [0; 16],
+            default_chunking: ChunkParamsRecord::none(),
             encoded_extent_max: 128 * 1024,
             rule_rework_inline_max: u64::MAX,
             move_bytes_in_flight: 64 * 1024 * 1024,
@@ -91,7 +92,7 @@ impl PoolStateRecord {
         writer.record(POOL_STATE_RECORD_VERSION, 12);
         writer.uint(self.cluster_node_count);
         writer.uint(self.default_chunking_threshold);
-        writer.bytes(&self.default_chunking);
+        writer.bytes(&self.default_chunking.to_bytes());
         writer.uint(self.encoded_extent_max);
         writer.uint(self.rule_rework_inline_max);
         writer.uint(self.move_bytes_in_flight);
@@ -119,11 +120,15 @@ impl PoolStateRecord {
         let mut uint = |reader: &mut CborReader<'_>| fields.field(reader, CborReader::uint)?.ok_or_else(missing);
         let cluster_node_count = uint(&mut reader)?;
         let default_chunking_threshold = uint(&mut reader)?;
-        let default_chunking: [u8; 16] = fields
+        let image: [u8; 16] = fields
             .field(&mut reader, |reader| reader.bytes().map(<[u8]>::to_vec))?
             .ok_or_else(missing)?
             .try_into()
             .map_err(|_| PoolError::InvalidPayload("default_chunking is 16 bytes".into()))?;
+        let default_chunking = ChunkParamsRecord::from_bytes(image);
+        if default_chunking.params().is_none() {
+            return Err(PoolError::InvalidPayload(format!("unknown chunking algorithm {}", default_chunking.algo)));
+        }
         let mut uint = |reader: &mut CborReader<'_>| fields.field(reader, CborReader::uint)?.ok_or_else(missing);
         let encoded_extent_max = uint(&mut reader)?;
         let rule_rework_inline_max = uint(&mut reader)?;
