@@ -7,7 +7,8 @@
 //! - Format / validate per-disk [`Superblock`]s.
 //! - Every disk's [`DiskDescriptor`], persisted by the engine checkpoint in the
 //!   `DiskDescriptors` tree (POOL-DESIGN§1.1).
-//! - The primary disk's [`PoolStateRoot`] block of pool-wide scalars (until POOL3).
+//! - The pool state record (POOL-DESIGN§1.2), persisted by the engine checkpoint in the
+//!   `PoolState` tree.
 //! - The placement rules, persisted by the engine checkpoint (POOL-DESIGN§1.3).
 //!
 //! The full placement-rule evaluator and rebalancing/drain machinery from
@@ -22,7 +23,7 @@ use std::{
 
 use {
     log::{trace, warn},
-    mimisbrunnr_storage::{BLOCK_SIZE, BlockDevice, BucketKind, FileBlockDevice, Superblock, SuperblockIdentity},
+    mimisbrunnr_storage::{BlockDevice, BucketKind, FileBlockDevice, Superblock, SuperblockIdentity},
     mimisbrunnr_types::{DiskId, DiskState, MediaType, NodeId, PlacementRule, StorageTier},
 };
 
@@ -31,13 +32,8 @@ use crate::{
     disk::{DiskDescriptor, DiskDescriptorSet},
     error::PoolError,
     placement::PlacementRuleSet,
-    pool::PoolStateRoot,
+    state::PoolState,
 };
-
-/// Fixed byte offset of the `PoolStateRoot` block on the primary disk, after the leading
-/// superblock copies at 0 and 4 KiB.
-// TODO(POOL3): the `PoolStateRecord` in the `PoolState` tree the root list names.
-pub const POOL_STATE_ROOT_OFFSET: u64 = (BLOCK_SIZE as u64) * 4;
 
 /// Format-time defaults shared across freshly-created disks.
 const FMT_BUCKET_SIZE_LOG2: u8 = 20; // 1 MiB buckets
@@ -121,6 +117,7 @@ pub struct PoolManager {
     missing: BTreeSet<DiskId>,
     descriptors: DiskDescriptorSet,
     placement_rules: PlacementRuleSet,
+    state: PoolState,
 }
 
 impl PoolManager {
@@ -147,6 +144,7 @@ impl PoolManager {
             missing: BTreeSet::new(),
             descriptors: DiskDescriptorSet::default(),
             placement_rules: PlacementRuleSet::default(),
+            state: PoolState::default(),
         };
         // TODO(POOL12): the journal stays where its superblock lists it, not on the lowest id.
         let primary_id = config.primary().map(|primary| primary.id);
@@ -154,7 +152,6 @@ impl PoolManager {
             let journal_buckets: &[u32] = if Some(entry.id) == primary_id { &FMT_JOURNAL_BUCKETS } else { &[] };
             mgr.attach(entry.clone(), Self::open_or_format_disk(entry, config.node_id, true, journal_buckets)?);
         }
-        mgr.write_pool_state_root()?;
         Ok(mgr)
     }
 
@@ -169,6 +166,7 @@ impl PoolManager {
             missing: BTreeSet::new(),
             descriptors: DiskDescriptorSet::default(),
             placement_rules: PlacementRuleSet::default(),
+            state: PoolState::default(),
         };
         for entry in &config.disks {
             if !entry.path.exists() {
@@ -186,7 +184,6 @@ impl PoolManager {
             }
             mgr.attach(entry.clone(), Self::open_or_format_disk(entry, config.node_id, false, &[])?);
         }
-        PoolStateRoot::read(mgr.disks[&primary_id].device.as_ref(), POOL_STATE_ROOT_OFFSET)?;
         Ok(mgr)
     }
 
@@ -284,7 +281,6 @@ impl PoolManager {
         let id = entry.id;
         self.config.disks.push(entry.clone());
         self.attach(entry, opened);
-        self.write_pool_state_root()?;
         Ok(id)
     }
 
@@ -411,25 +407,24 @@ impl PoolManager {
     // Persistence
     // --------------------------------------------------------------
 
-    /// Write the pool-wide scalars on the primary disk.
-    pub fn commit(&mut self) -> Result<(), PoolError> {
-        self.write_pool_state_root()
-    }
-
     /// Persist the manager's authoritative [`PoolConfig`] to `path` as TOML.
     pub fn save_config(&self, path: &Path) -> Result<(), PoolError> {
         self.config.save_toml(path)
     }
 
-    fn write_pool_state_root(&mut self) -> Result<(), PoolError> {
-        let primary_id = self.config.primary().ok_or(PoolError::EmptyPool)?.id;
-        let mut psr = PoolStateRoot::new_blank();
-        psr.disk_count = self.descriptors.len() as u32;
-        psr.cluster_node_count = 1; // single-node clusters in this phase
-        let primary_dev = self.disks.get(&primary_id).ok_or(PoolError::DiskNotFound(primary_id))?.device.clone();
-        psr.write(primary_dev.as_ref(), POOL_STATE_ROOT_OFFSET)?;
-        primary_dev.sync()?;
-        Ok(())
+    /// The pool state record and its persistence, written by the engine checkpoint.
+    pub fn state(&self) -> &PoolState {
+        &self.state
+    }
+
+    /// See [`Self::state`].
+    pub fn state_mut(&mut self) -> &mut PoolState {
+        &mut self.state
+    }
+
+    /// Take the record the root list's `PoolState` tree holds.
+    pub fn adopt_state(&mut self, stored: PoolState) {
+        self.state = stored;
     }
 }
 

@@ -93,7 +93,7 @@ pub const TERM_FLAG_OUT_OF_LINE: u8 = 1 << 0;
 pub const TERM_FLAG_PATH_NODE: u8 = 1 << 1;
 
 /// Distinct node terms below a hierarchy node past which it keeps a roll-up term
-/// (INDEX-DESIGN§4.2). TODO(POOL3): set per pool in the pool state record.
+/// (INDEX-DESIGN§4.2). TODO(POOL13): set per pool in the pool state record.
 pub const ROLLUP_THRESHOLD: u64 = 64;
 
 /// Head of a term table record (INDEX-DESIGN§4.1), followed by the value.

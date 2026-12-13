@@ -80,8 +80,7 @@ impl PoolConfig {
         self.disks.iter().find(|d| d.id == id)
     }
 
-    /// The "primary" disk — the lowest disk id in the pool. The primary
-    /// disk holds the `PoolStateRoot` block in its metadata zone.
+    /// The "primary" disk — the lowest disk id in the pool, holding the journal and the trees.
     pub fn primary(&self) -> Option<&DiskConfigEntry> {
         self.disks.iter().min_by_key(|d| d.id)
     }

@@ -827,19 +827,6 @@ pub const fn disk_descriptor_size(metadata_replicas: usize) -> usize {
 }
 const _: () = assert!(disk_descriptor_size(1) == 72);
 
-// =====================================================================
-// PoolStateRoot — 4096 B of pool-wide scalars at block 4 of the primary disk, until the
-// POOL-DESIGN§1.2 PoolStateRecord replaces it.
-// =====================================================================
-#[repr(C)]
-pub struct PoolStateRoot {
-    pub header: BlockHeader,                        //   32 B
-    pub disk_count: u32,                            //    4 B
-    pub cluster_node_count: u32,                    //    4 B
-    pub _reserved: [u8; 4052],                      // 4052 B
-    pub trailing_crc: u32,                          //    4 B
-}
-const _: () = assert!(size_of::<PoolStateRoot>() == 4096);
 
 // =====================================================================
 // SNAPSHOTS-DESIGN§1.1 SnapshotNode — 64 B

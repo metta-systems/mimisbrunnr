@@ -32,6 +32,10 @@ The superblock no longer counts mounts or records the last mount time, since it 
 
 To decide: the counter set, the event kinds, N, and whether `brunnr status` reports from it.
 
+## POOL-D6 — The roll-up threshold in the pool state record
+
+INDEX-DESIGN§4.2 says `ROLLUP_THRESHOLD` is "64 by default, set per pool", but the `PoolStateRecord` (POOL-DESIGN§1.2) has no field for it, so the engine uses a constant. Options: (a) append `rollup_threshold: uint` (default 64) to the record, which as the record's newest field gets its default from older records (FORMAT-DESIGN§1.6); (b) make the threshold a fixed constant of the format and drop "set per pool" from INDEX-DESIGN§4.2. Changing it on a live pool reworks the roll-ups of every hierarchy key either way, so (a) also needs that rework. Blocks [POOL13](pool-implementation-plan.md).
+
 ## Future work
 
 - None recorded.

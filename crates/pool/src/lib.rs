@@ -3,8 +3,7 @@
 //! Implements:
 //!
 //! - SPECIFICATION-DESIGN§8 — pool topology, semantic placement rules, disk operations.
-//! - POOL-DESIGN§1.1 — disk descriptors in their tree; the `PoolStateRoot` block of pool-wide
-//!   scalars until POOL3.
+//! - POOL-DESIGN§1.1 — disk descriptors in their tree; POOL-DESIGN§1.2 — the pool state record.
 //! - SPECIFICATION-DESIGN§15 — per-pool TOML configuration (`pool.toml`).
 //!
 //! The logical enums (`MediaType`, `StorageTier`, `DiskState`, the logical
@@ -18,7 +17,7 @@ mod config;
 mod disk;
 mod error;
 mod placement;
-mod pool;
+mod state;
 mod tier;
 
 pub use {
@@ -29,6 +28,9 @@ pub use {
         PLACEMENT_RULE_RECORD_VERSION, PLACEMENT_RULES_REGION_SIZE, PlacementRuleSet, decode_rule,
         encode_rule,
     },
-    pool::{POOL_STATE_ROOT_SIZE, PoolStateRoot},
+    state::{
+        ERROR_LOG_CAPACITY, ErrorEntry, POOL_STATE_RECORD_VERSION, PoolState, PoolStateRecord, RECONCILE_AC_ONLY,
+        RECONCILE_COPYGC, RECONCILE_REPAIR, RECONCILE_TIERING,
+    },
     tier::{DiskRuntime, DiskStatus, INDEX_AREA_LENGTH, INDEX_AREA_OFFSET, PoolManager, PoolStatus, TierBreakdown},
 };

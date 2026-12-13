@@ -1537,6 +1537,25 @@ fn changing_a_disk_tier_rewrites_no_superblock_and_survives_reopen() {
 }
 
 #[test]
+fn the_pool_state_record_s_tunables_and_error_log_survive_reopen_through_the_root_list() {
+    use mimisbrunnr_pool::{ErrorEntry, PoolStateRecord};
+    let tmp = TempDir::new().unwrap();
+    let (cfg, cfg_path) = small_pool(&tmp);
+    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    assert_eq!(de.pool.state().record, PoolStateRecord::default());
+    let record = &mut de.pool.state_mut().record;
+    record.copygc_reserve_pct = 13;
+    record.move_bytes_in_flight = 1 << 20;
+    record.log_error(ErrorEntry { lsn: 42, time_ns: 7, kind: 2, detail: b"read failed".to_vec() });
+    let expected = record.clone();
+    de.checkpoint().unwrap();
+    assert!(!de.committed_root().first_copy(mimisbrunnr_storage::BtreeKind::PoolState).is_null());
+    drop(de);
+    let reopened = DiskEngine::open(&cfg_path).unwrap();
+    assert_eq!(reopened.pool.state().record, expected);
+}
+
+#[test]
 fn disk_engine_status_carries_index_sizes() {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
@@ -2402,7 +2421,7 @@ fn all_twelve_migrated_structures_round_trip_together() {
     use mimisbrunnr_storage::BtreeKind::*;
     let trees: Vec<_> = committed.entries().iter().map(|entry| entry.tree).collect();
     let mut every_tree =
-        [ObjectTable, Forward, TermDictionary, TermTable, Ontology, Subscriptions, Sequences, ChunkIndex, Backpointer, DiskDescriptors, PlacementRules];
+        [ObjectTable, Forward, TermDictionary, TermTable, Ontology, Subscriptions, Sequences, ChunkIndex, Backpointer, PoolState, DiskDescriptors, PlacementRules];
     every_tree.sort_by_key(|tree| *tree as u16);
     assert_eq!(trees, every_tree);
     assert_eq!(de2.engine.chunk_index.chunk_count(), 1);

@@ -212,7 +212,7 @@ use mimisbrunnr_cache::BlockCache;
 use mimisbrunnr_ontology::{CompiledModule, InstallResult, OntologyModule, OntologyState, ScrubPolicy};
 use mimisbrunnr_pool::{
     DiskConfigEntry, DiskDescriptorSet, INDEX_AREA_LENGTH, INDEX_AREA_OFFSET, PlacementRuleSet, PoolConfig, PoolManager,
-    PoolStatus,
+    PoolState, PoolStatus,
 };
 use mimisbrunnr_storage::{
     BLOCK_SIZE, BlockDevice, BlockRef, BtreeKind, BucketAllocTable, BucketAllocator, BucketKind, CheckpointHint,
@@ -638,6 +638,7 @@ impl DiskEngine {
         let ontology = &self.engine.ontology;
         self.pool.placement_rules_mut().flush_to_region(dev, &mut place, &|tag| ontology.uids.get(&tag).copied())?;
         self.pool.descriptors_mut().flush_to_region(dev, &mut place, usize::from(METADATA_REPLICAS))?;
+        self.pool.state_mut().flush_to_region(dev, &mut place)?;
         drop(place);
         // The new regions count as live in the table this checkpoint writes; should the root
         // not commit, they only leak until mount recounts live sectors.
@@ -700,8 +701,9 @@ impl DiskEngine {
         self.load_placement_rules()
     }
 
-    /// Load the disk descriptors and placement rules the committed root names, resolving the
-    /// rules' tag uids through the ontology; a root without the entry leaves the pool's own.
+    /// Load the disk descriptors, pool state record and placement rules the committed root
+    /// names, resolving the rules' tag uids through the ontology; a root without an entry
+    /// leaves the pool's own.
     fn load_placement_rules(&mut self) -> Result<(), EngineError> {
         // The disk descriptors first: what the pool decided about each disk (POOL-DESIGN§1.1).
         let descriptors = self.root.first_copy(BtreeKind::DiskDescriptors);
@@ -709,6 +711,11 @@ impl DiskEngine {
             let offset = block_ref_offset(descriptors, primary_addressing(&self.superblock))?;
             let stored = DiskDescriptorSet::load_from_region(self.primary_device.as_ref(), offset, usize::from(METADATA_REPLICAS))?;
             self.pool.adopt_descriptors(stored)?;
+        }
+        let state = self.root.first_copy(BtreeKind::PoolState);
+        if !state.is_null() {
+            let offset = block_ref_offset(state, primary_addressing(&self.superblock))?;
+            self.pool.adopt_state(PoolState::load_from_region(self.primary_device.as_ref(), offset)?);
         }
         let root = self.root.first_copy(BtreeKind::PlacementRules);
         if root.is_null() {
