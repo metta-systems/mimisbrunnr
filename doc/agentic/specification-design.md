@@ -1691,6 +1691,11 @@ flowchart LR
 
 ```
 # Pool management
+# A device is a host path, a partition of it (#<n>, by its GPT or else MBR table) or a
+# byte range of it (@<offset>[+<length>], sizes in bytes, K, M or G); the pool records
+# none of them. Every command but create names the pool's devices with --device, once
+# per device, in any order:
+#   --device pool/nvme.img --device /dev/sdb#2 --device disk.img@1M+512M
 brunnr create /dev/nvme0n1 /dev/sda        # create pool across disks
 brunnr create … --chunking fastcdc:16K,64K,256K --chunking-threshold 1M
                                            # with a default chunking (§3.5): none,
