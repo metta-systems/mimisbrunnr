@@ -88,11 +88,13 @@ PoolStateRecord = [version,
                                                           //   default 131072 (METADATA-DESIGN§1.3)
                    rule_rework_inline_max: uint,          // estimated rework work units above which
                                                           //   a rule change runs as a resumable
-                                                          //   rework (INDEX-DESIGN§2.4)
+                                                          //   rework (INDEX-DESIGN§2.4); default
+                                                          //   2⁶⁴ − 1, every rework inline
                    move_bytes_in_flight: uint,            // RECONCILE-DESIGN§1.5, default 64 MiB
                    move_ios_in_flight: uint,              // default 64
                    reconcile_flags: uint,                 // bit 0 copygc, 1 tiering, 2 repair,
-                                                          //   3 ac-only (RECONCILE-DESIGN§1.9)
+                                                          //   3 ac-only (RECONCILE-DESIGN§1.9);
+                                                          //   default 0b0111
                    copygc_reserve_pct: uint,              // default 8, range 5..=21 (ALLOCATION-DESIGN§1.6)
                    region_size_log2: uint,                // new regions; default 18 = 256 KiB (BTREE-DESIGN§1)
                    errors: [ErrorEntry]]                  // newest 64 (RECONCILE-DESIGN§1.7)
