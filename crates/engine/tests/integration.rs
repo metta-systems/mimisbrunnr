@@ -14,7 +14,7 @@ use mimisbrunnr_ontology::{OntologyModule, TagDefinition, TagSemantics};
 use mimisbrunnr_ontology_compiler::parse;
 use mimisbrunnr_pool::{DiskConfigEntry, PoolConfig};
 use mimisbrunnr_types::{
-    Assertion, ChangeInterest, MediaType, ObjectId, Query, StorageTier, TagId, TagOrigin, Value,
+    Assertion, ChangeInterest, DiskState, MediaType, ObjectId, Query, StorageTier, TagId, TagOrigin, Value,
     WatchEvent,
 };
 use mimisbrunnr_journal::{WalOp, WalOpKind};
@@ -1428,6 +1428,114 @@ fn disk_engine_add_remove_disk_proxies_to_pool() {
     assert_eq!(de.status().unwrap().pool.disk_count, initial + 1);
 }
 
+/// A pool of `count` disks: disk 0 the 32 MiB journal disk, the rest 4 MiB, tiers alternating.
+fn pool_of(tmp: &TempDir, count: u16) -> (PoolConfig, PathBuf) {
+    let (mut cfg, cfg_path) = small_pool(tmp);
+    for id in 1..count {
+        cfg.disks.push(DiskConfigEntry {
+            id,
+            path: tmp.path().join(format!("disk{id}.img")),
+            media_type: if id % 2 == 0 { MediaType::Hdd } else { MediaType::SdEmmc },
+            tier: if id % 2 == 0 { StorageTier::Cold } else { StorageTier::Warm },
+            capacity_bytes: 4 * 1024 * 1024,
+        });
+    }
+    (cfg, cfg_path)
+}
+
+/// The descriptors the committed root's `DiskDescriptors` tree holds on disk.
+fn stored_descriptors(de: &DiskEngine) -> mimisbrunnr_pool::DiskDescriptorSet {
+    let root = de.committed_root().first_copy(mimisbrunnr_storage::BtreeKind::DiskDescriptors);
+    let offset = root.byte_offset(de.superblock.bucket_size_log2);
+    mimisbrunnr_pool::DiskDescriptorSet::load_from_region(de.primary_device.as_ref(), offset, 1).unwrap()
+}
+
+#[test]
+fn pools_of_one_and_twenty_disks_reopen_listing_every_disk_from_its_descriptor() {
+    for count in [1u16, 20] {
+        let tmp = TempDir::new().unwrap();
+        let (cfg, cfg_path) = pool_of(&tmp, count);
+        let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+        de.checkpoint().unwrap();
+        assert_eq!(stored_descriptors(&de).len(), usize::from(count));
+        drop(de);
+        let reopened = DiskEngine::open(&cfg_path).unwrap();
+        let status = reopened.status().unwrap().pool;
+        assert_eq!(status.disk_count, u32::from(count), "{count} disks");
+        for disk in &status.disks {
+            assert_eq!(disk.state, DiskState::Online);
+            let superblock = reopened.pool.disk_superblock(disk.disk_id).unwrap();
+            assert_eq!(reopened.pool.descriptors().get(disk.disk_id).unwrap().disk_uuid, superblock.disk_uuid);
+            if disk.disk_id > 0 {
+                assert_eq!(disk.capacity_bytes, 4 * 1024 * 1024);
+                assert_eq!(disk.media_type == MediaType::Hdd, disk.disk_id % 2 == 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_missing_disk_opens_faulted_with_its_descriptor_capacity_and_comes_back_with_its_device() {
+    let tmp = TempDir::new().unwrap();
+    let (cfg, cfg_path) = pool_of(&tmp, 3);
+    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    de.checkpoint().unwrap();
+    drop(de);
+    let away = tmp.path().join("away.img");
+    std::fs::rename(tmp.path().join("disk2.img"), &away).unwrap();
+
+    let degraded = DiskEngine::open(&cfg_path).unwrap();
+    let status = degraded.status().unwrap().pool;
+    let missing = status.disks.iter().find(|disk| disk.disk_id == 2).unwrap();
+    assert_eq!((missing.state, missing.present), (DiskState::Faulted, false));
+    assert_eq!(missing.capacity_bytes, 4 * 1024 * 1024, "from the descriptor's bucket_count");
+    assert_eq!(status.faulted_disks, [2]);
+    drop(degraded);
+
+    std::fs::rename(&away, tmp.path().join("disk2.img")).unwrap();
+    let whole = DiskEngine::open(&cfg_path).unwrap();
+    assert!(whole.status().unwrap().pool.disks.iter().all(|disk| disk.state == DiskState::Online));
+}
+
+#[test]
+fn a_grown_device_opens_with_its_new_capacity_and_the_descriptor_follows_at_the_next_checkpoint() {
+    let tmp = TempDir::new().unwrap();
+    let (cfg, cfg_path) = pool_of(&tmp, 2);
+    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    de.checkpoint().unwrap();
+    drop(de);
+    std::fs::OpenOptions::new().write(true).open(tmp.path().join("disk1.img")).unwrap().set_len(8 * 1024 * 1024).unwrap();
+
+    let mut grown = DiskEngine::open(&cfg_path).unwrap();
+    let disk = grown.status().unwrap().pool.disks.into_iter().find(|disk| disk.disk_id == 1).unwrap();
+    assert_eq!(disk.capacity_bytes, 8 * 1024 * 1024);
+    assert_eq!(stored_descriptors(&grown).get(1).unwrap().bucket_count, 4, "unchanged until a checkpoint");
+    grown.checkpoint().unwrap();
+    assert_eq!(stored_descriptors(&grown).get(1).unwrap().bucket_count, 8);
+}
+
+#[test]
+fn changing_a_disk_tier_rewrites_no_superblock_and_survives_reopen() {
+    let tmp = TempDir::new().unwrap();
+    let (cfg, cfg_path) = pool_of(&tmp, 2);
+    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    let superblocks = || -> Vec<u8> {
+        ["disk0.img", "disk1.img"]
+            .iter()
+            .flat_map(|name| {
+                let bytes = std::fs::read(tmp.path().join(name)).unwrap();
+                [&bytes[..8192], &bytes[bytes.len() - 4096..]].concat()
+            })
+            .collect()
+    };
+    let before = superblocks();
+    de.set_disk_tier(1, StorageTier::Glacier).unwrap();
+    assert_eq!(superblocks(), before, "no superblock copy changed");
+    drop(de);
+    let reopened = DiskEngine::open(&cfg_path).unwrap();
+    assert_eq!(reopened.pool.descriptors().get(1).unwrap().tier, StorageTier::Glacier);
+}
+
 #[test]
 fn disk_engine_status_carries_index_sizes() {
     let tmp = TempDir::new().unwrap();
@@ -2294,7 +2402,7 @@ fn all_twelve_migrated_structures_round_trip_together() {
     use mimisbrunnr_storage::BtreeKind::*;
     let trees: Vec<_> = committed.entries().iter().map(|entry| entry.tree).collect();
     let mut every_tree =
-        [ObjectTable, Forward, TermDictionary, TermTable, Ontology, Subscriptions, Sequences, ChunkIndex, Backpointer, PlacementRules];
+        [ObjectTable, Forward, TermDictionary, TermTable, Ontology, Subscriptions, Sequences, ChunkIndex, Backpointer, DiskDescriptors, PlacementRules];
     every_tree.sort_by_key(|tree| *tree as u16);
     assert_eq!(trees, every_tree);
     assert_eq!(de2.engine.chunk_index.chunk_count(), 1);

@@ -733,19 +733,6 @@ pub struct RankedPage {
 const _: () = assert!(size_of::<RankedPage>() == 4096);
 
 // =====================================================================
-// POOL-DESIGN§1 inline-disks limit — must match Superblock's PoolStateRoot.inline_disks
-// array length and the doc's "disk_count ≤ 12 → inline" rule.
-// =====================================================================
-pub const INLINE_DISK_LIMIT: usize = 12;
-const _: () = assert!(
-    size_of::<PoolStateRoot>()
-        == size_of::<BlockHeader>()
-            + 4 + 4                                          // disk_count + cluster_node_count
-            + INLINE_DISK_LIMIT * size_of::<DiskDescriptorOnDisk>()
-            + 980 + 4                                        // _reserved + trailing_crc
-);
-
-// =====================================================================
 // INDEX-DESIGN§4.3 ChunkIndexLeafEntry — 56 B
 // `blob` is a BlobRef (ENGINE-DESIGN§1.2): chunk-extent freshness comes from the
 // owning bucket's generation at deref time, not from a per-pointer gen
@@ -816,47 +803,40 @@ const _: () = assert!(CHUNK_LIST_HEAD_ENTRIES == CHUNK_LIST_ENTRIES);  // same a
 // (`Attr(unix-path, Text)`). Nothing here to validate at the layout level.
 
 // =====================================================================
-// POOL-DESIGN§1 DiskDescriptorOnDisk — 256 B (path: [u8; 192])
-// path_len = number of valid UTF-8 bytes in path[]; remainder zero-padded.
-// 192 B path covers full /dev/disk/by-id/... names, NVMe-oF discovery URLs,
-// long S3/HTTP endpoints, etc.
+// POOL-DESIGN§1.1 DiskDescriptor — 40 B head, then buckets_root and freespace_root,
+// each a NodePtr of 16 × R bytes: 40 + 32 × R bytes, keyed by disk_id: u16 in the
+// DiskDescriptors tree.
 // =====================================================================
 #[repr(C)]
-pub struct DiskDescriptorOnDisk {
-    pub disk_id: u16,
-    pub media_type: u8,
-    pub tier: u8,
-    pub state: u8,
-    pub _pad0: u8,
-    pub path_len: u8,
-    pub _pad1: u8,
-    pub capacity_bytes: u64,
-    pub used_bytes: u64,
-    pub bucket_count: u32,
-    pub first_usable_bucket: u32,
-    pub buckets_root: BlockRef,
-    pub freespace_root: BlockRef,
-    pub path: [u8; 192],
+pub struct DiskDescriptorHead {
+    pub disk_uuid: [u8; 16],                    // [0..16]
+    pub media_type: u8,                         // [16..17]  MediaType: NVMe 0 … Remote 5
+    pub tier: u8,                               // [17..18]  StorageTier
+    pub state: u8,                              // [18..19]  DiskState
+    pub flags: u8,                              // [19..20]  DISK_FLAG_ROTATIONAL = 1
+    pub bucket_count: u32,                      // [20..24]
+    pub read_errors: u32,                       // [24..28]
+    pub write_errors: u32,                      // [28..32]
+    pub checksum_errors: u32,                   // [32..36]
+    pub repaired: u32,                          // [36..40]
 }
-const _: () = assert!(size_of::<DiskDescriptorOnDisk>() == 256);
+const _: () = assert!(size_of::<DiskDescriptorHead>() == 40);
+const _: () = assert!(std::mem::offset_of!(DiskDescriptorHead, bucket_count) == 20);
+pub const fn disk_descriptor_size(metadata_replicas: usize) -> usize {
+    size_of::<DiskDescriptorHead>() + 2 * 16 * metadata_replicas
+}
+const _: () = assert!(disk_descriptor_size(1) == 72);
 
 // =====================================================================
-// POOL-DESIGN§1 PoolStateRoot — 4096 B
-// Hybrid disk storage:
-//   disk_count ≤ 12: all disks live in inline_disks[0..disk_count];
-//                    RootPointer.disks_overflow_root is zero.
-//   disk_count > 12: all disks live in the disks-overflow B+ tree
-//                    (BtreeKind::DiskDescriptors) keyed by disk_id;
-//                    inline_disks[] is unused. Crossing the threshold
-//                    migrates the inline contents into the tree.
+// PoolStateRoot — 4096 B of pool-wide scalars at block 4 of the primary disk, until the
+// POOL-DESIGN§1.2 PoolStateRecord replaces it.
 // =====================================================================
 #[repr(C)]
 pub struct PoolStateRoot {
     pub header: BlockHeader,                        //   32 B
     pub disk_count: u32,                            //    4 B
     pub cluster_node_count: u32,                    //    4 B
-    pub inline_disks: [DiskDescriptorOnDisk; 12],   // 3072 B  (12 × 256)
-    pub _reserved: [u8; 980],                       //  980 B  (room for pool-wide tunables)
+    pub _reserved: [u8; 4052],                      // 4052 B
     pub trailing_crc: u32,                          //    4 B
 }
 const _: () = assert!(size_of::<PoolStateRoot>() == 4096);

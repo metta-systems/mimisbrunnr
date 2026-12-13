@@ -333,11 +333,10 @@ fn collect_disks(engine: &DiskEngine, cfg: &PoolConfig) -> Vec<DiskSummary> {
     let primary_id = cfg.primary().map(|d| d.id);
     let mut out = Vec::with_capacity(cfg.disks.len());
     for entry in &cfg.disks {
-        let runtime = engine.pool.runtime(entry.id);
-        let used = runtime.map(|r| r.used_bytes).unwrap_or(0);
-        let state = runtime
-            .map(|r| format!("{:?}", r.state))
-            .unwrap_or_else(|| "Unknown".to_string());
+        let status = engine.pool.status();
+        let disk_status = status.disks.iter().find(|disk| disk.disk_id == entry.id);
+        let used = disk_status.map_or(0, |disk| disk.used_bytes);
+        let state = disk_status.map_or_else(|| "Unknown".to_string(), |disk| format!("{:?}", disk.state));
         let (sb, root) = if Some(entry.id) == primary_id {
             (Some(superblock_view(&engine.superblock)), Some(root_list_view(engine.committed_root())))
         } else {
@@ -346,8 +345,8 @@ fn collect_disks(engine: &DiskEngine, cfg: &PoolConfig) -> Vec<DiskSummary> {
         out.push(DiskSummary {
             disk_id: entry.id,
             path: entry.path.clone(),
-            media_type: entry.media_type,
-            tier: entry.tier,
+            media_type: disk_status.map_or(entry.media_type, |disk| disk.media_type),
+            tier: disk_status.map_or(entry.tier, |disk| disk.tier),
             capacity_bytes: entry.capacity_bytes,
             used_bytes: used,
             state,

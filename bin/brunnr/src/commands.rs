@@ -262,15 +262,16 @@ fn print_status(s: &EngineStatus) {
         "  {:>4} {:<10} {:<10} {:<6} {:>14} {:>14}",
         "id", "state", "media", "tier", "capacity", "used"
     );
-    for (id, state, media, tier, cap, used) in &s.pool.disks {
+    for disk in &s.pool.disks {
         println!(
-            "  {:>4} {:<10} {:<10} {:<6} {:>14} {:>14}",
-            id,
-            state.name(),
-            media.name(),
-            tier.name(),
-            cap,
-            used
+            "  {:>4} {:<10} {:<10} {:<6} {:>14} {:>14}{}",
+            disk.disk_id,
+            disk.state.name(),
+            disk.media_type.name(),
+            disk.tier.name(),
+            disk.capacity_bytes,
+            disk.used_bytes,
+            if disk.present { "" } else { "  (device missing)" }
         );
     }
 
@@ -363,9 +364,7 @@ pub fn cmd_remove_disk(config_path: &Path, target: &str) -> Result<(), BrunnrErr
     );
     // Sanity-check the runtime state we just wrote.
     let s = de.status()?;
-    if let Some((_, state, _, _, _, _)) = s.pool.disks.iter().find(|(id, ..)| *id == disk_id)
-        && *state == DiskState::Draining
-    {
+    if s.pool.disks.iter().any(|disk| disk.disk_id == disk_id && disk.state == DiskState::Draining) {
         println!("Confirmed: disk {disk_id} is now Draining.");
     }
     Ok(())
@@ -748,8 +747,7 @@ mod tests {
 
         let de = DiskEngine::open(&cfg).unwrap();
         let s = de.status().unwrap();
-        let (_, state, _, _, _, _) = s.pool.disks.iter().find(|(id, ..)| *id == 1).unwrap();
-        assert_eq!(*state, DiskState::Draining);
+        assert_eq!(s.pool.disks.iter().find(|disk| disk.disk_id == 1).unwrap().state, DiskState::Draining);
     }
 
     #[test]
@@ -774,8 +772,7 @@ mod tests {
 
         let de = DiskEngine::open(&cfg).unwrap();
         let s = de.status().unwrap();
-        let (_, state, _, _, _, _) = s.pool.disks.iter().find(|(id, ..)| *id == 1).unwrap();
-        assert_eq!(*state, DiskState::Draining);
+        assert_eq!(s.pool.disks.iter().find(|disk| disk.disk_id == 1).unwrap().state, DiskState::Draining);
     }
 
     #[test]

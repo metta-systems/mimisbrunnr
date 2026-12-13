@@ -30,7 +30,7 @@
 //!
 //! Per ALLOCATION-DESIGN§1.2 / ALLOCATION-DESIGN§1.4 the bucket alloc table and freespace LRU
 //! are actually **per-disk** B+ trees rooted at
-//! `DiskDescriptorOnDisk.{buckets_root, freespace_root}`. For now both
+//! `DiskDescriptor.{buckets_root, freespace_root}`. For now both
 //! are one pool-scoped region in the index zone; the wire
 //! keys already carry `disk_id` so the per-disk split (ALLOCATION4,
 //! ALLOCATION5) is a layout-only change with no on-disk format break. The
@@ -211,7 +211,8 @@ fn find_committed_root(entries: &[WalEntry]) -> Result<RootList, EngineError> {
 use mimisbrunnr_cache::BlockCache;
 use mimisbrunnr_ontology::{CompiledModule, InstallResult, OntologyModule, OntologyState, ScrubPolicy};
 use mimisbrunnr_pool::{
-    DiskConfigEntry, INDEX_AREA_LENGTH, INDEX_AREA_OFFSET, PlacementRuleSet, PoolConfig, PoolManager, PoolStatus,
+    DiskConfigEntry, DiskDescriptorSet, INDEX_AREA_LENGTH, INDEX_AREA_OFFSET, PlacementRuleSet, PoolConfig, PoolManager,
+    PoolStatus,
 };
 use mimisbrunnr_storage::{
     BLOCK_SIZE, BlockDevice, BlockRef, BtreeKind, BucketAllocTable, BucketAllocator, BucketKind, CheckpointHint,
@@ -636,6 +637,7 @@ impl DiskEngine {
         // Placement rules name tags by uid (QUERY-DESIGN§1.2).
         let ontology = &self.engine.ontology;
         self.pool.placement_rules_mut().flush_to_region(dev, &mut place, &|tag| ontology.uids.get(&tag).copied())?;
+        self.pool.descriptors_mut().flush_to_region(dev, &mut place, usize::from(METADATA_REPLICAS))?;
         drop(place);
         // The new regions count as live in the table this checkpoint writes; should the root
         // not commit, they only leak until mount recounts live sectors.
@@ -698,10 +700,16 @@ impl DiskEngine {
         self.load_placement_rules()
     }
 
-    /// Load the placement rules the active root names, resolving their
-    /// queries' tag uids through the ontology; a root without the slot
-    /// leaves the rule set empty.
+    /// Load the disk descriptors and placement rules the committed root names, resolving the
+    /// rules' tag uids through the ontology; a root without the entry leaves the pool's own.
     fn load_placement_rules(&mut self) -> Result<(), EngineError> {
+        // The disk descriptors first: what the pool decided about each disk (POOL-DESIGN§1.1).
+        let descriptors = self.root.first_copy(BtreeKind::DiskDescriptors);
+        if !descriptors.is_null() {
+            let offset = block_ref_offset(descriptors, primary_addressing(&self.superblock))?;
+            let stored = DiskDescriptorSet::load_from_region(self.primary_device.as_ref(), offset, usize::from(METADATA_REPLICAS))?;
+            self.pool.adopt_descriptors(stored)?;
+        }
         let root = self.root.first_copy(BtreeKind::PlacementRules);
         if root.is_null() {
             return Ok(());
@@ -884,19 +892,27 @@ impl DiskEngine {
         // manager persist its authoritative copy.
         self.config = self.pool.config().clone();
         self.pool.save_config(&self.config_path)?;
+        // The new descriptor commits with a checkpoint (POOL-DESIGN§1.2).
+        self.checkpoint()?;
         Ok(id)
     }
 
+    /// Begin removing disk `id` (its descriptor goes `Draining`), committed by a checkpoint.
     pub fn remove_disk(&mut self, id: DiskId) -> Result<(), EngineError> {
         if self.read_only {
             return Err(EngineError::ReadOnly);
         }
         self.pool.remove_disk(id)?;
-        // The pool wrote its state around the cache.
-        self.primary_device.clear();
-        self.config = self.pool.config().clone();
-        self.pool.save_config(&self.config_path)?;
-        Ok(())
+        self.checkpoint()
+    }
+
+    /// Set disk `id`'s tier, committed by a checkpoint; no superblock is written.
+    pub fn set_disk_tier(&mut self, id: DiskId, tier: mimisbrunnr_types::StorageTier) -> Result<(), EngineError> {
+        if self.read_only {
+            return Err(EngineError::ReadOnly);
+        }
+        self.pool.set_tier(id, tier)?;
+        self.checkpoint()
     }
 
     pub fn status(&self) -> Result<EngineStatus, EngineError> {
@@ -1341,7 +1357,7 @@ impl DiskEngine {
 ///
 /// The allocation tables (`bucket_alloc`, `freespace_lru`) stay at fixed offsets in the index
 /// area; per ALLOCATION-DESIGN§1.2 they're rooted per disk
-/// (`DiskDescriptorOnDisk.{buckets_root, freespace_root}`) — ALLOCATION4 / ALLOCATION5.
+/// (`DiskDescriptor.{buckets_root, freespace_root}`) — ALLOCATION4 / ALLOCATION5.
 fn load_all_regions(
     engine: &mut Engine,
     device: &Arc<PrimaryDevice>,

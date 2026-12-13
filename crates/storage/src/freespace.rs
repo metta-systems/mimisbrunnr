@@ -1,7 +1,7 @@
 //! Freespace LRU mirror (ALLOCATION-DESIGN§1.4).
 //!
 //! Per ALLOCATION-DESIGN§1.4 each disk has its own BTREE-DESIGN§1 B+ tree rooted at
-//! `DiskDescriptorOnDisk.freespace_root`, keyed by
+//! `DiskDescriptor.freespace_root`, keyed by
 //! `(fragmentation_band: u8, bucket_no: u32)`. The allocator uses band
 //! 0 for the foreground fast path, band 255 for the most-fragmented end,
 //! and copygc walks the high bands to reclaim space.

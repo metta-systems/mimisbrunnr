@@ -3,8 +3,8 @@
 //! Implements:
 //!
 //! - SPECIFICATION-DESIGN§8 — pool topology, semantic placement rules, disk operations.
-//! - POOL-DESIGN§1 — `PoolStateRoot` (4 KiB), `DiskDescriptorOnDisk` (256 B)
-//!   wire layouts.
+//! - POOL-DESIGN§1.1 — disk descriptors in their tree; the `PoolStateRoot` block of pool-wide
+//!   scalars until POOL3.
 //! - SPECIFICATION-DESIGN§15 — per-pool TOML configuration (`pool.toml`).
 //!
 //! The logical enums (`MediaType`, `StorageTier`, `DiskState`, the logical
@@ -23,15 +23,12 @@ mod tier;
 
 pub use {
     config::{DiskConfigEntry, PoolConfig},
-    disk::{DISK_DESCRIPTOR_ON_DISK_SIZE, DISK_PATH_INLINE_LEN, DiskDescriptorOnDisk},
+    disk::{DISK_FLAG_ROTATIONAL, DiskDescriptor, DiskDescriptorHead, DiskDescriptorSet},
     error::PoolError,
     placement::{
         PLACEMENT_RULE_RECORD_VERSION, PLACEMENT_RULES_REGION_SIZE, PlacementRuleSet, decode_rule,
         encode_rule,
     },
-    pool::{
-        DISKS_OVERFLOW_REGION_SIZE, POOL_STATE_ROOT_INLINE_DISKS, POOL_STATE_ROOT_SIZE,
-        PoolStateRoot, flush_disks_overflow_to_region, load_disks_overflow_from_region,
-    },
-    tier::{DiskRuntime, INDEX_AREA_LENGTH, INDEX_AREA_OFFSET, PoolManager, PoolStatus, TierBreakdown},
+    pool::{POOL_STATE_ROOT_SIZE, PoolStateRoot},
+    tier::{DiskRuntime, DiskStatus, INDEX_AREA_LENGTH, INDEX_AREA_OFFSET, PoolManager, PoolStatus, TierBreakdown},
 };

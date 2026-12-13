@@ -35,12 +35,6 @@ pub enum PoolError {
     #[error("placement rule kind {0:#04x} is not supported yet")]
     UnsupportedPlacementRule(u64),
 
-    #[error("disk path too long: {len} bytes (max {max})")]
-    DiskPathTooLong { len: usize, max: usize },
-
-    #[error("invalid disk path UTF-8")]
-    InvalidDiskPathUtf8,
-
     #[error("invalid media type discriminant: {0}")]
     InvalidMediaType(u8),
 
@@ -59,8 +53,13 @@ pub enum PoolError {
     #[error("disk id {0} already present in pool")]
     DuplicateDiskId(DiskId),
 
-    #[error("more than {max} disks: {count}; B+ tree spillover not yet implemented")]
-    DiskOverflowUnsupported { count: u32, max: u32 },
+    /// The disk holding the journal is absent: the pool cannot open without it.
+    #[error("the disk holding the journal, {0}, is missing")]
+    JournalDiskMissing(DiskId),
+
+    /// A stored descriptor names a different device than the one opened as its disk.
+    #[error("disk {0}'s device does not match its descriptor's disk_uuid")]
+    ForeignDisk(DiskId),
 
     #[error("node id mismatch on disk {disk}: pool says {pool}, disk says {disk_says}")]
     NodeIdMismatch {

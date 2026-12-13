@@ -1,343 +1,306 @@
-//! On-disk per-disk descriptor (POOL-DESIGN§1).
-//!
-//! Wire layout for a single disk in the inline `PoolStateRoot.inline_disks[]`
-//! array (or, for >12 disks, in the `BtreeKind::DiskDescriptors` overflow tree
-//! — not yet implemented in this phase).
+//! Disk descriptors (POOL-DESIGN§1.1): one per disk the pool has ever added, keyed by `disk_id`,
+//! in the `DiskDescriptors` tree the root list names.
 
 use {
     bytemuck::{Pod, Zeroable},
-    mimisbrunnr_storage::BlockRef,
+    mimisbrunnr_storage::{
+        BlockDevice, BtreeKind, NODE_PTR_COPY_SIZE, NodePtr, StorageError,
+        region::{Placer, Region, RegionParams, RunEntry},
+    },
     mimisbrunnr_types::{DiskId, DiskState, MediaType, StorageTier},
-    serde::{Deserialize, Serialize},
     static_assertions::const_assert_eq,
+    std::collections::BTreeMap,
 };
 
 use crate::error::PoolError;
 
-/// Inline UTF-8 path field width inside [`DiskDescriptorOnDisk`].
-pub const DISK_PATH_INLINE_LEN: usize = 192;
+/// Seek-bound: reconcile sweeps it in physical order.
+pub const DISK_FLAG_ROTATIONAL: u8 = 1 << 0;
 
-/// Total byte size of one [`DiskDescriptorOnDisk`].
-pub const DISK_DESCRIPTOR_ON_DISK_SIZE: usize = 256;
-
-// ------------------------------------------------------------------------
-// Discriminator encoding for the small enums
-// ------------------------------------------------------------------------
-//
-// `MediaType`, `StorageTier`, and `DiskState` live as logical enums in
-// `mimisbrunnr-types`. Their on-disk byte values are pinned here so the
-// wire format never silently drifts if the enum gets new variants.
-
-const MEDIA_TYPE_NVME: u8 = 0;
-const MEDIA_TYPE_SSD: u8 = 1;
-const MEDIA_TYPE_HDD: u8 = 2;
-const MEDIA_TYPE_SMR_HDD: u8 = 3;
-const MEDIA_TYPE_REMOTE: u8 = 4;
-
-#[inline]
-pub(crate) fn media_type_to_u8(m: MediaType) -> u8 {
-    match m {
-        MediaType::NVMe => MEDIA_TYPE_NVME,
-        MediaType::Ssd => MEDIA_TYPE_SSD,
-        MediaType::Hdd => MEDIA_TYPE_HDD,
-        MediaType::SmrHdd => MEDIA_TYPE_SMR_HDD,
-        MediaType::Remote => MEDIA_TYPE_REMOTE,
-    }
-}
-
-#[inline]
-pub(crate) fn media_type_from_u8(v: u8) -> Result<MediaType, PoolError> {
-    Ok(match v {
-        MEDIA_TYPE_NVME => MediaType::NVMe,
-        MEDIA_TYPE_SSD => MediaType::Ssd,
-        MEDIA_TYPE_HDD => MediaType::Hdd,
-        MEDIA_TYPE_SMR_HDD => MediaType::SmrHdd,
-        MEDIA_TYPE_REMOTE => MediaType::Remote,
-        other => return Err(PoolError::InvalidMediaType(other)),
-    })
-}
-
-const DISK_STATE_ONLINE: u8 = 0;
-const DISK_STATE_DRAINING: u8 = 1;
-const DISK_STATE_REMOVED: u8 = 2;
-const DISK_STATE_FAULTED: u8 = 3;
-
-#[inline]
-pub(crate) fn disk_state_to_u8(s: DiskState) -> u8 {
-    match s {
-        DiskState::Online => DISK_STATE_ONLINE,
-        DiskState::Draining => DISK_STATE_DRAINING,
-        DiskState::Removed => DISK_STATE_REMOVED,
-        DiskState::Faulted => DISK_STATE_FAULTED,
-    }
-}
-
-#[inline]
-pub(crate) fn disk_state_from_u8(v: u8) -> Result<DiskState, PoolError> {
-    Ok(match v {
-        DISK_STATE_ONLINE => DiskState::Online,
-        DISK_STATE_DRAINING => DiskState::Draining,
-        DISK_STATE_REMOVED => DiskState::Removed,
-        DISK_STATE_FAULTED => DiskState::Faulted,
-        other => return Err(PoolError::InvalidDiskState(other)),
-    })
-}
-
-// ------------------------------------------------------------------------
-// DiskDescriptorOnDisk — 256 bytes, POOL-DESIGN§1
-// ------------------------------------------------------------------------
-
-/// Per-disk on-disk descriptor record. **256 bytes.** POOL-DESIGN§1 lines
-/// 2155–2172.
-///
-/// Field layout (offsets in bytes):
-///
-/// | range       | field                  |
-/// |-------------|------------------------|
-/// | `[0..2]`    | `disk_id` (u16)        |
-/// | `[2..3]`    | `media_type` (u8)      |
-/// | `[3..4]`    | `tier` (u8)            |
-/// | `[4..5]`    | `state` (u8)           |
-/// | `[5..6]`    | `_pad0`                |
-/// | `[6..7]`    | `path_len` (u8)        |
-/// | `[7..8]`    | `_pad1`                |
-/// | `[8..16]`   | `capacity_bytes` (u64) |
-/// | `[16..24]`  | `used_bytes` (u64)     |
-/// | `[24..28]`  | `bucket_count` (u32)   |
-/// | `[28..32]`  | `first_usable_bucket` (u32) |
-/// | `[32..48]`  | `buckets_root: BlockRef` |
-/// | `[48..64]`  | `freespace_root: BlockRef` |
-/// | `[64..256]` | `path[192]`            |
+/// The fixed head of a [`DiskDescriptor`], before its two `NodePtr`s.
 #[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable, Debug)]
-pub struct DiskDescriptorOnDisk {
-    pub disk_id: u16,         // [0..2]
-    pub media_type: u8,       // [2..3]
-    pub tier: u8,             // [3..4]
-    pub state: u8,            // [4..5]
-    pub _pad0: u8,            // [5..6]
-    pub path_len: u8,         // [6..7]
-    pub _pad1: u8,            // [7..8]
-    pub capacity_bytes: u64,  // [8..16]
-    pub used_bytes: u64,      // [16..24]
-    pub bucket_count: u32,    // [24..28]
-    pub first_usable_bucket: u32, // [28..32]
-    pub buckets_root: BlockRef,   // [32..48]
-    pub freespace_root: BlockRef, // [48..64]
-    pub path: [u8; DISK_PATH_INLINE_LEN], // [64..256]
+#[derive(Clone, Copy, Pod, Zeroable, Debug, Default, PartialEq, Eq)]
+pub struct DiskDescriptorHead {
+    pub disk_uuid: [u8; 16],  //  [0..16]   matches the device's Superblock.disk_uuid
+    pub media_type: u8,       // [16..17]   MediaType
+    pub tier: u8,             // [17..18]   StorageTier
+    pub state: u8,            // [18..19]   DiskState
+    pub flags: u8,            // [19..20]   DISK_FLAG_*
+    pub bucket_count: u32,    // [20..24]   copy of the device's capacity in buckets
+    pub read_errors: u32,     // [24..28]
+    pub write_errors: u32,    // [28..32]
+    pub checksum_errors: u32, // [32..36]
+    pub repaired: u32,        // [36..40]
 }
 
-const_assert_eq!(
-    core::mem::size_of::<DiskDescriptorOnDisk>(),
-    DISK_DESCRIPTOR_ON_DISK_SIZE
-);
+const_assert_eq!(core::mem::size_of::<DiskDescriptorHead>(), 40);
+const_assert_eq!(core::mem::offset_of!(DiskDescriptorHead, bucket_count), 20);
+const_assert_eq!(core::mem::offset_of!(DiskDescriptorHead, repaired), 36);
 
-// ---------- Serialize / Deserialize via bytemuck ----------
-//
-// `DiskDescriptorOnDisk` is `#[repr(C)] Pod` with a spec-pinned
-// 256 B layout (POOL-DESIGN§1). Round-trip the byte image rather than
-// per-field tags so the CBOR wire form mirrors the on-disk POD layout
-// exactly. Used by the `disks_overflow_root` sorted-run path.
+/// What the pool decides about one disk (POOL-DESIGN§1.1); 40 + 32 × R bytes on disk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiskDescriptor {
+    pub disk_uuid: [u8; 16],
+    pub media_type: MediaType,
+    pub tier: StorageTier,
+    pub state: DiskState,
+    pub flags: u8,
+    pub bucket_count: u32,
+    pub read_errors: u32,
+    pub write_errors: u32,
+    pub checksum_errors: u32,
+    pub repaired: u32,
+    /// The disk's bucket alloc table, `None` until it has one. TODO(ALLOCATION4).
+    pub buckets_root: Option<NodePtr>,
+    /// The disk's freespace LRU, `None` until it has one. TODO(ALLOCATION5).
+    pub freespace_root: Option<NodePtr>,
+}
 
-impl Serialize for DiskDescriptorOnDisk {
-    fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
-        ser.serialize_bytes(bytemuck::bytes_of(self))
+impl DiskDescriptor {
+    /// A descriptor for a newly added disk: no errors, no allocation roots yet.
+    pub fn new(disk_uuid: [u8; 16], media_type: MediaType, tier: StorageTier, bucket_count: u32) -> Self {
+        let rotational = matches!(media_type, MediaType::Hdd | MediaType::SmrHdd);
+        Self {
+            disk_uuid,
+            media_type,
+            tier,
+            state: DiskState::Online,
+            flags: if rotational { DISK_FLAG_ROTATIONAL } else { 0 },
+            bucket_count,
+            read_errors: 0,
+            write_errors: 0,
+            checksum_errors: 0,
+            repaired: 0,
+            buckets_root: None,
+            freespace_root: None,
+        }
+    }
+
+    /// Bytes of a descriptor whose `NodePtr`s have `replicas` copies.
+    pub fn encoded_len(replicas: usize) -> usize {
+        size_of::<DiskDescriptorHead>() + 2 * NODE_PTR_COPY_SIZE * replicas
+    }
+
+    /// The descriptor's bytes, its `NodePtr`s `replicas` copies wide; an absent root is zero.
+    pub fn encode(&self, replicas: usize) -> Result<Vec<u8>, PoolError> {
+        let head = DiskDescriptorHead {
+            disk_uuid: self.disk_uuid,
+            media_type: self.media_type as u8,
+            tier: self.tier as u8,
+            state: self.state as u8,
+            flags: self.flags,
+            bucket_count: self.bucket_count,
+            read_errors: self.read_errors,
+            write_errors: self.write_errors,
+            checksum_errors: self.checksum_errors,
+            repaired: self.repaired,
+        };
+        let mut bytes = bytemuck::bytes_of(&head).to_vec();
+        for root in [&self.buckets_root, &self.freespace_root] {
+            match root {
+                Some(root) if root.replicas() == replicas => bytes.extend_from_slice(&root.to_bytes()),
+                Some(root) => return Err(StorageError::InvalidReplicaCount { replicas: root.replicas() }.into()),
+                None => bytes.resize(bytes.len() + NODE_PTR_COPY_SIZE * replicas, 0),
+            }
+        }
+        Ok(bytes)
+    }
+
+    /// Read a descriptor of `replicas`-wide `NodePtr`s; an unknown enum value or a wrong
+    /// length is a defined error.
+    pub fn decode(bytes: &[u8], replicas: usize) -> Result<Self, PoolError> {
+        if bytes.len() != Self::encoded_len(replicas) {
+            return Err(StorageError::RegionCorrupt("disk descriptor length does not match the replica count").into());
+        }
+        let (head, roots) = bytes.split_at(size_of::<DiskDescriptorHead>());
+        let head: DiskDescriptorHead = bytemuck::pod_read_unaligned(head);
+        let (buckets, freespace) = roots.split_at(NODE_PTR_COPY_SIZE * replicas);
+        let root = |encoded: &[u8]| -> Result<Option<NodePtr>, PoolError> {
+            if encoded.iter().all(|&byte| byte == 0) {
+                Ok(None)
+            } else {
+                Ok(Some(NodePtr::decode(encoded, replicas)?))
+            }
+        };
+        Ok(Self {
+            disk_uuid: head.disk_uuid,
+            media_type: MediaType::from_u8(head.media_type).ok_or(PoolError::InvalidMediaType(head.media_type))?,
+            tier: StorageTier::from_u8(head.tier).ok_or(PoolError::InvalidStorageTier(head.tier))?,
+            state: DiskState::from_u8(head.state).ok_or(PoolError::InvalidDiskState(head.state))?,
+            flags: head.flags,
+            bucket_count: head.bucket_count,
+            read_errors: head.read_errors,
+            write_errors: head.write_errors,
+            checksum_errors: head.checksum_errors,
+            repaired: head.repaired,
+            buckets_root: root(buckets)?,
+            freespace_root: root(freespace)?,
+        })
     }
 }
 
-impl<'de> Deserialize<'de> for DiskDescriptorOnDisk {
-    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
-        use serde::de::{Error, SeqAccess, Visitor};
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = Vec<u8>;
-            fn expecting(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
-                f.write_str("byte string")
+/// Region size of the `DiskDescriptors` tree: 256 KiB.
+const REGION_SIZE_LOG2: u8 = 18;
+
+/// Every disk's descriptor by `disk_id`, with the images its region holds so a flush writes
+/// only what changed.
+#[derive(Clone, Debug, Default)]
+pub struct DiskDescriptorSet {
+    descriptors: BTreeMap<DiskId, DiskDescriptor>,
+    /// Region offset and the images it holds, as last flushed or loaded.
+    persisted: Option<(u64, BTreeMap<DiskId, Vec<u8>>)>,
+}
+
+impl DiskDescriptorSet {
+    pub fn get(&self, disk_id: DiskId) -> Option<&DiskDescriptor> {
+        self.descriptors.get(&disk_id)
+    }
+
+    pub fn get_mut(&mut self, disk_id: DiskId) -> Option<&mut DiskDescriptor> {
+        self.descriptors.get_mut(&disk_id)
+    }
+
+    pub fn insert(&mut self, disk_id: DiskId, descriptor: DiskDescriptor) {
+        self.descriptors.insert(disk_id, descriptor);
+    }
+
+    /// The descriptors in `disk_id` order.
+    pub fn iter(&self) -> impl Iterator<Item = (DiskId, &DiskDescriptor)> {
+        self.descriptors.iter().map(|(id, descriptor)| (*id, descriptor))
+    }
+
+    pub fn len(&self) -> usize {
+        self.descriptors.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.descriptors.is_empty()
+    }
+
+    /// Write the descriptors changed since the last flush or load as one run of the set's
+    /// region; a set not yet written, or a region too full for the run, writes every
+    /// descriptor to a fresh region `place` allocates. Returns the descriptors written.
+    pub fn flush_to_region<D: BlockDevice>(
+        &mut self,
+        device: &D,
+        place: &mut Placer<'_>,
+        replicas: usize,
+    ) -> Result<usize, PoolError> {
+        let records = self
+            .descriptors
+            .iter()
+            .map(|(id, descriptor)| Ok((*id, descriptor.encode(replicas)?)))
+            .collect::<Result<BTreeMap<_, _>, PoolError>>()?;
+        if self.persisted.is_none() && records.is_empty() {
+            return Ok(0);
+        }
+        if let Some((offset, persisted)) = &self.persisted {
+            let offset = *offset;
+            let mut changes: Vec<(DiskId, RunEntry<'_>)> = records
+                .iter()
+                .filter(|(key, bytes)| persisted.get(*key) != Some(*bytes))
+                .map(|(key, bytes)| (*key, RunEntry::Value(bytes)))
+                .collect();
+            changes.extend(persisted.keys().filter(|key| !records.contains_key(*key)).map(|key| (*key, RunEntry::Whiteout)));
+            changes.sort_by_key(|(key, _)| *key);
+            let written = changes.len();
+            if written == 0 {
+                return Ok(0);
             }
-            fn visit_bytes<E: Error>(self, v: &[u8]) -> Result<Self::Value, E> {
-                Ok(v.to_vec())
-            }
-            fn visit_byte_buf<E: Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
-                Ok(v)
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                let mut out = Vec::new();
-                while let Some(b) = seq.next_element::<u8>()? {
-                    out.push(b);
+            let mut region = Region::open(device, offset, BtreeKind::DiskDescriptors)?;
+            match region.append_entries(device, 0, &changes) {
+                Ok(()) => {
+                    drop(changes);
+                    self.persisted = Some((offset, records));
+                    return Ok(written);
                 }
-                Ok(out)
+                Err(StorageError::RegionFull { .. }) => {}
+                Err(error) => return Err(error.into()),
             }
         }
-        let bytes: Vec<u8> = de.deserialize_bytes(V)?;
-        if bytes.len() != DISK_DESCRIPTOR_ON_DISK_SIZE {
-            return Err(serde::de::Error::custom(format!(
-                "expected {DISK_DESCRIPTOR_ON_DISK_SIZE} bytes for DiskDescriptorOnDisk, got {}",
-                bytes.len()
-            )));
-        }
-        // TODO(POOL1): the CBOR byte proxy goes; the descriptor is copied out of its bytes.
-        let mut descriptor = <Self as bytemuck::Zeroable>::zeroed();
-        bytemuck::bytes_of_mut(&mut descriptor).copy_from_slice(&bytes);
-        Ok(descriptor)
+        let entries: Vec<(DiskId, RunEntry<'_>)> = records.iter().map(|(key, bytes)| (*key, RunEntry::Value(bytes))).collect();
+        let mut params = region_params();
+        let (offset, created_lsn) = place(&params)?;
+        params.created_lsn = created_lsn;
+        let mut region = Region::create(device, offset, params, &[])?;
+        region.append_entries(device, 0, &entries)?;
+        let written = entries.len();
+        drop(entries);
+        self.persisted = Some((offset, records));
+        Ok(written)
+    }
+
+    /// Load the descriptors of the region at `offset`, their `NodePtr`s `replicas` wide.
+    pub fn load_from_region<D: BlockDevice>(device: &D, offset: u64, replicas: usize) -> Result<Self, PoolError> {
+        let region = Region::open(device, offset, BtreeKind::DiskDescriptors)?;
+        let entries = region.entries::<D, DiskId>(device)?;
+        let descriptors = entries
+            .iter()
+            .map(|(id, bytes)| Ok((*id, DiskDescriptor::decode(bytes, replicas)?)))
+            .collect::<Result<BTreeMap<_, _>, PoolError>>()?;
+        let persisted = entries.into_iter().map(|(id, bytes)| (id, bytes.to_vec())).collect();
+        Ok(Self { descriptors, persisted: Some((offset, persisted)) })
     }
 }
 
-impl Default for DiskDescriptorOnDisk {
-    fn default() -> Self {
-        bytemuck::Zeroable::zeroed()
-    }
-}
-
-impl DiskDescriptorOnDisk {
-    /// Build a descriptor from logical fields.
-    ///
-    /// `path` must fit in `DISK_PATH_INLINE_LEN` bytes when UTF-8 encoded.
-    pub fn new(
-        disk_id: DiskId,
-        media_type: MediaType,
-        tier: StorageTier,
-        state: DiskState,
-        capacity_bytes: u64,
-        path: &str,
-    ) -> Result<Self, PoolError> {
-        let path_bytes = path.as_bytes();
-        if path_bytes.len() > DISK_PATH_INLINE_LEN {
-            return Err(PoolError::DiskPathTooLong {
-                len: path_bytes.len(),
-                max: DISK_PATH_INLINE_LEN,
-            });
-        }
-        let mut out: Self = bytemuck::Zeroable::zeroed();
-        out.disk_id = disk_id;
-        out.media_type = media_type_to_u8(media_type);
-        out.tier = tier as u8;
-        out.state = disk_state_to_u8(state);
-        out.path_len = path_bytes.len() as u8;
-        out.capacity_bytes = capacity_bytes;
-        out.used_bytes = 0;
-        out.bucket_count = 0;
-        out.first_usable_bucket = 0;
-        out.buckets_root = BlockRef::default();
-        out.freespace_root = BlockRef::default();
-        out.path[..path_bytes.len()].copy_from_slice(path_bytes);
-        Ok(out)
-    }
-
-    /// Decode the path bytes back to a `&str`. Returns
-    /// [`PoolError::InvalidDiskPathUtf8`] on bad UTF-8 and
-    /// [`PoolError::DiskPathTooLong`] if `path_len` exceeds the inline cap.
-    pub fn path_str(&self) -> Result<&str, PoolError> {
-        let len = self.path_len as usize;
-        if len > DISK_PATH_INLINE_LEN {
-            return Err(PoolError::DiskPathTooLong {
-                len,
-                max: DISK_PATH_INLINE_LEN,
-            });
-        }
-        std::str::from_utf8(&self.path[..len]).map_err(|_| PoolError::InvalidDiskPathUtf8)
-    }
-
-    /// Logical media type for this descriptor.
-    pub fn media_type_typed(&self) -> Result<MediaType, PoolError> {
-        media_type_from_u8(self.media_type)
-    }
-
-    /// Logical tier for this descriptor.
-    pub fn tier_typed(&self) -> Result<StorageTier, PoolError> {
-        let raw = self.tier;
-        StorageTier::from_u8(raw).ok_or(PoolError::InvalidStorageTier(raw))
-    }
-
-    /// Logical lifecycle state for this descriptor.
-    pub fn state_typed(&self) -> Result<DiskState, PoolError> {
-        disk_state_from_u8(self.state)
-    }
-
-    /// Strongly-typed `disk_id`.
-    pub fn disk_id_typed(&self) -> DiskId {
-        let raw = self.disk_id;
-        raw as DiskId
+fn region_params() -> RegionParams {
+    RegionParams {
+        kind: BtreeKind::DiskDescriptors,
+        level: 0,
+        region_size_log2: REGION_SIZE_LOG2,
+        node_seq: 0,
+        created_lsn: 0,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use {
+        super::*,
+        mimisbrunnr_storage::{BlockRef, FileBlockDevice, region::sequential_placer},
+        tempfile::NamedTempFile,
+    };
 
-    #[test]
-    fn size_is_256() {
-        assert_eq!(
-            core::mem::size_of::<DiskDescriptorOnDisk>(),
-            DISK_DESCRIPTOR_ON_DISK_SIZE
-        );
+    fn descriptor(byte: u8, media_type: MediaType) -> DiskDescriptor {
+        DiskDescriptor::new([byte; 16], media_type, StorageTier::Warm, 1024)
     }
 
     #[test]
-    fn round_trip_via_pod_cast() {
-        let d = DiskDescriptorOnDisk::new(
-            7,
-            MediaType::Hdd,
-            StorageTier::Cold,
-            DiskState::Draining,
-            1 << 32,
-            "/var/mimir/disk7.img",
-        )
-        .unwrap();
-
-        let bytes = bytemuck::bytes_of(&d);
-        assert_eq!(bytes.len(), DISK_DESCRIPTOR_ON_DISK_SIZE);
-
-        let back: &DiskDescriptorOnDisk = bytemuck::from_bytes(bytes);
-        let back_id = back.disk_id;
-        assert_eq!(back_id, 7);
-        assert_eq!(back.path_str().unwrap(), "/var/mimir/disk7.img");
-        assert_eq!(back.media_type_typed().unwrap(), MediaType::Hdd);
-        assert_eq!(back.tier_typed().unwrap(), StorageTier::Cold);
-        assert_eq!(back.state_typed().unwrap(), DiskState::Draining);
+    fn a_descriptor_is_40_plus_32_r_bytes_at_the_pinned_offsets() {
+        let mut disk = descriptor(7, MediaType::Hdd);
+        disk.state = DiskState::Draining;
+        disk.checksum_errors = 3;
+        disk.buckets_root = Some(NodePtr::new(&[BlockRef::new(0, 9, 1, 2)]).unwrap());
+        let bytes = disk.encode(1).unwrap();
+        assert_eq!(bytes.len(), 72);
+        assert_eq!(&bytes[0..16], &[7; 16]);
+        assert_eq!((bytes[16], bytes[17], bytes[18], bytes[19]), (3, 1, 1, DISK_FLAG_ROTATIONAL));
+        assert_eq!(&bytes[20..24], &1024u32.to_le_bytes());
+        assert_eq!(&bytes[32..36], &3u32.to_le_bytes());
+        assert_eq!(&bytes[56..72], &[0; 16], "no freespace root yet");
+        assert_eq!(DiskDescriptor::decode(&bytes, 1).unwrap(), disk);
+        assert_eq!(DiskDescriptor::encoded_len(3), 136);
+        let mut unknown = bytes.clone();
+        unknown[16] = 6;
+        assert!(matches!(DiskDescriptor::decode(&unknown, 1), Err(PoolError::InvalidMediaType(6))));
+        assert!(DiskDescriptor::decode(&bytes, 2).is_err(), "length disagrees with R");
     }
 
     #[test]
-    fn path_too_long_rejected() {
-        let too_long = "/".repeat(DISK_PATH_INLINE_LEN + 1);
-        let err = DiskDescriptorOnDisk::new(
-            1,
-            MediaType::Ssd,
-            StorageTier::Warm,
-            DiskState::Online,
-            1024,
-            &too_long,
-        )
-        .unwrap_err();
-        assert!(matches!(err, PoolError::DiskPathTooLong { .. }));
-    }
-
-    #[test]
-    fn invalid_media_type_decoding() {
-        let mut d: DiskDescriptorOnDisk = bytemuck::Zeroable::zeroed();
-        d.media_type = 99;
-        let err = d.media_type_typed().unwrap_err();
-        assert!(matches!(err, PoolError::InvalidMediaType(99)));
-    }
-
-    #[test]
-    fn invalid_state_decoding() {
-        let mut d: DiskDescriptorOnDisk = bytemuck::Zeroable::zeroed();
-        d.state = 200;
-        let err = d.state_typed().unwrap_err();
-        assert!(matches!(err, PoolError::InvalidDiskState(200)));
-    }
-
-    #[test]
-    fn empty_path_round_trips() {
-        let d = DiskDescriptorOnDisk::new(
-            0,
-            MediaType::Remote,
-            StorageTier::Glacier,
-            DiskState::Online,
-            0,
-            "",
-        )
-        .unwrap();
-        assert_eq!(d.path_str().unwrap(), "");
+    fn twenty_descriptors_round_trip_and_a_change_appends_one_entry() {
+        let file = NamedTempFile::new().unwrap();
+        let device = FileBlockDevice::open(file.path(), 4 << 20).unwrap();
+        let mut set = DiskDescriptorSet::default();
+        for disk_id in 0..20 {
+            set.insert(disk_id, descriptor(disk_id as u8, MediaType::SdEmmc));
+        }
+        let mut place = sequential_placer(0);
+        assert_eq!(set.flush_to_region(&device, &mut place, 1).unwrap(), 20);
+        set.get_mut(4).unwrap().tier = StorageTier::Cold;
+        assert_eq!(set.flush_to_region(&device, &mut place, 1).unwrap(), 1, "only the changed disk");
+        let back = DiskDescriptorSet::load_from_region(&device, 0, 1).unwrap();
+        assert_eq!(back.len(), 20);
+        assert_eq!(back.get(4).unwrap().tier, StorageTier::Cold);
+        assert_eq!(back.get(19).unwrap().media_type, MediaType::SdEmmc);
     }
 }

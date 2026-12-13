@@ -238,6 +238,16 @@ pub trait RegionKey: Ord + Sized {
     fn from_field_values(fields: &[u64]) -> Result<Self, StorageError>;
 }
 
+impl RegionKey for u16 {
+    const FIELDS: &'static [FieldKind] = &[FieldKind::Unsigned];
+    fn field_values(&self, out: &mut [u64]) {
+        out[0] = u64::from(*self);
+    }
+    fn from_field_values(fields: &[u64]) -> Result<Self, StorageError> {
+        u16::try_from(fields[0]).map_err(|_| StorageError::RegionCorrupt("u16 key field out of range"))
+    }
+}
+
 impl RegionKey for u32 {
     const FIELDS: &'static [FieldKind] = &[FieldKind::Unsigned];
     fn field_values(&self, out: &mut [u64]) {

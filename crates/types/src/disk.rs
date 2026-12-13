@@ -1,6 +1,6 @@
 //! Disk topology types (SPECIFICATION-DESIGN§8.1) — the **logical** view.
 //!
-//! The on-disk `DiskDescriptorOnDisk` (per POOL-DESIGN§1) lives in the `pool`
+//! The on-disk `DiskDescriptor` (POOL-DESIGN§1.1) lives in the `pool`
 //! crate; this struct is what the rest of the system carries in memory and
 //! shows in CLI / API output.
 
@@ -10,21 +10,34 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::DiskId;
 
-/// Physical media class. Drives placement defaults (SPECIFICATION-DESIGN§8.1).
-///
-/// TODO(POOL1): `#[repr(u8)]` with the spec's pinned values, and the
-/// `SdEmmc` class (NVMe 0, Ssd 1, SdEmmc 2, Hdd 3, SmrHdd 4, Remote 5).
+/// Physical media class. Drives placement defaults. Discriminants are pinned by
+/// SPECIFICATION-DESIGN§8.1 — do not renumber.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
 pub enum MediaType {
-    NVMe,
-    Ssd,
-    Hdd,
-    SmrHdd,
+    NVMe = 0,
+    Ssd = 1,
+    /// SD cards and eMMC: managed flash, low endurance, small erase budget.
+    SdEmmc = 2,
+    Hdd = 3,
+    SmrHdd = 4,
     /// Network-attached / object-store backend (S3, IPFS, …).
-    Remote,
+    Remote = 5,
 }
 
 impl MediaType {
+    pub const fn from_u8(value: u8) -> Option<Self> {
+        Some(match value {
+            0 => Self::NVMe,
+            1 => Self::Ssd,
+            2 => Self::SdEmmc,
+            3 => Self::Hdd,
+            4 => Self::SmrHdd,
+            5 => Self::Remote,
+            _ => return None,
+        })
+    }
+
     /// Stable, human-friendly name for this media class. Matches the
     /// `Debug`-style spelling and is what `analyze` / `brunnr` show in
     /// status tables.
@@ -32,6 +45,7 @@ impl MediaType {
         match self {
             Self::NVMe => "NVMe",
             Self::Ssd => "Ssd",
+            Self::SdEmmc => "SdEmmc",
             Self::Hdd => "Hdd",
             Self::SmrHdd => "SmrHdd",
             Self::Remote => "Remote",
@@ -94,25 +108,34 @@ impl fmt::Display for StorageTier {
     }
 }
 
-/// Operational state of a disk (SPECIFICATION-DESIGN§8.1).
-///
-/// TODO(POOL1): `#[repr(u8)]` with the spec's pinned values (Online 0,
-/// Draining 1, Removed 2, Faulted 3).
+/// Operational state of a disk. Discriminants are pinned by SPECIFICATION-DESIGN§8.1 — do not
+/// renumber.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
 pub enum DiskState {
     /// Reads and writes accepted normally.
-    Online,
+    Online = 0,
     /// Reads only; data is being migrated off.
-    Draining,
+    Draining = 1,
     /// Drained; safe to detach physically.
-    Removed,
-    /// Failed; awaits resilver.
-    Faulted,
+    Removed = 2,
+    /// Failed or absent; awaits resilver.
+    Faulted = 3,
     // TODO(POOL10): `Degraded = 4` — a write failed; written only when no
     // `Online` disk can take a replica (SPECIFICATION-DESIGN§8.4 "Disk health").
 }
 
 impl DiskState {
+    pub const fn from_u8(value: u8) -> Option<Self> {
+        Some(match value {
+            0 => Self::Online,
+            1 => Self::Draining,
+            2 => Self::Removed,
+            3 => Self::Faulted,
+            _ => return None,
+        })
+    }
+
     /// Stable, human-friendly state name. Used by CLI output and analyze.
     pub const fn name(self) -> &'static str {
         match self {
