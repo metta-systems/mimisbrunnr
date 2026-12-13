@@ -1692,6 +1692,14 @@ flowchart LR
 ```
 # Pool management
 brunnr create /dev/nvme0n1 /dev/sda        # create pool across disks
+brunnr create … --chunking fastcdc:16K,64K,256K --chunking-threshold 1M
+                                           # with a default chunking (§3.5): none,
+                                           #   fixed:<size> or fastcdc:<min>,<avg>,<max>
+                                           #   (sizes in bytes, K or M), or a shorthand —
+                                           #   fixed-64k, fixed-1m, fastcdc-small (4K,16K,64K),
+                                           #   fastcdc-default (16K,64K,256K),
+                                           #   fastcdc-large (256K,1M,4M); objects at or
+                                           #   below the threshold are never cut
 brunnr mount                               # mount the well
 brunnr status                              # pool health, disk usage, tiers
 brunnr add-disk /dev/sdb --tier warm       # add disk with semantic rebalance
