@@ -97,7 +97,12 @@ PoolStateRecord = [version,
                                                           //   default 0b0111
                    copygc_reserve_pct: uint,              // default 8, range 5..=21 (ALLOCATION-DESIGN§1.6)
                    region_size_log2: uint,                // new regions; default 18 = 256 KiB (BTREE-DESIGN§1)
-                   errors: [ErrorEntry]]                  // newest 64 (RECONCILE-DESIGN§1.7)
+                   errors: [ErrorEntry],                  // newest 64 (RECONCILE-DESIGN§1.7)
+                   rollup_threshold: uint]                // distinct node terms below a hierarchy
+                                                          //   node past which it keeps a roll-up,
+                                                          //   default 64 (INDEX-DESIGN§4.2); a
+                                                          //   change reworks every hierarchy key's
+                                                          //   roll-ups
 
 ErrorEntry = [lsn: uint, time_ns: int, kind: uint, detail: bytes]
 ```
