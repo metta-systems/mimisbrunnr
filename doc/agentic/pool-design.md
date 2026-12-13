@@ -66,9 +66,12 @@ saturating at `u32::MAX`, so a trend survives reboots. The per-disk allocation t
 checkpoint captures a self-consistent state of every disk's allocation.
 
 **Opening a pool.** Read every supplied device's superblock; group by `fs_uuid`; load the root
-list from the newest checkpoint among their journals (JOURNAL-DESIGN§1.5); then require that
-every descriptor in state `Online` or `Draining` has a supplied device with its `disk_uuid`, and
-that no supplied device of the pool lacks a descriptor. A missing or foreign device is a defined
+list from the newest checkpoint among their journals (JOURNAL-DESIGN§1.5); then match each
+descriptor to the supplied device with its `disk_uuid`. The device holding the journal must be
+present. A disk whose descriptor has no supplied device is `Faulted` for as long as the pool stays
+open — held in memory, the descriptor's stored state unchanged — so placement skips it, reads go
+to other replicas, and status shows its capacity from `bucket_count`; it is back once the pool is
+reopened with the device. A supplied device of the pool that lacks a descriptor is a defined
 error naming it.
 
 ### 1.2 Pool state record
