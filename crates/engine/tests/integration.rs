@@ -1556,6 +1556,36 @@ fn the_pool_state_record_s_tunables_and_error_log_survive_reopen_through_the_roo
 }
 
 #[test]
+fn a_pool_roll_up_threshold_of_8_rolls_up_subtrees_past_8_and_survives_reopen() {
+    let tmp = TempDir::new().unwrap();
+    let (cfg, cfg_path) = small_pool(&tmp);
+    let mut de = DiskEngine::create(cfg, cfg_path.clone()).unwrap();
+    de.install_ontology_module(parse(COLLECTIONS).unwrap(), SYNC).unwrap();
+    let location = de.engine.resolve_tag_name("location").unwrap();
+    let place = |de: &mut DiskEngine, path: String| {
+        let oid = de.create_object(SYNC).unwrap();
+        de.set_attr(oid, location, Value::Text(path), SYNC).unwrap();
+    };
+    for room in 0..10 {
+        place(&mut de, format!("/d/room{room}"));
+    }
+    let node = |de: &DiskEngine, path: &str| de.engine.terms.id_of(location, &Value::Text(path.into())).unwrap();
+    assert_eq!(de.engine.terms.rollup_of(node(&de, "/d")).unwrap(), None, "under the default 64");
+    de.set_rollup_threshold(8).unwrap();
+    assert!(de.engine.terms.rollup_of(node(&de, "/d")).unwrap().is_some(), "reworked past 8");
+    drop(de);
+
+    let mut reopened = DiskEngine::open(&cfg_path).unwrap();
+    assert_eq!(reopened.pool.state().record.rollup_threshold, 8);
+    assert_eq!(reopened.engine.terms.rollup_threshold(), 8);
+    assert!(reopened.engine.terms.rollup_of(node(&reopened, "/d")).unwrap().is_some());
+    for room in 0..9 {
+        place(&mut reopened, format!("/e/room{room}"));
+    }
+    assert!(reopened.engine.terms.rollup_of(node(&reopened, "/e")).unwrap().is_some(), "new paths follow 8");
+}
+
+#[test]
 fn disk_engine_status_carries_index_sizes() {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);

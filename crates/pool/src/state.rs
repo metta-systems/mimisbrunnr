@@ -52,6 +52,9 @@ pub struct PoolStateRecord {
     pub region_size_log2: u64,
     /// The newest [`ERROR_LOG_CAPACITY`] errors, oldest first.
     pub errors: Vec<ErrorEntry>,
+    /// Distinct node terms below a hierarchy node past which it keeps a roll-up
+    /// (INDEX-DESIGN§4.2).
+    pub rollup_threshold: u64,
 }
 
 impl Default for PoolStateRecord {
@@ -69,6 +72,7 @@ impl Default for PoolStateRecord {
             copygc_reserve_pct: 8,
             region_size_log2: 18,
             errors: Vec::new(),
+            rollup_threshold: 64,
         }
     }
 }
@@ -84,7 +88,7 @@ impl PoolStateRecord {
     /// The record's positional CBOR.
     pub fn encode(&self) -> Vec<u8> {
         let mut writer = CborWriter::new();
-        writer.record(POOL_STATE_RECORD_VERSION, 11);
+        writer.record(POOL_STATE_RECORD_VERSION, 12);
         writer.uint(self.cluster_node_count);
         writer.uint(self.default_chunking_threshold);
         writer.bytes(&self.default_chunking);
@@ -103,6 +107,7 @@ impl PoolStateRecord {
             writer.uint(error.kind);
             writer.bytes(&error.detail);
         }
+        writer.uint(self.rollup_threshold);
         writer.into_bytes()
     }
 
@@ -144,9 +149,11 @@ impl PoolStateRecord {
                     .collect::<Result<Vec<_>, _>>()
             })?
             .ok_or_else(missing)?;
+        let rollup_threshold = fields.field(&mut reader, CborReader::uint)?.ok_or_else(missing)?;
         fields.finish()?;
         reader.finish()?;
         Ok(Self {
+            rollup_threshold,
             cluster_node_count,
             default_chunking_threshold,
             default_chunking,
@@ -226,7 +233,7 @@ mod tests {
     fn the_format_time_record_has_fixed_bytes() {
         let bytes = PoolStateRecord::default().encode();
         let mut expected = vec![
-            0x8c, // array(12): version and 11 fields
+            0x8d, // array(13): version and 12 fields
             0x01, // version 1
             0x01, // cluster_node_count 1
             0x00, // default_chunking_threshold 0
@@ -242,6 +249,7 @@ mod tests {
             0x08, // copygc_reserve_pct 8
             0x12, // region_size_log2 18
             0x80, // errors: []
+            0x18, 0x40, // rollup_threshold 64
         ]);
         assert_eq!(bytes, expected);
         assert_eq!(PoolStateRecord::decode(&bytes).unwrap(), PoolStateRecord::default());

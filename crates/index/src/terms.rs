@@ -92,8 +92,8 @@ pub const TERM_FLAG_OUT_OF_LINE: u8 = 1 << 0;
 /// A hierarchy node: the record holds its parent, then its component (INDEX-DESIGN§4.1).
 pub const TERM_FLAG_PATH_NODE: u8 = 1 << 1;
 
-/// Distinct node terms below a hierarchy node past which it keeps a roll-up term
-/// (INDEX-DESIGN§4.2). TODO(POOL13): set per pool in the pool state record.
+/// Distinct node terms below a hierarchy node past which it keeps a roll-up term, by default
+/// (INDEX-DESIGN§4.2); the pool sets its own ([`TermIndex::set_rollup_threshold`]).
 pub const ROLLUP_THRESHOLD: u64 = 64;
 
 /// Head of a term table record (INDEX-DESIGN§4.1), followed by the value.
@@ -376,6 +376,8 @@ pub struct TermIndex {
     hierarchies: BTreeMap<TagId, char>,
     /// The gram length of each n-grammed key, from the ontology.
     ngrams: BTreeMap<TagId, u8>,
+    /// Distinct node terms below a hierarchy node past which it keeps a roll-up.
+    rollup_threshold: u64,
 }
 
 impl Default for TermIndex {
@@ -402,7 +404,35 @@ impl TermIndex {
             table_tree: LiveTree::default(),
             hierarchies: BTreeMap::new(),
             ngrams: BTreeMap::new(),
+            rollup_threshold: ROLLUP_THRESHOLD,
         }
+    }
+
+    /// The roll-up threshold in force.
+    pub fn rollup_threshold(&self) -> u64 {
+        self.rollup_threshold
+    }
+
+    /// Set the roll-up threshold to the pool's (INDEX-DESIGN§4.2) and rework every hierarchical
+    /// key's roll-ups: a node whose subtree is now past it without one gets its roll-up.
+    // TODO(INDEX17): drop a roll-up whose subtree falls below half the threshold.
+    pub fn set_rollup_threshold(&mut self, threshold: u64) -> Result<(), IndexError> {
+        if threshold == self.rollup_threshold {
+            return Ok(());
+        }
+        self.rollup_threshold = threshold;
+        let keys: Vec<TagId> = self.hierarchies.keys().copied().collect();
+        for key in keys {
+            // Top down: a node's roll-up is built from its subtree's postings as they stand.
+            let mut pending: Vec<u64> = self.children(key, 0)?.into_iter().map(|(child, _)| child).collect();
+            while let Some(node) = pending.pop() {
+                if self.rollup_of(node)?.is_none() && self.subtree_size_above_threshold(key, node)? {
+                    self.new_rollup(key, node)?;
+                }
+                pending.extend(self.children(key, node)?.into_iter().map(|(child, _)| child));
+            }
+        }
+        Ok(())
     }
 
     /// The changes not yet flushed are journaled at or before `lsn`.
@@ -866,7 +896,7 @@ impl TermIndex {
     }
 
     /// A new node `component` under `parent`, whose path is `path`; ancestors whose
-    /// subtrees cross [`ROLLUP_THRESHOLD`] get their roll-up term.
+    /// subtrees cross the roll-up threshold get their roll-up term.
     fn new_node(&mut self, key: TagId, parent: u64, component: &str, path: String) -> Result<u64, IndexError> {
         let term_id = self.next_term_id;
         self.next_term_id += 1;
@@ -892,15 +922,15 @@ impl TermIndex {
         Ok(term_id)
     }
 
-    /// Whether more than [`ROLLUP_THRESHOLD`] distinct node terms lie below `node`, counted
-    /// up to one past the threshold.
+    /// Whether more than the roll-up threshold's distinct node terms lie below `node`, counted
+    /// up to one past it.
     fn subtree_size_above_threshold(&self, key: TagId, node: u64) -> Result<bool, IndexError> {
         let mut below = 0u64;
         let mut pending = vec![node];
         while let Some(next) = pending.pop() {
             for (child, _) in self.children(key, next)? {
                 below += 1;
-                if below > ROLLUP_THRESHOLD {
+                if below > self.rollup_threshold {
                     return Ok(true);
                 }
                 pending.push(child);
@@ -1910,6 +1940,21 @@ mod tests {
         let subtree = index.subtree_postings(d).unwrap();
         assert!(subtree.len() as u64 <= ROLLUP_THRESHOLD);
         assert_eq!(union(subtree).len(), 200);
+    }
+
+    #[test]
+    fn lowering_the_roll_up_threshold_gives_the_nodes_now_past_it_their_roll_ups() {
+        let mut index = paths();
+        for file in 0..10 {
+            set(&mut index, KEY, Value::Text(format!("/d/f{file}")), file);
+        }
+        let d = node(&index, "/d");
+        assert_eq!(index.rollup_of(d).unwrap(), None, "10 nodes below: under the default 64");
+        index.set_rollup_threshold(8).unwrap();
+        let rollup = index.rollup_of(d).unwrap().expect("past 8 now");
+        assert_eq!(index.rollup_objects(&rollup).unwrap().unwrap().len(), 10);
+        set(&mut index, KEY, Value::Text("/e/a/b/c/d/e/f/g/h/i".into()), 50);
+        assert!(index.rollup_of(node(&index, "/e")).unwrap().is_some(), "new paths follow the threshold in force");
     }
 
     #[test]

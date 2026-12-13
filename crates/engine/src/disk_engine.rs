@@ -435,6 +435,7 @@ impl DiskEngine {
         };
 
         // 2. Replay WAL entries past the last applied LSN.
+        de.load_pool_state()?;
         de.replay_wal(entries)?;
         de.load_placement_rules()?;
         Ok(de)
@@ -518,6 +519,7 @@ impl DiskEngine {
 
         // Replay WAL entries past last_applied_lsn — purely in-memory; the
         // WAL is read-only so no on-disk side effects occur.
+        de.load_pool_state()?;
         de.replay_wal(entries)?;
         de.load_placement_rules()?;
         Ok(de)
@@ -701,9 +703,30 @@ impl DiskEngine {
         self.load_placement_rules()
     }
 
-    /// Load the disk descriptors, pool state record and placement rules the committed root
-    /// names, resolving the rules' tag uids through the ontology; a root without an entry
-    /// leaves the pool's own.
+    /// Load the pool state record the committed root names and put its roll-up threshold in
+    /// force; before replay, so replayed paths follow the pool's threshold.
+    fn load_pool_state(&mut self) -> Result<(), EngineError> {
+        let state = self.root.first_copy(BtreeKind::PoolState);
+        if !state.is_null() {
+            let offset = block_ref_offset(state, primary_addressing(&self.superblock))?;
+            self.pool.adopt_state(PoolState::load_from_region(self.primary_device.as_ref(), offset)?);
+        }
+        Ok(self.engine.terms.set_rollup_threshold(self.pool.state().record.rollup_threshold)?)
+    }
+
+    /// Set the pool's roll-up threshold (POOL-DESIGN§1.2), rework every hierarchical key's
+    /// roll-ups to it, and commit both with a checkpoint.
+    pub fn set_rollup_threshold(&mut self, threshold: u64) -> Result<(), EngineError> {
+        if self.read_only {
+            return Err(EngineError::ReadOnly);
+        }
+        self.pool.state_mut().record.rollup_threshold = threshold;
+        self.engine.terms.set_rollup_threshold(threshold)?;
+        self.checkpoint()
+    }
+
+    /// Load the disk descriptors and placement rules the committed root names, resolving the
+    /// rules' tag uids through the ontology; a root without an entry leaves the pool's own.
     fn load_placement_rules(&mut self) -> Result<(), EngineError> {
         // The disk descriptors first: what the pool decided about each disk (POOL-DESIGN§1.1).
         let descriptors = self.root.first_copy(BtreeKind::DiskDescriptors);
@@ -711,11 +734,6 @@ impl DiskEngine {
             let offset = block_ref_offset(descriptors, primary_addressing(&self.superblock))?;
             let stored = DiskDescriptorSet::load_from_region(self.primary_device.as_ref(), offset, usize::from(METADATA_REPLICAS))?;
             self.pool.adopt_descriptors(stored)?;
-        }
-        let state = self.root.first_copy(BtreeKind::PoolState);
-        if !state.is_null() {
-            let offset = block_ref_offset(state, primary_addressing(&self.superblock))?;
-            self.pool.adopt_state(PoolState::load_from_region(self.primary_device.as_ref(), offset)?);
         }
         let root = self.root.first_copy(BtreeKind::PlacementRules);
         if root.is_null() {
