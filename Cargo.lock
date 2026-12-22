@@ -587,6 +587,7 @@ dependencies = [
  "mimisbrunnr-fuse",
  "mimisbrunnr-pool",
  "mimisbrunnr-types",
+ "rand",
  "tempfile",
  "thiserror 2.0.18",
 ]

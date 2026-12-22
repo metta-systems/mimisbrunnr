@@ -31,8 +31,10 @@ impl Fixture {
         let device = DeviceSpec::whole(tmp.path().join("disk0.bin"));
         let setup = PoolSetup {
             node_id: 0,
+            fs_uuid: [1; 16],
             disks: vec![DiskSetup {
                 device: device.clone(),
+                disk_uuid: [2; 16],
                 media_type: MediaType::NVMe,
                 tier: StorageTier::Hot,
                 capacity_bytes: Some(DISK_BYTES),

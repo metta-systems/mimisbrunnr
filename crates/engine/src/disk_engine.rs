@@ -664,6 +664,7 @@ impl DiskEngine {
             let offset = block_ref_offset(descriptors, primary_addressing(&self.superblock))?;
             let stored = DiskDescriptorSet::load_from_region(self.primary_device.as_ref(), offset, usize::from(METADATA_REPLICAS))?;
             self.pool.adopt_descriptors(stored)?;
+            self.pool.adopt_next_disk_id(self.root.id_counter(IdKind::Disk));
         }
         let root = self.root.first_copy(BtreeKind::PlacementRules);
         if root.is_null() {
@@ -780,6 +781,7 @@ impl DiskEngine {
             new_root.set(tree, NodePtr::new(&[placed.block_ref])?)?;
         }
         new_root.set_id_counter(IdKind::Term, self.engine.terms.next_term_id());
+        new_root.set_id_counter(IdKind::Disk, self.pool.next_disk_id());
         // TODO(ENGINE7): every other id counter.
 
         // 3. Commit: the root is committed once the jset holding its `Checkpoint` entry is

@@ -55,6 +55,8 @@ const FMT_FORMAT_VERSION: u32 = 1;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiskSetup {
     pub device: DeviceSpec,
+    /// The disk's identity, a random version-4 UUID chosen by the caller (POOL-DESIGN).
+    pub disk_uuid: [u8; 16],
     pub media_type: MediaType,
     pub tier: StorageTier,
     /// Size to create or grow a whole-file device to; `None` keeps the device's size.
@@ -65,7 +67,16 @@ pub struct DiskSetup {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PoolSetup {
     pub node_id: NodeId,
+    /// The pool's identity, a random version-4 UUID chosen by the caller (POOL-DESIGN).
+    pub fs_uuid: [u8; 16],
     pub disks: Vec<DiskSetup>,
+}
+
+/// `random` as a version-4 UUID: its version and variant bits set (RFC 9562 §5.4).
+pub fn uuid_v4(mut random: [u8; 16]) -> [u8; 16] {
+    random[6] = (random[6] & 0x0F) | 0x40;
+    random[8] = (random[8] & 0x3F) | 0x80;
+    random
 }
 
 /// Live runtime view of one present disk in the pool.
@@ -134,6 +145,8 @@ pub struct PoolManager {
     fs_uuid: [u8; 16],
     /// The disk whose superblock lists the journal's buckets.
     journal_disk: DiskId,
+    /// The `Disk` id counter (ENGINE-DESIGN§1.2): the id the next added disk takes.
+    next_disk_id: u64,
     /// The disks whose devices are open.
     disks: BTreeMap<DiskId, DiskRuntime>,
     /// The disks of the pool whose devices are absent: `Faulted` while the pool is open.
@@ -156,18 +169,18 @@ impl PoolManager {
         }
         let mut mgr = Self {
             node_id: setup.node_id,
-            fs_uuid: uuid_for(setup.node_id, None),
+            fs_uuid: setup.fs_uuid,
             journal_disk: 0,
+            next_disk_id: 0,
             disks: BTreeMap::new(),
             missing: BTreeSet::new(),
             descriptors: DiskDescriptorSet::default(),
             placement_rules: PlacementRuleSet::default(),
             state: PoolState::default(),
         };
-        for (index, disk) in setup.disks.into_iter().enumerate() {
-            let disk_id = DiskId::try_from(index).map_err(|_| PoolError::TooManyDisks)?;
-            let journal_buckets: &[u32] = if disk_id == 0 { &FMT_JOURNAL_BUCKETS } else { &[] };
-            mgr.format_and_attach(disk_id, disk, journal_buckets)?;
+        for disk in setup.disks {
+            let journal_buckets: &[u32] = if mgr.next_disk_id == 0 { &FMT_JOURNAL_BUCKETS } else { &[] };
+            mgr.attach_next(disk, journal_buckets)?;
         }
         Ok(mgr)
     }
@@ -206,10 +219,13 @@ impl PoolManager {
             // Provisional: the stored descriptor replaces it at mount.
             descriptors.insert(*disk_id, DiskDescriptor::new(runtime.superblock.disk_uuid, MediaType::Ssd, StorageTier::Warm, runtime.bucket_count()));
         }
+        // Provisional: the root list's `Disk` counter replaces it at mount.
+        let next_disk_id = disks.keys().next_back().map_or(0, |disk_id| u64::from(*disk_id) + 1);
         Ok(Self {
             node_id,
             fs_uuid,
             journal_disk,
+            next_disk_id,
             disks,
             missing: BTreeSet::new(),
             descriptors,
@@ -239,12 +255,23 @@ impl PoolManager {
         Ok(())
     }
 
-    /// Format disk `disk_id` on `disk.device`, the journal in `journal_buckets` (empty for
-    /// none), and describe it.
-    fn format_and_attach(&mut self, disk_id: DiskId, disk: DiskSetup, journal_buckets: &[u32]) -> Result<(), PoolError> {
+    /// Take the root list's `Disk` id counter (ENGINE-DESIGN§1.2).
+    pub fn adopt_next_disk_id(&mut self, next: u64) {
+        self.next_disk_id = next;
+    }
+
+    /// The `Disk` id counter, for the root list.
+    pub fn next_disk_id(&self) -> u64 {
+        self.next_disk_id
+    }
+
+    /// Format `disk.device` as the disk the `Disk` counter names, the journal in
+    /// `journal_buckets` (empty for none), describe it and advance the counter.
+    fn attach_next(&mut self, disk: DiskSetup, journal_buckets: &[u32]) -> Result<DiskId, PoolError> {
+        let disk_id = DiskId::try_from(self.next_disk_id).map_err(|_| PoolError::TooManyDisks)?;
         trace!("PoolManager format disk {disk_id} on {}", disk.device);
         let device = disk.device.open(disk.capacity_bytes, false)?;
-        let disk_uuid = uuid_for(self.node_id, Some(disk_id));
+        let disk_uuid = disk.disk_uuid;
         Superblock::format(
             &device,
             SuperblockIdentity {
@@ -262,21 +289,19 @@ impl PoolManager {
         let runtime = DiskRuntime { spec: disk.device, device: Arc::new(device), superblock };
         self.descriptors.insert(disk_id, DiskDescriptor::new(disk_uuid, disk.media_type, disk.tier, runtime.bucket_count()));
         self.disks.insert(disk_id, runtime);
-        Ok(())
+        self.next_disk_id += 1;
+        Ok(disk_id)
     }
 
     // --------------------------------------------------------------
     // Disk lifecycle
     // --------------------------------------------------------------
 
-    /// Add a disk to the pool: format its superblock and describe it. The descriptor is
-    /// persisted by the next checkpoint. Returns its disk id.
+    /// Add a disk to the pool: format its superblock with the id the `Disk` counter names,
+    /// never reused, and describe it. The descriptor and the counter are persisted by the next
+    /// checkpoint. Returns its disk id.
     pub fn add_disk(&mut self, disk: DiskSetup) -> Result<DiskId, PoolError> {
-        // TODO(POOL12): from the `Disk` id counter, never reused.
-        let next = self.descriptors.iter().map(|(disk_id, _)| u32::from(disk_id) + 1).max().unwrap_or(0);
-        let disk_id = DiskId::try_from(next).map_err(|_| PoolError::TooManyDisks)?;
-        self.format_and_attach(disk_id, disk, &[])?;
-        Ok(disk_id)
+        self.attach_next(disk, &[])
     }
 
     /// Begin removing a disk: its descriptor goes `Draining`. No data moves yet.
@@ -421,35 +446,38 @@ impl PoolManager {
     }
 }
 
-/// The pool's identity (`disk` `None`) or one disk's, derived from the node and disk ids.
-// TODO(POOL12): identities generated at format.
-fn uuid_for(node_id: NodeId, disk: Option<DiskId>) -> [u8; 16] {
-    let mut uuid = [0u8; 16];
-    uuid[..2].copy_from_slice(&node_id.to_le_bytes());
-    uuid[4..8].copy_from_slice(b"MIMI");
-    match disk {
-        None => uuid[8..12].copy_from_slice(b"POOL"),
-        Some(disk_id) => {
-            uuid[2..4].copy_from_slice(&disk_id.to_le_bytes());
-            uuid[8..12].copy_from_slice(b"DISK");
-        }
-    }
-    uuid
-}
-
 #[cfg(test)]
 mod tests {
     use {super::*, tempfile::TempDir};
 
-    fn disk(tmp: &TempDir, name: &str, tier: StorageTier, media_type: MediaType) -> DiskSetup {
-        DiskSetup { device: DeviceSpec::whole(tmp.path().join(name)), media_type, tier, capacity_bytes: Some(32 * 1024 * 1024) }
+    /// A 32 MiB disk at `tmp`/`name`, its uuid from `seed`.
+    fn disk(tmp: &TempDir, name: &str, seed: u8, tier: StorageTier, media_type: MediaType) -> DiskSetup {
+        DiskSetup {
+            device: DeviceSpec::whole(tmp.path().join(name)),
+            disk_uuid: uuid_v4([seed; 16]),
+            media_type,
+            tier,
+            capacity_bytes: Some(32 * 1024 * 1024),
+        }
     }
 
     fn small_pool(tmp: &TempDir) -> PoolSetup {
         PoolSetup {
             node_id: 1,
-            disks: vec![disk(tmp, "disk0.img", StorageTier::Hot, MediaType::NVMe), disk(tmp, "disk1.img", StorageTier::Cold, MediaType::Hdd)],
+            fs_uuid: uuid_v4([0xF0; 16]),
+            disks: vec![
+                disk(tmp, "disk0.img", 10, StorageTier::Hot, MediaType::NVMe),
+                disk(tmp, "disk1.img", 11, StorageTier::Cold, MediaType::Hdd),
+            ],
         }
+    }
+
+    #[test]
+    fn uuid_v4_sets_the_version_and_variant_bits_only() {
+        let uuid = uuid_v4([0xFF; 16]);
+        assert_eq!((uuid[6], uuid[8]), (0x4F, 0xBF));
+        assert_eq!(uuid_v4([0; 16])[6..9], [0x40, 0, 0x80]);
+        assert!(uuid.iter().enumerate().all(|(index, byte)| index == 6 || index == 8 || *byte == 0xFF));
     }
 
     fn devices(setup: &PoolSetup) -> Vec<DeviceSpec> {
@@ -472,7 +500,7 @@ mod tests {
     }
 
     #[test]
-    fn opening_needs_the_journal_disk_and_refuses_a_device_of_another_pool() {
+    fn opening_needs_the_journal_disk_and_refuses_a_device_of_another_pool_of_the_same_node() {
         let tmp = TempDir::new().unwrap();
         let setup = small_pool(&tmp);
         drop(PoolManager::create(setup.clone()).unwrap());
@@ -480,7 +508,7 @@ mod tests {
 
         let other = TempDir::new().unwrap();
         let mut foreign = small_pool(&other);
-        foreign.node_id = 9;
+        foreign.fs_uuid = uuid_v4([0xF1; 16]);
         drop(PoolManager::create(foreign.clone()).unwrap());
         let mixed = [devices(&setup)[0].clone(), foreign.disks[1].device.clone()];
         assert!(matches!(PoolManager::open(&mixed, false), Err(PoolError::ForeignDevice { .. })));
@@ -512,12 +540,19 @@ mod tests {
     }
 
     #[test]
-    fn added_disks_take_the_next_id_and_removed_ones_go_draining() {
+    fn added_disks_take_the_counter_s_id_and_removed_ones_go_draining() {
         let tmp = TempDir::new().unwrap();
         let mut mgr = PoolManager::create(small_pool(&tmp)).unwrap();
-        let added = mgr.add_disk(disk(&tmp, "disk2.img", StorageTier::Warm, MediaType::SdEmmc)).unwrap();
-        assert_eq!(added, 2);
+        assert_eq!(mgr.next_disk_id(), 2);
+        let added = mgr.add_disk(disk(&tmp, "disk2.img", 12, StorageTier::Warm, MediaType::SdEmmc)).unwrap();
+        assert_eq!((added, mgr.next_disk_id()), (2, 3));
         assert_eq!(mgr.descriptors().get(2).unwrap().media_type, MediaType::SdEmmc);
+        assert_eq!(mgr.runtime(2).unwrap().superblock.disk_uuid, uuid_v4([12; 16]));
+        // The counter, not the highest id, names the next disk.
+        mgr.adopt_next_disk_id(7);
+        assert_eq!(mgr.add_disk(disk(&tmp, "disk3.img", 13, StorageTier::Warm, MediaType::Ssd)).unwrap(), 7);
+        mgr.adopt_next_disk_id(u64::from(DiskId::MAX) + 1);
+        assert!(matches!(mgr.add_disk(disk(&tmp, "disk4.img", 14, StorageTier::Warm, MediaType::Ssd)), Err(PoolError::TooManyDisks)));
         mgr.remove_disk(0).unwrap();
         assert_eq!(mgr.status().disks[0].state, DiskState::Draining);
         assert_eq!(mgr.pick_disk(StorageTier::Hot, BucketKind::Data), None);
@@ -545,7 +580,14 @@ mod tests {
         let device: DeviceSpec = format!("{}#2", image.display()).parse().unwrap();
         let setup = PoolSetup {
             node_id: 3,
-            disks: vec![DiskSetup { device: device.clone(), media_type: MediaType::Ssd, tier: StorageTier::Hot, capacity_bytes: None }],
+            fs_uuid: uuid_v4([0xF2; 16]),
+            disks: vec![DiskSetup {
+                device: device.clone(),
+                disk_uuid: uuid_v4([20; 16]),
+                media_type: MediaType::Ssd,
+                tier: StorageTier::Hot,
+                capacity_bytes: None,
+            }],
         };
         drop(PoolManager::create(setup).unwrap());
         let opened = PoolManager::open(&[device], false).unwrap();

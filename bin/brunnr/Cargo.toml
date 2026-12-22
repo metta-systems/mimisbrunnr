@@ -19,6 +19,7 @@ clap = { workspace = true }
 env_logger = { workspace = true }
 log = { workspace = true }
 fuser = { workspace = true, optional = true }
+rand = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]

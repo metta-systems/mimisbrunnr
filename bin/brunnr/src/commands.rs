@@ -8,7 +8,7 @@
 use std::path::Path;
 
 use mimisbrunnr_engine::{DiskEngine, EngineStatus};
-use mimisbrunnr_pool::{DevicePart, DeviceSpec, DiskSetup, PoolSetup};
+use mimisbrunnr_pool::{DevicePart, DeviceSpec, DiskSetup, PoolSetup, uuid_v4};
 use mimisbrunnr_types::{ChunkParams, ChunkingAlgo, DiskId, DiskState, MediaType, NodeId, StorageTier};
 
 /// Application-level error type for the CLI. Library errors flow in via
@@ -121,12 +121,14 @@ impl DiskSpec {
         Ok(Self { device, tier, media, capacity })
     }
 
-    /// What the disk is set up with: a whole file that does not exist yet is created at
-    /// `capacity`, or 256 MiB under `capacity=auto`; any other device keeps its size.
+    /// What the disk is set up with: a fresh random identity, and a whole file that does not
+    /// exist yet is created at `capacity`, or 256 MiB under `capacity=auto`; any other device
+    /// keeps its size.
     pub fn setup(&self) -> DiskSetup {
         let creates_file = self.device.part == DevicePart::Whole && !self.device.exists();
         DiskSetup {
             device: self.device.clone(),
+            disk_uuid: uuid_v4(rand::random()),
             media_type: self.media,
             tier: self.tier,
             capacity_bytes: self.capacity.or(creates_file.then_some(DEFAULT_NEW_DISK_BYTES)),
@@ -245,7 +247,7 @@ pub fn cmd_create_with_chunking(
         })
         .transpose()?;
     let disks = disk_specs.iter().map(|raw| DiskSpec::parse(raw).map(|spec| spec.setup())).collect::<Result<Vec<_>, _>>()?;
-    let mut de = DiskEngine::create(PoolSetup { node_id, disks })?;
+    let mut de = DiskEngine::create(PoolSetup { node_id, fs_uuid: uuid_v4(rand::random()), disks })?;
     if chunking.is_some() || threshold.is_some() {
         let params = chunking.unwrap_or(de.engine.default_chunking);
         de.set_default_chunking(params, threshold.unwrap_or(de.engine.default_chunking_threshold))?;
@@ -799,6 +801,30 @@ mod tests {
         let de = DiskEngine::open(&devices(&[&p0, &p1])).unwrap();
         let s = de.status().unwrap();
         assert_eq!(s.pool.disks.iter().find(|disk| disk.disk_id == 1).unwrap().state, DiskState::Draining);
+    }
+
+    #[test]
+    fn two_pools_of_one_node_have_their_own_identities_and_do_not_mix() {
+        let tmp = TempDir::new().unwrap();
+        let paths: Vec<_> = ["a0.img", "a1.img", "b0.img", "b1.img"].iter().map(|name| tmp.path().join(name)).collect();
+        let spec = |path: &Path| format!("{}:capacity=33554432", path.display());
+        cmd_create(&[spec(&paths[0]), spec(&paths[1])], 5).unwrap();
+        cmd_create(&[spec(&paths[2]), spec(&paths[3])], 5).unwrap();
+
+        let pool_a = mimisbrunnr_pool::PoolManager::open(&devices(&[&paths[0], &paths[1]]), true).unwrap();
+        let pool_b = mimisbrunnr_pool::PoolManager::open(&devices(&[&paths[2]]), true).unwrap();
+        let superblock = |pool: &mimisbrunnr_pool::PoolManager, disk_id| pool.runtime(disk_id).unwrap().superblock;
+        let (a0, a1, b0) = (superblock(&pool_a, 0), superblock(&pool_a, 1), superblock(&pool_b, 0));
+        assert_eq!(a0.fs_uuid, a1.fs_uuid);
+        assert_ne!(a0.fs_uuid, b0.fs_uuid);
+        assert_ne!(a0.disk_uuid, a1.disk_uuid);
+        assert_eq!((a0.fs_uuid[6] >> 4, a0.disk_uuid[8] >> 6), (4, 0b10), "version-4 UUIDs");
+
+        let mixed = devices(&[&paths[0], &paths[3]]);
+        assert!(matches!(
+            DiskEngine::open(&mixed),
+            Err(mimisbrunnr_engine::EngineError::Pool(mimisbrunnr_pool::PoolError::ForeignDevice { .. }))
+        ));
     }
 
     #[test]

@@ -19,7 +19,7 @@ use std::{
 use clap::Parser;
 use mimisbrunnr::{
     engine::{DiskEngine, Durability, EngineError},
-    pool::{DeviceSpec, DiskSetup, PoolSetup},
+    pool::{DeviceSpec, DiskSetup, PoolSetup, uuid_v4},
     types::{MediaType, StorageTier, Value},
 };
 
@@ -73,8 +73,10 @@ fn populate(dir: &Path, objects: u64, disk_bytes: u64) -> Result<DeviceSpec, Eng
     let device = DeviceSpec::whole(dir.join("disk0.img"));
     let setup = PoolSetup {
         node_id: 1,
+        fs_uuid: uuid_v4(rand::random()),
         disks: vec![DiskSetup {
             device: device.clone(),
+            disk_uuid: uuid_v4(rand::random()),
             media_type: MediaType::NVMe,
             tier: StorageTier::Hot,
             capacity_bytes: Some(disk_bytes),

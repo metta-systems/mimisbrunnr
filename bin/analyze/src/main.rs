@@ -1311,8 +1311,10 @@ mod tests {
         let device = DeviceSpec::whole(tmp.path().join("disk0.img"));
         let setup = PoolSetup {
             node_id: 1,
+            fs_uuid: [1; 16],
             disks: vec![DiskSetup {
                 device: device.clone(),
+                disk_uuid: [2; 16],
                 media_type: MediaType::Ssd,
                 tier: StorageTier::Hot,
                 capacity_bytes: Some(64 * 1024 * 1024),

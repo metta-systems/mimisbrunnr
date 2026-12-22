@@ -13,6 +13,7 @@ const SYNC: Durability = Durability::Sync;
 use mimisbrunnr_ontology::{OntologyModule, TagDefinition, TagSemantics};
 use mimisbrunnr_ontology_compiler::parse;
 use mimisbrunnr_pool::{DeviceSpec, DiskSetup, PoolSetup};
+use mimisbrunnr_storage::IdKind;
 use mimisbrunnr_types::{
     Assertion, ChangeInterest, DiskState, MediaType, ObjectId, Query, StorageTier, TagId, TagOrigin, Value,
     WatchEvent,
@@ -131,8 +132,10 @@ fn small_pool(tmp: &TempDir) -> (PoolSetup, Vec<DeviceSpec>) {
     let device = DeviceSpec::whole(tmp.path().join("disk0.img"));
     let cfg = PoolSetup {
         node_id: 1,
+        fs_uuid: mimisbrunnr_pool::uuid_v4([0xF0; 16]),
         disks: vec![DiskSetup {
             device: device.clone(),
+            disk_uuid: mimisbrunnr_pool::uuid_v4([0; 16]),
             media_type: MediaType::NVMe,
             tier: StorageTier::Hot,
             capacity_bytes: Some(32 * 1024 * 1024),
@@ -1406,27 +1409,31 @@ fn term_ids_are_identical_after_reopen_and_after_journal_replay() {
 }
 
 #[test]
-fn disk_engine_add_remove_disk_proxies_to_pool() {
+fn added_disks_take_ids_from_the_disk_counter_which_survives_reopen() {
     let tmp = TempDir::new().unwrap();
-    let (cfg, cfg_path) = small_pool(&tmp);
+    let (cfg, mut devices) = small_pool(&tmp);
     let mut de = DiskEngine::create(cfg).unwrap();
-    let initial = de.status().unwrap().pool.disk_count;
-
-    let new_disk = DiskSetup {
-        device: DeviceSpec::whole(tmp.path().join("disk1.img")),
+    let new_disk = |id: u8| DiskSetup {
+        device: DeviceSpec::whole(tmp.path().join(format!("disk{id}.img"))),
+        disk_uuid: mimisbrunnr_pool::uuid_v4([id; 16]),
         media_type: MediaType::Ssd,
         tier: StorageTier::Warm,
         capacity_bytes: Some(16 * 1024 * 1024),
     };
-    assert_eq!(de.add_disk(new_disk.clone()).unwrap(), 1);
-    assert_eq!(de.status().unwrap().pool.disk_count, initial + 1);
-
-    de.remove_disk(1).unwrap();
+    for id in 1..=3 {
+        assert_eq!(de.add_disk(new_disk(id)).unwrap(), u16::from(id));
+        devices.push(new_disk(id).device);
+    }
+    de.remove_disk(2).unwrap();
     // remove_disk only marks Draining; disk count stays.
-    assert_eq!(de.status().unwrap().pool.disk_count, initial + 1);
-    drop(de);
-    let reopened = DiskEngine::open(&[cfg_path[0].clone(), new_disk.device]).unwrap();
-    assert_eq!(reopened.status().unwrap().pool.disks[1].state, DiskState::Draining);
+    assert_eq!(de.status().unwrap().pool.disk_count, 4);
+    assert_eq!(de.committed_root().id_counter(IdKind::Disk), 4);
+    de.close().unwrap();
+
+    let mut reopened = DiskEngine::open(&devices).unwrap();
+    assert_eq!(reopened.status().unwrap().pool.disks[2].state, DiskState::Draining);
+    assert_eq!(reopened.add_disk(new_disk(4)).unwrap(), 4);
+    assert_eq!(reopened.committed_root().id_counter(IdKind::Disk), 5);
 }
 
 /// A pool of `count` disks: disk 0 the 32 MiB journal disk, the rest 4 MiB, tiers alternating.
@@ -1437,6 +1444,7 @@ fn pool_of(tmp: &TempDir, count: u16) -> (PoolSetup, Vec<DeviceSpec>) {
         devices.push(device.clone());
         cfg.disks.push(DiskSetup {
             device,
+            disk_uuid: mimisbrunnr_pool::uuid_v4([id as u8; 16]),
             media_type: if id % 2 == 0 { MediaType::Hdd } else { MediaType::SdEmmc },
             tier: if id % 2 == 0 { StorageTier::Cold } else { StorageTier::Warm },
             capacity_bytes: Some(4 * 1024 * 1024),
