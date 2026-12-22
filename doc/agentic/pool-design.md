@@ -11,7 +11,7 @@ A pool spans any number of disks across tiers; placement and tiering follow plac
 
 ## Selected design
 
-- **Identity from the devices.** A pool is the set of devices whose superblocks carry its `fs_uuid`; each device names itself by `disk_id` and `disk_uuid` (ENGINE-DESIGN§1.1), and the disk-descriptor tree lists every member. Opening a pool takes a set of block devices — whole disks, partitions or byte ranges of image files — and checks them against the descriptors. Nothing in the pool names a host path; host tools take device paths on their command line.
+- **Identity from the devices.** A pool is the set of devices whose superblocks carry its `fs_uuid`; each device names itself by `disk_id` and `disk_uuid` (ENGINE-DESIGN§1.1), and the disk-descriptor tree lists every member. Both uuids are random version-4 UUIDs chosen by whoever formats the pool or adds the disk and handed to the pool with the device; the pool derives none from its ids and draws no randomness itself. Opening a pool takes a set of block devices — whole disks, partitions or byte ranges of image files — and checks them against the descriptors. Nothing in the pool names a host path; host tools take device paths on their command line.
 - **One disk-descriptor tree** keyed by `disk_id`, whatever the disk count: a few descriptors fit one leaf, so there is no inline array and no overflow mode.
 - **Pool state is one versioned record** — tunables, throttles, default chunking, the error log — in its own single-entry tree.
 - **Tree nodes are replicated** `metadata_replicas` times across disks, fastest tier first (ENGINE-DESIGN§1.2): 2 on a pool of two or more disks, 1 on one disk, changeable later.
