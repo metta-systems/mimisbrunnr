@@ -3,7 +3,7 @@
 //! Forward-index inspection in tests goes through `assertions_of(oid)` per
 //! object or the public `ForwardIndex::iter()` (added in phase R0).
 
-use std::ops::Bound;
+use std::{ops::Bound, sync::Arc};
 
 use mimisbrunnr_engine::{
     DiskEngine, Durability, Engine, EngineError, HybridClock, OpKind, OpLog, project_op, replay_wal_op,
@@ -12,8 +12,8 @@ use mimisbrunnr_engine::{
 const SYNC: Durability = Durability::Sync;
 use mimisbrunnr_ontology::{OntologyModule, TagDefinition, TagSemantics};
 use mimisbrunnr_ontology_compiler::parse;
-use mimisbrunnr_pool::{DeviceSpec, DiskSetup, PoolSetup};
-use mimisbrunnr_storage::IdKind;
+use mimisbrunnr_pool::{DeviceSpec, DiskSetup, PoolManager, PoolSetup};
+use mimisbrunnr_storage::{BlockDevice, IdKind, MemoryDevice};
 use mimisbrunnr_types::{
     Assertion, ChangeInterest, DiskState, MediaType, ObjectId, Query, StorageTier, TagId, TagOrigin, Value,
     WatchEvent,
@@ -129,7 +129,10 @@ fn predicate(engine: &mut Engine, name: &str) -> TagId {
 
 /// A one-disk pool on `disk0.img`, and the devices that open it.
 fn small_pool(tmp: &TempDir) -> (PoolSetup, Vec<DeviceSpec>) {
-    let device = DeviceSpec::whole(tmp.path().join("disk0.img"));
+    small_pool_at(DeviceSpec::whole(tmp.path().join("disk0.img")))
+}
+
+fn small_pool_at(device: DeviceSpec) -> (PoolSetup, Vec<DeviceSpec>) {
     let cfg = PoolSetup {
         node_id: 1,
         fs_uuid: mimisbrunnr_pool::uuid_v4([0xF0; 16]),
@@ -142,6 +145,22 @@ fn small_pool(tmp: &TempDir) -> (PoolSetup, Vec<DeviceSpec>) {
         }],
     };
     (cfg, vec![device])
+}
+
+/// `small_pool`'s disk as a `MemoryDevice` the test keeps: its `sync` costs nothing and it
+/// outlives every engine opened on it.
+fn small_memory_pool() -> (PoolSetup, Arc<dyn BlockDevice>) {
+    let (mut setup, _) = small_pool_at(DeviceSpec::whole("memory0"));
+    let capacity = setup.disks[0].capacity_bytes.take().unwrap();
+    (setup, Arc::new(MemoryDevice::new(capacity)))
+}
+
+fn create_on_memory(setup: PoolSetup, device: &Arc<dyn BlockDevice>) -> DiskEngine {
+    DiskEngine::create_on(PoolManager::create_with(setup, |_| Ok(device.clone())).unwrap()).unwrap()
+}
+
+fn open_on_memory(device: &Arc<dyn BlockDevice>) -> DiskEngine {
+    DiskEngine::open_on(PoolManager::open_with(&[DeviceSpec::whole("memory0")], |_| Ok(device.clone())).unwrap()).unwrap()
 }
 
 fn install_car_vehicle(engine: &mut Engine) -> (TagId, TagId) {
@@ -1838,10 +1857,9 @@ fn recovery_after_10_000_journal_commits_across_buckets_reproduces_the_state() {
     // Every mutation commits one jset; the 4-bucket journal holds 1 024 single-entry sets,
     // so 10 000 of them wrap it several times, reusing buckets freed by checkpoints.
     // 100 objects: the interim object table holds about 1 920 records (METADATA1).
-    // TODO(TOOLING13): run on the in-memory device; each commit's fsync costs ~46 s in all.
-    let tmp = TempDir::new().unwrap();
-    let (cfg, cfg_path) = small_pool(&tmp);
-    let mut de = DiskEngine::create(cfg).unwrap();
+    // On the in-memory device: on a file, each commit's fsync costs about 46 s in all.
+    let (setup, device) = small_memory_pool();
+    let mut de = create_on_memory(setup, &device);
     let seen = de.engine.register_tag("seen");
     let objects: Vec<ObjectId> = (0..100).map(|_| de.create_object(SYNC).unwrap()).collect();
     // Rounds of 100 mutations alternately tag and untag every object; round 100 tags
@@ -1864,7 +1882,7 @@ fn recovery_after_10_000_journal_commits_across_buckets_reproduces_the_state() {
     let object_count = de.engine.object_count();
     drop(de); // no commit: the last 550 mutations exist only in the journal
 
-    let de = DiskEngine::open(&cfg_path).unwrap();
+    let de = open_on_memory(&device);
     assert_eq!(de.engine.object_count(), object_count);
     let seen = de.engine.resolve_tag_name("seen").unwrap();
     for (&oid, &is_tagged) in objects.iter().zip(&tagged) {

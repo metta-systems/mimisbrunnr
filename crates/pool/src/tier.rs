@@ -23,7 +23,7 @@ use std::{
 
 use {
     log::{trace, warn},
-    mimisbrunnr_storage::{BlockDevice, BucketKind, FileBlockDevice, Superblock, SuperblockIdentity},
+    mimisbrunnr_storage::{BlockDevice, BucketKind, Superblock, SuperblockIdentity},
     mimisbrunnr_types::{DiskId, DiskState, MediaType, NodeId, PlacementRule, StorageTier},
 };
 
@@ -83,7 +83,8 @@ pub fn uuid_v4(mut random: [u8; 16]) -> [u8; 16] {
 pub struct DiskRuntime {
     /// How the host named the device this time.
     pub spec: DeviceSpec,
-    pub device: Arc<FileBlockDevice>,
+    /// The host file [`DeviceSpec::open`] opened, or a device the embedder holds.
+    pub device: Arc<dyn BlockDevice>,
     /// Cached active superblock copy, populated when the runtime is opened or freshly
     /// formatted.
     pub superblock: Superblock,
@@ -164,6 +165,15 @@ impl PoolManager {
     /// Create a fresh pool from `setup`: format each disk's superblock with disk ids from 0 in
     /// order, the first carrying the journal, and describe each disk.
     pub fn create(setup: PoolSetup) -> Result<Self, PoolError> {
+        Self::create_with(setup, |disk| Ok(Arc::new(disk.device.open(disk.capacity_bytes, false)?)))
+    }
+
+    /// [`Self::create`] on the devices `open_device` gives for each disk, such as a
+    /// `MemoryDevice` the caller keeps; each disk's `device` only names it.
+    pub fn create_with(
+        setup: PoolSetup,
+        mut open_device: impl FnMut(&DiskSetup) -> Result<Arc<dyn BlockDevice>, PoolError>,
+    ) -> Result<Self, PoolError> {
         if setup.disks.is_empty() {
             return Err(PoolError::EmptyPool);
         }
@@ -180,7 +190,8 @@ impl PoolManager {
         };
         for disk in setup.disks {
             let journal_buckets: &[u32] = if mgr.next_disk_id == 0 { &FMT_JOURNAL_BUCKETS } else { &[] };
-            mgr.attach_next(disk, journal_buckets)?;
+            let device = open_device(&disk)?;
+            mgr.attach_next(disk, device, journal_buckets)?;
         }
         Ok(mgr)
     }
@@ -190,12 +201,21 @@ impl PoolManager {
     /// from the root list ([`Self::adopt_descriptors`]); until then each device is described
     /// provisionally.
     pub fn open(devices: &[DeviceSpec], read_only: bool) -> Result<Self, PoolError> {
+        Self::open_with(devices, |spec| Ok(Arc::new(spec.open(None, read_only)?)))
+    }
+
+    /// [`Self::open`] on the devices `open_device` gives for each name in `devices`, such as
+    /// `MemoryDevice`s the caller keeps.
+    pub fn open_with(
+        devices: &[DeviceSpec],
+        mut open_device: impl FnMut(&DeviceSpec) -> Result<Arc<dyn BlockDevice>, PoolError>,
+    ) -> Result<Self, PoolError> {
         let mut opened = Vec::with_capacity(devices.len());
         for spec in devices {
             trace!("PoolManager::open device {spec}");
-            let device = spec.open(None, read_only)?;
+            let device = open_device(spec)?;
             let superblock = Superblock::open(&device)?;
-            opened.push(DiskRuntime { spec: spec.clone(), device: Arc::new(device), superblock });
+            opened.push(DiskRuntime { spec: spec.clone(), device, superblock });
         }
         let first = opened.first().ok_or(PoolError::EmptyPool)?;
         let (fs_uuid, node_id) = (first.superblock.fs_uuid, first.superblock.node_id());
@@ -265,12 +285,11 @@ impl PoolManager {
         self.next_disk_id
     }
 
-    /// Format `disk.device` as the disk the `Disk` counter names, the journal in
-    /// `journal_buckets` (empty for none), describe it and advance the counter.
-    fn attach_next(&mut self, disk: DiskSetup, journal_buckets: &[u32]) -> Result<DiskId, PoolError> {
+    /// Format `device`, which `disk.device` names, as the disk the `Disk` counter names, the
+    /// journal in `journal_buckets` (empty for none), describe it and advance the counter.
+    fn attach_next(&mut self, disk: DiskSetup, device: Arc<dyn BlockDevice>, journal_buckets: &[u32]) -> Result<DiskId, PoolError> {
         let disk_id = DiskId::try_from(self.next_disk_id).map_err(|_| PoolError::TooManyDisks)?;
         trace!("PoolManager format disk {disk_id} on {}", disk.device);
-        let device = disk.device.open(disk.capacity_bytes, false)?;
         let disk_uuid = disk.disk_uuid;
         Superblock::format(
             &device,
@@ -286,7 +305,7 @@ impl PoolManager {
             },
         )?;
         let superblock = Superblock::open(&device)?;
-        let runtime = DiskRuntime { spec: disk.device, device: Arc::new(device), superblock };
+        let runtime = DiskRuntime { spec: disk.device, device, superblock };
         self.descriptors.insert(disk_id, DiskDescriptor::new(disk_uuid, disk.media_type, disk.tier, runtime.bucket_count()));
         self.disks.insert(disk_id, runtime);
         self.next_disk_id += 1;
@@ -301,7 +320,8 @@ impl PoolManager {
     /// never reused, and describe it. The descriptor and the counter are persisted by the next
     /// checkpoint. Returns its disk id.
     pub fn add_disk(&mut self, disk: DiskSetup) -> Result<DiskId, PoolError> {
-        self.attach_next(disk, &[])
+        let device = Arc::new(disk.device.open(disk.capacity_bytes, false)?);
+        self.attach_next(disk, device, &[])
     }
 
     /// Begin removing a disk: its descriptor goes `Draining`. No data moves yet.

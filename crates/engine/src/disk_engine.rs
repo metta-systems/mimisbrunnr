@@ -212,7 +212,7 @@ use mimisbrunnr_pool::{
 };
 use mimisbrunnr_storage::{
     BLOCK_SIZE, BlockDevice, BlockRef, BtreeKind, BucketAllocTable, BucketAllocator, BucketKind, CheckpointHint,
-    DiskAddressing, FileBlockDevice, FreespaceLru, IdKind, NodePtr, RootList, Superblock, WritePoints,
+    DiskAddressing, FreespaceLru, IdKind, NodePtr, RootList, Superblock, WritePoints,
     region::RegionParams,
 };
 use std::collections::BTreeMap;
@@ -231,7 +231,7 @@ use crate::{
 };
 
 /// The primary disk seen through the block cache.
-pub type PrimaryDevice = BlockCache<Arc<FileBlockDevice>>;
+pub type PrimaryDevice = BlockCache<Arc<dyn BlockDevice>>;
 
 /// Blocks the host's cache holds by default: 64 MiB.
 pub const HOST_CACHE_BLOCKS: usize = 16 * 1024;
@@ -239,7 +239,7 @@ pub const HOST_CACHE_BLOCKS: usize = 16 * 1024;
 /// The installer of the core ontology a pool is created with.
 const CORE_INSTALLER: &str = "system";
 
-fn cached(device: Arc<FileBlockDevice>) -> Arc<PrimaryDevice> {
+fn cached(device: Arc<dyn BlockDevice>) -> Arc<PrimaryDevice> {
     Arc::new(BlockCache::new(device, HOST_CACHE_BLOCKS))
 }
 
@@ -319,9 +319,14 @@ impl DiskEngine {
     /// core ontology and commit it all with a checkpoint, so the disk descriptors are stored.
     pub fn create(setup: PoolSetup) -> Result<Self, EngineError> {
         trace!("DiskEngine::create {} disk(s)", setup.disks.len());
-        let node_id = setup.node_id;
         // 1. Create + format every disk in the pool.
-        let pool = PoolManager::create(setup)?;
+        Self::create_on(PoolManager::create(setup)?)
+    }
+
+    /// [`Self::create`] on a pool just created, such as one on `MemoryDevice`s
+    /// ([`PoolManager::create_with`]).
+    pub fn create_on(pool: PoolManager) -> Result<Self, EngineError> {
+        let node_id = pool.node_id();
         // 2. The journal disk's runtime view.
         let primary_dev = cached(
             pool.runtime(pool.journal_disk()).ok_or(EngineError::Pool(mimisbrunnr_pool::PoolError::JournalDiskMissing))?.device.clone(),
@@ -371,6 +376,12 @@ impl DiskEngine {
         Self::open_devices(devices, false)
     }
 
+    /// [`Self::open`] on a pool already opened, such as one on `MemoryDevice`s
+    /// ([`PoolManager::open_with`]).
+    pub fn open_on(pool: PoolManager) -> Result<Self, EngineError> {
+        Self::mount(pool, false)
+    }
+
     /// Open the pool for **read-only** inspection: its devices and journal read-only, the
     /// journal replayed only against the in-memory engine, and every mutation method returning
     /// [`EngineError::ReadOnly`].
@@ -380,7 +391,10 @@ impl DiskEngine {
 
     fn open_devices(devices: &[DeviceSpec], read_only: bool) -> Result<Self, EngineError> {
         trace!("DiskEngine::open {} device(s) read_only={read_only}", devices.len());
-        let pool = PoolManager::open(devices, read_only)?;
+        Self::mount(PoolManager::open(devices, read_only)?, read_only)
+    }
+
+    fn mount(pool: PoolManager, read_only: bool) -> Result<Self, EngineError> {
         let primary_dev = cached(
             pool.runtime(pool.journal_disk()).ok_or(EngineError::Pool(mimisbrunnr_pool::PoolError::JournalDiskMissing))?.device.clone(),
         );
