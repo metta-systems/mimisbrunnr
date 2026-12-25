@@ -58,7 +58,7 @@
 use std::{collections::HashMap, sync::Arc};
 
 use ciborium::{de::from_reader, ser::into_writer};
-use log::trace;
+use log::{trace, warn};
 use mimisbrunnr_index::{ChunkIndex, ForwardIndex, PostingsArea, SequenceIndex, TermIndex};
 use mimisbrunnr_meta::{BackpointerTable, ObjectTable};
 
@@ -207,7 +207,7 @@ fn find_committed_root(entries: &[WalEntry]) -> Result<RootList, EngineError> {
 use mimisbrunnr_cache::BlockCache;
 use mimisbrunnr_ontology::{CompiledModule, InstallResult, OntologyModule, OntologyState, ScrubPolicy};
 use mimisbrunnr_pool::{
-    DeviceSpec, DiskDescriptorSet, DiskSetup, INDEX_AREA_LENGTH, INDEX_AREA_OFFSET, PlacementRuleSet, PoolManager,
+    AdministrativeState, DeviceSpec, DiskDescriptorSet, DiskSetup, INDEX_AREA_LENGTH, INDEX_AREA_OFFSET, PlacementRuleSet, PoolManager,
     PoolSetup, PoolState, PoolStatus,
 };
 use mimisbrunnr_storage::{
@@ -645,28 +645,56 @@ impl DiskEngine {
         Ok(())
     }
 
-    /// Set the pool's default chunking and the size at or below which objects are never cut
-    /// (POOL-DESIGN§1.2), committed with a checkpoint.
-    pub fn set_default_chunking(&mut self, chunking: mimisbrunnr_types::ChunkParams, threshold: u64) -> Result<(), EngineError> {
+    /// Make an administrative change and commit it with a checkpoint (POOL-DESIGN§1.2). When
+    /// the change or its checkpoint fails, it is undone in memory: the pool's administrative
+    /// state is restored and the regions the checkpoint wrote for those trees are forgotten, so
+    /// the next root names their committed regions and no later checkpoint commits the change.
+    fn administer<T>(&mut self, change: impl FnOnce(&mut Self) -> Result<T, EngineError>) -> Result<T, EngineError> {
         if self.read_only {
             return Err(EngineError::ReadOnly);
         }
-        let record = &mut self.pool.state_mut().record;
-        record.default_chunking = mimisbrunnr_storage::ChunkParamsRecord::of(&chunking);
-        record.default_chunking_threshold = threshold;
+        let saved = self.pool.administrative_state();
+        let error = match change(self) {
+            Ok(changed) => match self.checkpoint() {
+                Ok(()) => return Ok(changed),
+                Err(error) => error,
+            },
+            Err(error) => error,
+        };
+        warn!("DiskEngine: administrative change undone: {error}");
+        self.undo_administrative_change(saved)?;
+        Err(error)
+    }
+
+    fn undo_administrative_change(&mut self, saved: AdministrativeState) -> Result<(), EngineError> {
+        self.pool.restore_administrative_state(saved);
+        for kind in [BtreeKind::DiskDescriptors, BtreeKind::PlacementRules, BtreeKind::PoolState] {
+            self.placed.remove(&(kind as u16));
+        }
+        // The engine's own copies of the pool state record.
         self.apply_default_chunking()?;
-        self.checkpoint()
+        self.engine.terms.set_rollup_threshold(self.pool.state().record.rollup_threshold)?;
+        Ok(())
+    }
+
+    /// Set the pool's default chunking and the size at or below which objects are never cut
+    /// (POOL-DESIGN§1.2), committed with a checkpoint.
+    pub fn set_default_chunking(&mut self, chunking: mimisbrunnr_types::ChunkParams, threshold: u64) -> Result<(), EngineError> {
+        self.administer(|de| {
+            let record = &mut de.pool.state_mut().record;
+            record.default_chunking = mimisbrunnr_storage::ChunkParamsRecord::of(&chunking);
+            record.default_chunking_threshold = threshold;
+            de.apply_default_chunking()
+        })
     }
 
     /// Set the pool's roll-up threshold (POOL-DESIGN§1.2), rework every hierarchical key's
     /// roll-ups to it, and commit both with a checkpoint.
     pub fn set_rollup_threshold(&mut self, threshold: u64) -> Result<(), EngineError> {
-        if self.read_only {
-            return Err(EngineError::ReadOnly);
-        }
-        self.pool.state_mut().record.rollup_threshold = threshold;
-        self.engine.terms.set_rollup_threshold(threshold)?;
-        self.checkpoint()
+        self.administer(|de| {
+            de.pool.state_mut().record.rollup_threshold = threshold;
+            Ok(de.engine.terms.set_rollup_threshold(threshold)?)
+        })
     }
 
     /// Load the disk descriptors and placement rules the committed root names, resolving the
@@ -698,15 +726,7 @@ impl DiskEngine {
     /// (POOL-DESIGN§1.3, "Administrative changes commit by checkpoint");
     /// returns its rule id.
     pub fn add_placement_rule(&mut self, rule: mimisbrunnr_types::PlacementRule) -> Result<u64, EngineError> {
-        if self.read_only {
-            return Err(EngineError::ReadOnly);
-        }
-        let id = self.pool.add_placement_rule(rule);
-        if let Err(error) = self.checkpoint() {
-            self.pool.placement_rules_mut().remove(id);
-            return Err(error);
-        }
-        Ok(id)
+        self.administer(|de| Ok(de.pool.add_placement_rule(rule)))
     }
 
     /// Remove a placement rule and commit with a checkpoint.
@@ -714,14 +734,10 @@ impl DiskEngine {
         &mut self,
         id: u64,
     ) -> Result<Option<mimisbrunnr_types::PlacementRule>, EngineError> {
-        if self.read_only {
-            return Err(EngineError::ReadOnly);
+        if !self.read_only && self.pool.placement_rules().iter().all(|(rule_id, _)| rule_id != id) {
+            return Ok(None);
         }
-        let removed = self.pool.placement_rules_mut().remove(id);
-        if removed.is_some() {
-            self.checkpoint()?;
-        }
-        Ok(removed)
+        self.administer(|de| Ok(de.pool.placement_rules_mut().remove(id)))
     }
 
     /// Replay every journal entry after the committed root's LSN (JOURNAL-DESIGN§1.5) and past
@@ -854,31 +870,17 @@ impl DiskEngine {
 
     /// Add a disk on `disk.device`, committed by a checkpoint; returns its disk id.
     pub fn add_disk(&mut self, disk: DiskSetup) -> Result<DiskId, EngineError> {
-        if self.read_only {
-            return Err(EngineError::ReadOnly);
-        }
-        let id = self.pool.add_disk(disk)?;
-        // The new descriptor commits with a checkpoint (POOL-DESIGN§1.2).
-        self.checkpoint()?;
-        Ok(id)
+        self.administer(|de| Ok(de.pool.add_disk(disk)?))
     }
 
     /// Begin removing disk `id` (its descriptor goes `Draining`), committed by a checkpoint.
     pub fn remove_disk(&mut self, id: DiskId) -> Result<(), EngineError> {
-        if self.read_only {
-            return Err(EngineError::ReadOnly);
-        }
-        self.pool.remove_disk(id)?;
-        self.checkpoint()
+        self.administer(|de| Ok(de.pool.remove_disk(id)?))
     }
 
     /// Set disk `id`'s tier, committed by a checkpoint; no superblock is written.
     pub fn set_disk_tier(&mut self, id: DiskId, tier: mimisbrunnr_types::StorageTier) -> Result<(), EngineError> {
-        if self.read_only {
-            return Err(EngineError::ReadOnly);
-        }
-        self.pool.set_tier(id, tier)?;
-        self.checkpoint()
+        self.administer(|de| Ok(de.pool.set_tier(id, tier)?))
     }
 
     pub fn status(&self) -> Result<EngineStatus, EngineError> {

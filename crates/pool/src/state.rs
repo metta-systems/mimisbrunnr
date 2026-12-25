@@ -186,25 +186,14 @@ pub struct PoolState {
 const RECORD_KEY: u64 = 0;
 
 impl PoolState {
-    /// Append the record as one run of its region when it changed; a state not yet written, or
-    /// a region too full for the run, writes it to a fresh region `place` allocates. Returns
-    /// whether it wrote.
+    /// When the record changed or was never written, write it to a fresh region `place`
+    /// allocates: the committed region is never appended to (POOL-DESIGN§1.2). Returns whether
+    /// it wrote.
     pub fn flush_to_region<D: BlockDevice>(&mut self, device: &D, place: &mut Placer<'_>) -> Result<bool, PoolError> {
         let image = self.record.encode();
         let entry = [(RECORD_KEY, RunEntry::Value(&image))];
-        if let Some((offset, persisted)) = &self.persisted {
-            if *persisted == image {
-                return Ok(false);
-            }
-            let offset = *offset;
-            match Region::open(device, offset, BtreeKind::PoolState)?.append_entries(device, 0, &entry) {
-                Ok(()) => {
-                    self.persisted = Some((offset, image));
-                    return Ok(true);
-                }
-                Err(StorageError::RegionFull { .. }) => {}
-                Err(error) => return Err(error.into()),
-            }
+        if self.persisted.as_ref().is_some_and(|(_, persisted)| *persisted == image) {
+            return Ok(false);
         }
         let mut params = RegionParams { kind: BtreeKind::PoolState, level: 0, region_size_log2: 18, node_seq: 0, created_lsn: 0 };
         let (offset, created_lsn) = place(&params)?;
@@ -284,9 +273,11 @@ mod tests {
         let mut place = sequential_placer(0);
         assert!(state.flush_to_region(&device, &mut place).unwrap());
         assert!(!state.flush_to_region(&device, &mut place).unwrap(), "unchanged: nothing written");
+        let written = state.record.clone();
         state.record.copygc_reserve_pct = 12;
         assert!(state.flush_to_region(&device, &mut place).unwrap());
-        let back = PoolState::load_from_region(&device, 0).unwrap();
+        assert_eq!(PoolState::load_from_region(&device, 0).unwrap().record, written, "the last region as it was");
+        let back = PoolState::load_from_region(&device, 1 << 18).unwrap();
         assert_eq!(back.record, state.record);
     }
 }

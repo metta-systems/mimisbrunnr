@@ -138,6 +138,16 @@ pub struct PoolStatus {
     pub faulted_disks: Vec<DiskId>,
 }
 
+/// What administrative changes alter (POOL-DESIGN§1.2), taken before one so that a failed
+/// checkpoint restores it.
+#[derive(Clone, Debug)]
+pub struct AdministrativeState {
+    descriptors: DiskDescriptorSet,
+    placement_rules: PlacementRuleSet,
+    state: PoolState,
+    present_disks: BTreeSet<DiskId>,
+}
+
 /// Live pool orchestrator.
 #[derive(Debug)]
 pub struct PoolManager {
@@ -273,6 +283,27 @@ impl PoolManager {
         }
         self.descriptors = stored;
         Ok(())
+    }
+
+    /// The descriptors, placement rules, pool state and present disks, as an administrative
+    /// change is about to alter them.
+    pub fn administrative_state(&self) -> AdministrativeState {
+        AdministrativeState {
+            descriptors: self.descriptors.clone(),
+            placement_rules: self.placement_rules.clone(),
+            state: self.state.clone(),
+            present_disks: self.disks.keys().copied().collect(),
+        }
+    }
+
+    /// Undo the administrative changes made since `saved` was taken: a disk added since is
+    /// dropped. The `Disk` counter keeps its value, so the id given to that disk's device is
+    /// not given again.
+    pub fn restore_administrative_state(&mut self, saved: AdministrativeState) {
+        self.disks.retain(|disk_id, _| saved.present_disks.contains(disk_id));
+        self.descriptors = saved.descriptors;
+        self.placement_rules = saved.placement_rules;
+        self.state = saved.state;
     }
 
     /// Take the root list's `Disk` id counter (ENGINE-DESIGN§1.2).

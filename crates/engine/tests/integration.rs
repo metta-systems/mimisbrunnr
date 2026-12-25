@@ -163,6 +163,70 @@ fn open_on_memory(device: &Arc<dyn BlockDevice>) -> DiskEngine {
     DiskEngine::open_on(PoolManager::open_with(&[DeviceSpec::whole("memory0")], |_| Ok(device.clone())).unwrap()).unwrap()
 }
 
+/// A device killed after its next `writes_left` writes: every later write and sync fails, and
+/// what reached `device` before stays, as after a process killed at that write.
+struct KilledDevice {
+    device: Arc<dyn BlockDevice>,
+    writes_left: std::sync::atomic::AtomicUsize,
+}
+
+impl KilledDevice {
+    fn killed() -> mimisbrunnr_storage::StorageError {
+        std::io::Error::other("killed").into()
+    }
+
+    fn is_killed(&self) -> bool {
+        self.writes_left.load(std::sync::atomic::Ordering::SeqCst) == 0
+    }
+}
+
+impl BlockDevice for KilledDevice {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), mimisbrunnr_storage::StorageError> {
+        self.device.read_at(offset, buf)
+    }
+
+    fn write_at(&self, offset: u64, buf: &[u8]) -> Result<(), mimisbrunnr_storage::StorageError> {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.writes_left.try_update(SeqCst, SeqCst, |left| left.checked_sub(1)).map_err(|_| Self::killed())?;
+        self.device.write_at(offset, buf)
+    }
+
+    fn capacity(&self) -> u64 {
+        self.device.capacity()
+    }
+
+    fn sync(&self) -> Result<(), mimisbrunnr_storage::StorageError> {
+        if self.is_killed() { Err(Self::killed()) } else { self.device.sync() }
+    }
+}
+
+/// A pool on a `KilledDevice` over a `MemoryDevice`: three objects, the second tagged `seen`,
+/// and one placement rule, all committed.
+fn killable_pool() -> (DiskEngine, Arc<KilledDevice>, Arc<dyn BlockDevice>, Vec<ObjectId>) {
+    use mimisbrunnr_types::PlacementRule;
+    let (setup, memory) = small_memory_pool();
+    let device = Arc::new(KilledDevice { device: memory.clone(), writes_left: usize::MAX.into() });
+    let mut de = create_on_memory(setup, &(device.clone() as Arc<dyn BlockDevice>));
+    let seen = de.engine.register_tag("seen");
+    let objects: Vec<ObjectId> = (0..3).map(|_| de.create_object(SYNC).unwrap()).collect();
+    de.add_tag(objects[1], seen, SYNC).unwrap();
+    de.add_placement_rule(PlacementRule::Pin { query: Query::has_tag(seen), tier: StorageTier::Cold }).unwrap();
+    (de, device, memory, objects)
+}
+
+/// What the kill tests compare: the objects' tags, the placement rules, the disks, the pool
+/// state record and the engine's copies of it.
+fn pool_contents(de: &DiskEngine, objects: &[ObjectId]) -> impl PartialEq + std::fmt::Debug + use<> {
+    let seen = de.engine.resolve_tag_name("seen").unwrap();
+    let tagged: Vec<bool> = objects.iter().map(|&oid| de.engine.terms.has(seen, oid)).collect();
+    let rules: Vec<_> = de.pool.placement_rules().iter().map(|(id, rule)| (id, rule.clone())).collect();
+    // Sizes mean nothing while chunking is off: a new engine and the record's default differ there.
+    let chunking = de.engine.default_chunking;
+    let chunking = (chunking.algo != mimisbrunnr_types::ChunkingAlgo::None).then_some(chunking);
+    let engine_copies = (chunking, de.engine.default_chunking_threshold, de.engine.terms.rollup_threshold());
+    (de.engine.object_count(), tagged, rules, de.pool.status().disks, de.pool.state().record.clone(), engine_copies)
+}
+
 fn install_car_vehicle(engine: &mut Engine) -> (TagId, TagId) {
     let module = OntologyModule {
         id: "core".into(),
@@ -779,6 +843,93 @@ fn placement_rules_commit_with_a_checkpoint_and_survive_reopen() {
     let de = DiskEngine::open(&cfg_path).unwrap();
     let rules: Vec<_> = de.pool.placement_rules().iter().map(|(id, rule)| (id, rule.clone())).collect();
     assert_eq!(rules, vec![(pin_id, pin)]);
+}
+
+#[test]
+fn a_kill_before_a_placement_rule_s_checkpoint_leaves_the_pool_without_it_and_otherwise_unchanged() {
+    use mimisbrunnr_types::{PlacementRule, Query};
+    // The rule's checkpoint is killed at each of its writes in turn, until one lets it finish.
+    let mut kills_without_the_rule = 0;
+    for writes_before_kill in 0.. {
+        let (mut de, device, memory, objects) = killable_pool();
+        let before = pool_contents(&de, &objects);
+        let root_before = de.committed_root().lsn;
+
+        device.writes_left.store(writes_before_kill, std::sync::atomic::Ordering::SeqCst);
+        let seen = de.engine.resolve_tag_name("seen").unwrap();
+        let second = PlacementRule::Colocate { query: Query::has_tag(seen) };
+        let acknowledged = de.add_placement_rule(second.clone()).is_ok();
+        drop(de);
+
+        let de = open_on_memory(&memory);
+        let has_second = de.pool.placement_rules().iter().any(|(_, rule)| *rule == second);
+        if has_second {
+            assert!(de.committed_root().lsn > root_before, "killed after {writes_before_kill} writes, before the checkpoint committed, the rule is there");
+        }
+        if acknowledged {
+            assert!(has_second, "an acknowledged rule survives the kill after it");
+            assert!(kills_without_the_rule > 0);
+            break;
+        }
+        if !has_second {
+            assert_eq!(kills_without_the_rule, writes_before_kill, "a rule durable at one kill point stays durable at later ones");
+            kills_without_the_rule += 1;
+            assert_eq!(pool_contents(&de, &objects), before, "killed after {writes_before_kill} writes");
+        }
+    }
+}
+
+#[test]
+fn an_administrative_change_whose_checkpoint_fails_is_undone_and_no_later_checkpoint_commits_it() {
+    use mimisbrunnr_types::{ChunkParams, ChunkingAlgo, PlacementRule, Query};
+    type Change = fn(&mut DiskEngine, &TempDir) -> Result<(), EngineError>;
+    let changes: [(&str, Change); 7] = [
+        ("add a placement rule", |de, _| {
+            let seen = de.engine.resolve_tag_name("seen").unwrap();
+            de.add_placement_rule(PlacementRule::Colocate { query: Query::has_tag(seen) }).map(drop)
+        }),
+        ("remove a placement rule", |de, _| {
+            let first = de.pool.placement_rules().iter().next().unwrap().0;
+            de.remove_placement_rule(first).map(drop)
+        }),
+        ("add a disk", |de, tmp| {
+            de.add_disk(DiskSetup {
+                device: DeviceSpec::whole(tmp.path().join("added.img")),
+                disk_uuid: mimisbrunnr_pool::uuid_v4([5; 16]),
+                media_type: MediaType::Ssd,
+                tier: StorageTier::Cold,
+                capacity_bytes: Some(8 << 20),
+            })
+            .map(drop)
+        }),
+        ("remove a disk", |de, _| de.remove_disk(0)),
+        ("set a disk's tier", |de, _| de.set_disk_tier(0, StorageTier::Glacier)),
+        ("set the roll-up threshold", |de, _| de.set_rollup_threshold(8)),
+        ("set the default chunking", |de, _| {
+            let fixed = ChunkParams { algo: ChunkingAlgo::FixedSize, min_size: 1024, avg_size: 1024, max_size: 1024 };
+            de.set_default_chunking(fixed, 2048)
+        }),
+    ];
+    let tmp = TempDir::new().unwrap();
+    for (name, change) in changes {
+        // Each write of the change's checkpoint in turn is the one that fails.
+        for writes_before_kill in 0.. {
+            let (mut de, device, memory, objects) = killable_pool();
+            let before = pool_contents(&de, &objects);
+            device.writes_left.store(writes_before_kill, std::sync::atomic::Ordering::SeqCst);
+            let result = change(&mut de, &tmp);
+            device.writes_left.store(usize::MAX, std::sync::atomic::Ordering::SeqCst);
+            if result.is_ok() {
+                assert!(writes_before_kill > 0, "{name}: a checkpoint writes");
+                break;
+            }
+            assert_eq!(pool_contents(&de, &objects), before, "{name}, failed after {writes_before_kill} writes: undone in memory");
+            de.checkpoint().unwrap();
+            drop(de);
+            let de = open_on_memory(&memory);
+            assert_eq!(pool_contents(&de, &objects), before, "{name}, failed after {writes_before_kill} writes: not committed later");
+        }
+    }
 }
 
 #[test]

@@ -38,15 +38,14 @@ Independent of each other unless an order is given.
 
 ### 4. Copy-on-write allocation
 
-1. [POOL8](pool-implementation-plan.md) — administrative changes commit by checkpoint.
-2. [ALLOCATION3](allocation-implementation-plan.md) — resident generations and the dereference check.
-3. [BTREE7](btree-implementation-plan.md), then [ENGINE2](engine-implementation-plan.md) — compaction.
-4. [METADATA1](metadata-implementation-plan.md) — multi-level radix per origin node.
-5. [ENGINE4](engine-implementation-plan.md) — retire zones and fixed areas.
-6. [SUBSCRIPTION1](subscriptions-implementation-plan.md) — membership containers.
-7. [ALLOCATION4](allocation-implementation-plan.md), [ALLOCATION5](allocation-implementation-plan.md) — per-disk allocation trees; then [ALLOCATION2](allocation-implementation-plan.md) — freelist seeding at format time, and [ENGINE15](engine-implementation-plan.md) — replicated nodes.
-8. [METADATA4](metadata-implementation-plan.md) — metadata wire-form cleanup.
-9. [INDEX6](index-implementation-plan.md) — footprint benchmark.
+1. [ALLOCATION3](allocation-implementation-plan.md) — resident generations and the dereference check.
+2. [BTREE7](btree-implementation-plan.md), then [ENGINE2](engine-implementation-plan.md) — compaction.
+3. [METADATA1](metadata-implementation-plan.md) — multi-level radix per origin node.
+4. [ENGINE4](engine-implementation-plan.md) — retire zones and fixed areas.
+5. [SUBSCRIPTION1](subscriptions-implementation-plan.md) — membership containers.
+6. [ALLOCATION4](allocation-implementation-plan.md), [ALLOCATION5](allocation-implementation-plan.md) — per-disk allocation trees; then [ALLOCATION2](allocation-implementation-plan.md) — freelist seeding at format time, and [ENGINE15](engine-implementation-plan.md) — replicated nodes.
+7. [METADATA4](metadata-implementation-plan.md) — metadata wire-form cleanup.
+8. [INDEX6](index-implementation-plan.md) — footprint benchmark.
 
 ### 5. Content paths and legacy blob retirement
 
@@ -80,7 +79,7 @@ These touch disjoint code and can run whenever their prerequisites hold:
 - **Query and SQL:** [QUERY14](query-implementation-plan.md), then [QUERY16](query-implementation-plan.md) — the per-object evaluator, before SUBSCRIPTION3 and POOL4; [QUERY3](query-implementation-plan.md)–[QUERY10](query-implementation-plan.md) (QUERY6 and QUERY9 after QUERY7; QUERY10 after QUERY-D2); [QUERY17](query-implementation-plan.md) — predicate properties in `Related` and traversal, after INDEX20.
 - **Subscriptions:** [SUBSCRIPTION3](subscriptions-implementation-plan.md) (after QUERY14), then [SUBSCRIPTION8](subscriptions-implementation-plan.md) (after SUBSCRIPTION1), then [SUBSCRIPTION4](subscriptions-implementation-plan.md)–[SUBSCRIPTION6](subscriptions-implementation-plan.md), then [SUBSCRIPTION9](subscriptions-implementation-plan.md).
 - **Ontology:** [ONTOLOGY18](ontology-implementation-plan.md) — rework cost measurements, after ENGINE4, [INDEX20](index-implementation-plan.md) — edge annotations; [ONTOLOGY22](ontology-implementation-plan.md) — resumable rule rework, after RECONCILE9; [ONTOLOGY4](ontology-implementation-plan.md) after ONTOLOGY-D2.
-- **Pool:** [POOL4](pool-implementation-plan.md); [POOL10](pool-implementation-plan.md) — disk health, after POOL8; [POOL11](pool-implementation-plan.md) — changing the metadata replica count, after RECONCILE-D1; then [POOL9](pool-implementation-plan.md) — presence rules, after CLUSTER11 (its `Evict` rule also after POOL-D3, METADATA-D7 and CLUSTER-D10).
+- **Pool:** [POOL4](pool-implementation-plan.md); [POOL10](pool-implementation-plan.md) — disk health; [POOL11](pool-implementation-plan.md) — changing the metadata replica count, after RECONCILE-D1; then [POOL9](pool-implementation-plan.md) — presence rules, after CLUSTER11 (its `Evict` rule also after POOL-D3, METADATA-D7 and CLUSTER-D10).
 - **Access control:** [ACCESS1](access-implementation-plan.md) after ACCESS-D1 and QUERY14, then [ACCESS2](access-implementation-plan.md)–[ACCESS4](access-implementation-plan.md) as their decisions resolve; [ACCESS5](access-implementation-plan.md) after SUBSCRIPTION8.
 - **Unix and FUSE:** [UNIX2](unix-implementation-plan.md)–[UNIX5](unix-implementation-plan.md); [UNIX10](unix-implementation-plan.md) after BLOB1, UNIX-D4 and METADATA-D6.
 - **Tooling:** [TOOLING4](tooling-implementation-plan.md)–[TOOLING7](tooling-implementation-plan.md).

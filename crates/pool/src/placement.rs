@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 
 use mimisbrunnr_storage::{
-    BlockDevice, BtreeKind, StorageError,
+    BlockDevice, BtreeKind,
     region::{Placer, Region, RegionParams, RunEntry},
 };
 use mimisbrunnr_types::{
@@ -164,7 +164,7 @@ pub fn decode_rule(
 type RecordImages = BTreeMap<(u64, u32), Vec<u8>>;
 
 /// The pool's placement rules by rule id, with the record images the
-/// region holds so a flush writes only what changed.
+/// region holds so a flush writes only when one changed.
 #[derive(Debug, Clone, Default)]
 pub struct PlacementRuleSet {
     rules: BTreeMap<u64, PlacementRule>,
@@ -210,10 +210,9 @@ impl PlacementRuleSet {
         self.rules.is_empty()
     }
 
-    /// Write the records changed since the last flush or load of its region as one run
-    /// (whiteouts for removed rules) and return how many it wrote; a set not yet written to a
-    /// region, or one too full for the run, writes every rule to a fresh region `place`
-    /// allocates.
+    /// When the set changed since the last flush or load, write every rule to a fresh region
+    /// `place` allocates: the committed region is never appended to (POOL-DESIGN§1.2).
+    /// Returns how many it wrote; a set never written and still empty stays without a region.
     pub fn flush_to_region<D: BlockDevice>(
         &mut self,
         device: &D,
@@ -225,33 +224,12 @@ impl PlacementRuleSet {
             .iter()
             .map(|(id, rule)| Ok(((*id, 0u32), encode_rule(rule, uid_of)?)))
             .collect::<Result<BTreeMap<_, _>, PoolError>>()?;
-        if self.persisted.is_none() && records.is_empty() {
-            // Never written and nothing to write: the set stays without a region.
+        let unchanged = match &self.persisted {
+            Some((_, persisted)) => *persisted == records,
+            None => records.is_empty(),
+        };
+        if unchanged {
             return Ok(0);
-        }
-        if let Some((offset, persisted)) = &self.persisted {
-            let offset = *offset;
-            let mut changes: Vec<((u64, u32), RunEntry<'_>)> = records
-                .iter()
-                .filter(|(key, bytes)| persisted.get(*key) != Some(*bytes))
-                .map(|(key, bytes)| (*key, RunEntry::Value(bytes)))
-                .collect();
-            changes.extend(persisted.keys().filter(|key| !records.contains_key(*key)).map(|key| (*key, RunEntry::Whiteout)));
-            changes.sort_by_key(|(key, _)| *key);
-            let written = changes.len();
-            if written == 0 {
-                return Ok(0);
-            }
-            let mut region = Region::open(device, offset, BtreeKind::PlacementRules)?;
-            match region.append_entries(device, 0, &changes) {
-                Ok(()) => {
-                    drop(changes);
-                    self.persisted = Some((offset, records));
-                    return Ok(written);
-                }
-                Err(StorageError::RegionFull { .. }) => {}
-                Err(error) => return Err(error.into()),
-            }
         }
         let entries: Vec<((u64, u32), RunEntry<'_>)> =
             records.iter().map(|(key, bytes)| (*key, RunEntry::Value(bytes))).collect();
@@ -305,7 +283,7 @@ fn region_params() -> RegionParams {
 mod tests {
     use {
         super::*,
-        mimisbrunnr_storage::FileBlockDevice,
+        mimisbrunnr_storage::{FileBlockDevice, StorageError},
         mimisbrunnr_types::{ChunkingAlgo, Value},
         tempfile::TempDir,
     };
@@ -404,29 +382,35 @@ mod tests {
     }
 
     #[test]
-    fn adding_one_rule_appends_one_record_and_removals_survive_reopen() {
+    fn a_change_writes_every_rule_to_a_new_region_and_leaves_the_last_as_it_was() {
         let (_dir, dev) = fresh_device();
+        let region_size = 1u64 << REGION_SIZE_LOG2;
+        let mut place = mimisbrunnr_storage::region::sequential_placer(0);
         assert!(PlacementRuleSet::load_from_region(&dev, 0, &tag_of).unwrap().is_empty());
         let mut set = PlacementRuleSet::default();
+        assert_eq!(set.flush_to_region(&dev, &mut place, &uid_of).unwrap(), 0, "never written, still empty: no region");
         let ids: Vec<u64> = every_kind().into_iter().map(|(rule, _)| set.add(rule)).collect();
         assert_eq!(ids, [1, 2, 3, 4, 5, 6]);
-        assert_eq!(set.flush_to_region(&dev, &mut mimisbrunnr_storage::region::placer_at(0), &uid_of).unwrap(), 6);
-        assert_eq!(set.flush_to_region(&dev, &mut mimisbrunnr_storage::region::placer_at(0), &uid_of).unwrap(), 0);
+        assert_eq!(set.flush_to_region(&dev, &mut place, &uid_of).unwrap(), 6);
+        assert_eq!(set.flush_to_region(&dev, &mut place, &uid_of).unwrap(), 0, "unchanged: nothing written");
 
         let mut reopened = PlacementRuleSet::load_from_region(&dev, 0, &tag_of).unwrap();
         let rules: Vec<PlacementRule> = reopened.iter().map(|(_, rule)| rule.clone()).collect();
         assert_eq!(rules, every_kind().into_iter().map(|(rule, _)| rule).collect::<Vec<_>>());
         let added = reopened.add(PlacementRule::Colocate { query: Query::has_tag(TagId::new(7)) });
         assert_eq!(added, 7);
-        assert_eq!(reopened.flush_to_region(&dev, &mut mimisbrunnr_storage::region::placer_at(0), &uid_of).unwrap(), 1);
+        assert_eq!(reopened.flush_to_region(&dev, &mut place, &uid_of).unwrap(), 7, "every rule, in the next region");
+        assert_eq!(PlacementRuleSet::load_from_region(&dev, 0, &tag_of).unwrap().len(), 6, "the last region as it was");
+        assert_eq!(PlacementRuleSet::load_from_region(&dev, region_size, &tag_of).unwrap().len(), 7);
 
-        // Removing the newest rule whites it out; its id is not handed out
-        // again in this session.
+        // A removed rule is absent from the next region; its id is not handed out again in this
+        // session.
         reopened.remove(added).unwrap();
-        assert_eq!(reopened.flush_to_region(&dev, &mut mimisbrunnr_storage::region::placer_at(0), &uid_of).unwrap(), 1);
+        assert_eq!(reopened.flush_to_region(&dev, &mut place, &uid_of).unwrap(), 6);
         assert_eq!(reopened.add(PlacementRule::Colocate { query: Query::has_tag(TagId::new(8)) }), 8);
-        let back = PlacementRuleSet::load_from_region(&dev, 0, &tag_of).unwrap();
-        assert_eq!(back.len(), 6);
+        assert_eq!(PlacementRuleSet::load_from_region(&dev, region_size, &tag_of).unwrap().len(), 7);
+        let back = PlacementRuleSet::load_from_region(&dev, 2 * region_size, &tag_of).unwrap();
+        assert_eq!(back.iter().map(|(id, _)| id).collect::<Vec<_>>(), ids);
     }
 
     #[test]

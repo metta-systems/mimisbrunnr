@@ -143,7 +143,7 @@ impl DiskDescriptor {
 const REGION_SIZE_LOG2: u8 = 18;
 
 /// Every disk's descriptor by `disk_id`, with the images its region holds so a flush writes
-/// only what changed.
+/// only when one changed.
 #[derive(Clone, Debug, Default)]
 pub struct DiskDescriptorSet {
     descriptors: BTreeMap<DiskId, DiskDescriptor>,
@@ -177,9 +177,9 @@ impl DiskDescriptorSet {
         self.descriptors.is_empty()
     }
 
-    /// Write the descriptors changed since the last flush or load as one run of the set's
-    /// region; a set not yet written, or a region too full for the run, writes every
-    /// descriptor to a fresh region `place` allocates. Returns the descriptors written.
+    /// When the set changed since the last flush or load, write every descriptor to a fresh
+    /// region `place` allocates: the committed region is never appended to (POOL-DESIGN§1.2).
+    /// Returns the descriptors written.
     pub fn flush_to_region<D: BlockDevice>(
         &mut self,
         device: &D,
@@ -191,32 +191,12 @@ impl DiskDescriptorSet {
             .iter()
             .map(|(id, descriptor)| Ok((*id, descriptor.encode(replicas)?)))
             .collect::<Result<BTreeMap<_, _>, PoolError>>()?;
-        if self.persisted.is_none() && records.is_empty() {
+        let unchanged = match &self.persisted {
+            Some((_, persisted)) => *persisted == records,
+            None => records.is_empty(),
+        };
+        if unchanged {
             return Ok(0);
-        }
-        if let Some((offset, persisted)) = &self.persisted {
-            let offset = *offset;
-            let mut changes: Vec<(DiskId, RunEntry<'_>)> = records
-                .iter()
-                .filter(|(key, bytes)| persisted.get(*key) != Some(*bytes))
-                .map(|(key, bytes)| (*key, RunEntry::Value(bytes)))
-                .collect();
-            changes.extend(persisted.keys().filter(|key| !records.contains_key(*key)).map(|key| (*key, RunEntry::Whiteout)));
-            changes.sort_by_key(|(key, _)| *key);
-            let written = changes.len();
-            if written == 0 {
-                return Ok(0);
-            }
-            let mut region = Region::open(device, offset, BtreeKind::DiskDescriptors)?;
-            match region.append_entries(device, 0, &changes) {
-                Ok(()) => {
-                    drop(changes);
-                    self.persisted = Some((offset, records));
-                    return Ok(written);
-                }
-                Err(StorageError::RegionFull { .. }) => {}
-                Err(error) => return Err(error.into()),
-            }
         }
         let entries: Vec<(DiskId, RunEntry<'_>)> = records.iter().map(|(key, bytes)| (*key, RunEntry::Value(bytes))).collect();
         let mut params = region_params();
@@ -287,7 +267,7 @@ mod tests {
     }
 
     #[test]
-    fn twenty_descriptors_round_trip_and_a_change_appends_one_entry() {
+    fn twenty_descriptors_round_trip_and_a_change_writes_them_all_to_a_new_region() {
         let file = NamedTempFile::new().unwrap();
         let device = FileBlockDevice::open(file.path(), 4 << 20).unwrap();
         let mut set = DiskDescriptorSet::default();
@@ -296,9 +276,12 @@ mod tests {
         }
         let mut place = sequential_placer(0);
         assert_eq!(set.flush_to_region(&device, &mut place, 1).unwrap(), 20);
+        assert_eq!(set.flush_to_region(&device, &mut place, 1).unwrap(), 0, "unchanged: nothing written");
         set.get_mut(4).unwrap().tier = StorageTier::Cold;
-        assert_eq!(set.flush_to_region(&device, &mut place, 1).unwrap(), 1, "only the changed disk");
-        let back = DiskDescriptorSet::load_from_region(&device, 0, 1).unwrap();
+        assert_eq!(set.flush_to_region(&device, &mut place, 1).unwrap(), 20, "every disk, in the next region");
+        let last = DiskDescriptorSet::load_from_region(&device, 0, 1).unwrap();
+        assert_eq!(last.get(4).unwrap().tier, StorageTier::Warm, "the last region as it was");
+        let back = DiskDescriptorSet::load_from_region(&device, 1 << REGION_SIZE_LOG2, 1).unwrap();
         assert_eq!(back.len(), 20);
         assert_eq!(back.get(4).unwrap().tier, StorageTier::Cold);
         assert_eq!(back.get(19).unwrap().media_type, MediaType::SdEmmc);
