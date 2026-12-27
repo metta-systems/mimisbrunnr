@@ -172,6 +172,8 @@ pub fn replay_wal_op(
         WalOp::SetOrder(p) => engine.apply_set_order(ObjectId::from_u64(p.oid), p.term_id, p.order)?,
         WalOp::RenumberSequence(p) => engine.apply_renumber(p.term_id)?,
         WalOp::WriteInline(p) => engine.replay_write_inline(ObjectId::from_u64(p.oid), &p.data, p.content_hash, at_ns)?,
+        WalOp::BucketAlloc(p) => engine.replay_bucket_alloc(p.disk_id, p.bucket_no, p.kind, p.generation)?,
+        WalOp::BucketGenBump(p) => engine.replay_bucket_gen_bump(p.disk_id, p.bucket_no, p.new_generation)?,
         // Ops outside the engine's mutation surface — silently skipped during
         // replay. Each is owned by its own subsystem and recovered there.
         WalOp::Checkpoint(_)
@@ -190,8 +192,6 @@ pub fn replay_wal_op(
         | WalOp::TransferPut(_)
         | WalOp::TransferDelete(_)
         | WalOp::StageVerified(_)
-        | WalOp::BucketAlloc(_)
-        | WalOp::BucketGenBump(_)
         | WalOp::BucketDiscard(_)
         | WalOp::SnapshotCreate(_)
         | WalOp::SnapshotSwitch(_)

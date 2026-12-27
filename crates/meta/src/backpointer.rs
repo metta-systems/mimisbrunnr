@@ -289,6 +289,18 @@ impl BackpointerTable {
         self.entries.range(first..=last)
     }
 
+    /// The bucket-prefix scan over the bucket's current owners: a backpointer whose `bucket_gen`
+    /// is not the bucket's `resident_generation` (`None` for a bucket without one) is stale and
+    /// skipped (ALLOCATION-DESIGN§1.3).
+    pub fn current_in_bucket(
+        &self,
+        disk_id: u16,
+        bucket_no: u32,
+        resident_generation: Option<u32>,
+    ) -> impl Iterator<Item = (&BackpointerKey, &BackpointerValue)> {
+        self.range_in_bucket(disk_id, bucket_no).filter(move |(_, value)| Some(value.bucket_gen) == resident_generation)
+    }
+
     /// Every backpointer on one disk (disk evacuation).
     pub fn range_on_disk(&self, disk_id: u16) -> btree_map::Range<'_, BackpointerKey, BackpointerValue> {
         let first = *BackpointerKey::location_range(disk_id, 0, 0).start();
@@ -443,6 +455,19 @@ mod tests {
         let at_sector_one: Vec<OwnerKind> = back.owners_of(1, 2, 1).map(|(key, _)| key.owner_kind().unwrap()).collect();
         assert_eq!(at_sector_one, [OwnerKind::Chunk, OwnerKind::Chunk, OwnerKind::BtreeNode]);
         assert_eq!(back.range_on_disk(2).count(), 4 * 3 * 2);
+    }
+
+    #[test]
+    fn a_bucket_scan_skips_backpointers_from_an_earlier_generation_of_the_bucket() {
+        let mut table = BackpointerTable::new();
+        let earlier = BackpointerKey::chunk(1, 2, 0, 10, 0);
+        let current = BackpointerKey::chunk(1, 2, 4, 20, 0);
+        table.insert(earlier, BackpointerValue::new(4, 6).unwrap());
+        table.insert(current, BackpointerValue::new(4, 7).unwrap());
+        let scan: Vec<BackpointerKey> = table.current_in_bucket(1, 2, Some(7)).map(|(key, _)| *key).collect();
+        assert_eq!(scan, [current], "the generation-6 backpointer is stale");
+        assert_eq!(table.range_in_bucket(1, 2).count(), 2, "skipped, not dropped");
+        assert_eq!(table.current_in_bucket(1, 2, None).count(), 0, "a bucket without a generation owns nothing");
     }
 
     #[test]

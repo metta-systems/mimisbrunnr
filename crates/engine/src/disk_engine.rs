@@ -157,12 +157,25 @@ struct PlacedRegion {
     size_log2: u8,
 }
 
-/// Byte offset on the primary disk of the tree a root slot names. A slot
-/// naming another disk fails with [`StorageError::CrossDiskBlockRef`].
+/// Byte offset on the primary disk of the tree a root slot names, after the dereference check
+/// against the resident generations of its disk's alloc table in `tables` (ALLOCATION-DESIGN§1.3).
+/// A slot naming another disk fails with [`StorageError::CrossDiskBlockRef`], one with another
+/// generation than its bucket's, or on a disk without a table, with
+/// [`StorageError::StaleBlockRef`]: the committed root is corrupt.
 ///
 /// [`StorageError::CrossDiskBlockRef`]: mimisbrunnr_storage::StorageError::CrossDiskBlockRef
-fn block_ref_offset(block_ref: BlockRef, addressing: DiskAddressing) -> Result<u64, EngineError> {
-    Ok(addressing.block_offset(&block_ref)?)
+/// [`StorageError::StaleBlockRef`]: mimisbrunnr_storage::StorageError::StaleBlockRef
+fn block_ref_offset(
+    block_ref: BlockRef,
+    addressing: DiskAddressing,
+    tables: &BTreeMap<DiskId, BucketAllocTable>,
+) -> Result<u64, EngineError> {
+    let offset = addressing.block_offset(&block_ref)?;
+    match tables.get(&block_ref.disk_id) {
+        Some(table) => table.check(&block_ref)?,
+        None => return Err(mimisbrunnr_storage::StorageError::StaleBlockRef { expected: block_ref.generation, actual: 0 }.into()),
+    }
+    Ok(offset)
 }
 
 /// Copies of every tree node. TODO(ENGINE15): R from the pool's disks.
@@ -662,7 +675,7 @@ impl DiskEngine {
     fn load_pool_state(&mut self) -> Result<(), EngineError> {
         let state = self.root.first_copy(BtreeKind::PoolState);
         if !state.is_null() {
-            let offset = block_ref_offset(state, primary_addressing(&self.superblock))?;
+            let offset = block_ref_offset(state, primary_addressing(&self.superblock), &self.engine.bucket_alloc)?;
             self.pool.adopt_state(PoolState::load_from_region(self.primary_device.as_ref(), offset)?);
         }
         self.apply_default_chunking()?;
@@ -741,7 +754,7 @@ impl DiskEngine {
         // The disk descriptors first: what the pool decided about each disk (POOL-DESIGN§1.1).
         let descriptors = self.root.first_copy(BtreeKind::DiskDescriptors);
         if !descriptors.is_null() {
-            let offset = block_ref_offset(descriptors, primary_addressing(&self.superblock))?;
+            let offset = block_ref_offset(descriptors, primary_addressing(&self.superblock), &self.engine.bucket_alloc)?;
             let stored = DiskDescriptorSet::load_from_region(self.primary_device.as_ref(), offset, usize::from(METADATA_REPLICAS))?;
             self.pool.adopt_descriptors(stored)?;
             self.pool.adopt_next_disk_id(self.root.id_counter(IdKind::Disk));
@@ -750,7 +763,7 @@ impl DiskEngine {
         if root.is_null() {
             return Ok(());
         }
-        let offset = block_ref_offset(root, primary_addressing(&self.superblock))?;
+        let offset = block_ref_offset(root, primary_addressing(&self.superblock), &self.engine.bucket_alloc)?;
         let ontology = &self.engine.ontology;
         *self.pool.placement_rules_mut() = PlacementRuleSet::load_from_region(
             self.primary_device.as_ref(),
@@ -1385,11 +1398,32 @@ fn load_all_regions(
     addressing: DiskAddressing,
     root: &RootList,
 ) -> Result<(), EngineError> {
+    // The bucket alloc tables first, from the committed descriptors: every root slot, the
+    // descriptors' and the tables' own included, is checked against their resident generations.
+    let mut tables = BTreeMap::new();
+    let mut table_refs = Vec::new();
+    let descriptors_ref = root.first_copy(BtreeKind::DiskDescriptors);
+    if !descriptors_ref.is_null() {
+        let offset = addressing.block_offset(&descriptors_ref)?;
+        let descriptors = DiskDescriptorSet::load_from_region(device.as_ref(), offset, usize::from(METADATA_REPLICAS))?;
+        for (disk_id, descriptor) in descriptors.iter() {
+            if let Some(table_root) = &descriptor.buckets_root {
+                let table_ref = table_root.copies()[0];
+                let offset = addressing.block_offset(&table_ref)?;
+                tables.insert(disk_id, BucketAllocTable::load_from_region(device.as_ref(), offset, descriptor.bucket_count)?);
+                table_refs.push(table_ref);
+            }
+        }
+    }
+    for table_ref in table_refs {
+        block_ref_offset(table_ref, addressing, &tables)?;
+    }
     // The region `root` names for `tree`, or `None` for a tree never written.
     let region = |tree: BtreeKind| -> Result<Option<u64>, EngineError> {
         let block_ref = root.first_copy(tree);
-        if block_ref.is_null() { Ok(None) } else { block_ref_offset(block_ref, addressing).map(Some) }
+        if block_ref.is_null() { Ok(None) } else { block_ref_offset(block_ref, addressing, &tables).map(Some) }
     };
+    region(BtreeKind::DiskDescriptors)?;
     let shared: Arc<dyn BlockDevice> = Arc::clone(device) as _;
     engine.chunk_index = match region(BtreeKind::ChunkIndex)? {
         Some(offset) => ChunkIndex::load_from_region(&shared, offset)?,
@@ -1430,16 +1464,7 @@ fn load_all_regions(
         Some(offset) => BackpointerTable::load_from_region(device, offset)?,
         None => BackpointerTable::default(),
     };
-    engine.bucket_alloc = BTreeMap::new();
-    if let Some(offset) = region(BtreeKind::DiskDescriptors)? {
-        let descriptors = DiskDescriptorSet::load_from_region(device.as_ref(), offset, usize::from(METADATA_REPLICAS))?;
-        for (disk_id, descriptor) in descriptors.iter() {
-            if let Some(table_root) = &descriptor.buckets_root {
-                let offset = block_ref_offset(table_root.copies()[0], addressing)?;
-                engine.bucket_alloc.insert(disk_id, BucketAllocTable::load_from_region(device.as_ref(), offset)?);
-            }
-        }
-    }
+    engine.bucket_alloc = tables;
     engine.freespace_lru = FreespaceLru::load_from_region(device, INDEX_AREA_OFFSET + FREESPACE_LRU_REGION_OFFSET)?;
     Ok(())
 }

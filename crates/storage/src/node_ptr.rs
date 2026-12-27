@@ -123,16 +123,16 @@ impl NodePtr {
         Self::new(&copies)
     }
 
-    /// Write `node` to every copy. `resolve` maps a `disk_id` to its device
+    /// Write `node` to every copy. `resolve` maps a copy to its disk's device
     /// and `bucket_size_log2`. Stops at the first failure: a node not on all
     /// `R` copies must not be pointed to.
     pub fn write_all<'device>(
         &self,
-        resolve: impl Fn(u16) -> Result<(&'device dyn BlockDevice, u8), StorageError>,
+        resolve: impl Fn(&BlockRef) -> Result<(&'device dyn BlockDevice, u8), StorageError>,
         node: &[u8],
     ) -> Result<(), StorageError> {
         for copy in &self.copies {
-            let (device, bucket_size_log2) = resolve(copy.disk_id)?;
+            let (device, bucket_size_log2) = resolve(copy)?;
             device.write_at(copy.byte_offset(bucket_size_log2), node)?;
         }
         Ok(())
@@ -140,28 +140,37 @@ impl NodePtr {
 
     /// Read the node into `buffer` from the first copy that reads and
     /// passes `verify`, trying copies in order (the fastest tier first).
-    /// A copy whose disk does not resolve, whose read fails or whose bytes
-    /// do not verify is listed in [`ReplicaRead::failed`]. Fails with
-    /// [`StorageError::NoReplicaVerified`] when no copy verifies; `buffer`
-    /// then holds the last copy's bytes or is partly written.
+    /// `resolve` maps a copy to its disk's device and `bucket_size_log2`, after
+    /// the dereference check (ALLOCATION-DESIGN§1.3). A copy that does not
+    /// resolve, whose read fails or whose bytes do not verify is listed in
+    /// [`ReplicaRead::failed`]. When no copy verifies it fails with the
+    /// [`StorageError::StaleBlockRef`] a copy failed the check with, else with
+    /// [`StorageError::NoReplicaVerified`]; `buffer` then holds the last copy's
+    /// bytes or is partly written.
     pub fn read_first_verified<'device>(
         &self,
-        resolve: impl Fn(u16) -> Result<(&'device dyn BlockDevice, u8), StorageError>,
+        resolve: impl Fn(&BlockRef) -> Result<(&'device dyn BlockDevice, u8), StorageError>,
         buffer: &mut [u8],
         verify: impl Fn(&[u8]) -> bool,
     ) -> Result<ReplicaRead, StorageError> {
         let mut failed = Vec::new();
+        let mut stale = None;
         for (copy_index, copy) in self.copies.iter().enumerate() {
-            let read = resolve(copy.disk_id)
-                .and_then(|(device, bucket_size_log2)| device.read_at(copy.byte_offset(bucket_size_log2), buffer));
+            let read = match resolve(copy) {
+                Ok((device, bucket_size_log2)) => device.read_at(copy.byte_offset(bucket_size_log2), buffer),
+                Err(error @ StorageError::StaleBlockRef { .. }) => {
+                    stale = Some(error);
+                    failed.push(*copy);
+                    continue;
+                }
+                Err(error) => Err(error),
+            };
             if read.is_ok() && verify(buffer) {
                 return Ok(ReplicaRead { copy_index, failed });
             }
             failed.push(*copy);
         }
-        Err(StorageError::NoReplicaVerified {
-            replicas: self.replicas(),
-        })
+        Err(stale.unwrap_or(StorageError::NoReplicaVerified { replicas: self.replicas() }))
     }
 }
 
@@ -263,11 +272,11 @@ mod tests {
     fn replicated_node_is_written_to_both_disks_and_read_from_the_survivor() {
         let first_disk = MemoryDevice::new(1 << 20);
         let second_disk = MemoryDevice::new(1 << 20);
-        let resolve = |disk_id: u16| -> Result<(&dyn BlockDevice, u8), StorageError> {
-            match disk_id {
+        let resolve = |copy: &BlockRef| -> Result<(&dyn BlockDevice, u8), StorageError> {
+            match copy.disk_id {
                 1 => Ok((&first_disk, BUCKET_LOG2)),
                 2 => Ok((&second_disk, BUCKET_LOG2)),
-                _ => Err(StorageError::UnknownDisk { disk_id }),
+                disk_id => Err(StorageError::UnknownDisk { disk_id }),
             }
         };
         let pointer = two_disk_pointer();
@@ -307,10 +316,10 @@ mod tests {
     #[test]
     fn a_copy_on_an_unknown_disk_counts_as_failed() {
         let second_disk = MemoryDevice::new(1 << 20);
-        let resolve = |disk_id: u16| -> Result<(&dyn BlockDevice, u8), StorageError> {
-            match disk_id {
+        let resolve = |copy: &BlockRef| -> Result<(&dyn BlockDevice, u8), StorageError> {
+            match copy.disk_id {
                 2 => Ok((&second_disk, BUCKET_LOG2)),
-                _ => Err(StorageError::UnknownDisk { disk_id }),
+                disk_id => Err(StorageError::UnknownDisk { disk_id }),
             }
         };
         let pointer = two_disk_pointer();
@@ -323,6 +332,36 @@ mod tests {
         assert!(matches!(
             pointer.write_all(resolve, &node),
             Err(StorageError::UnknownDisk { disk_id: 1 })
+        ));
+    }
+
+    #[test]
+    fn a_stale_copy_is_passed_over_and_only_stale_copies_fail_with_stale_block_ref() {
+        let first_disk = MemoryDevice::new(1 << 20);
+        let second_disk = MemoryDevice::new(1 << 20);
+        let pointer = two_disk_pointer();
+        let node = node_bytes();
+        first_disk.write_at(pointer.copies()[0].byte_offset(BUCKET_LOG2), &node).unwrap();
+        second_disk.write_at(pointer.copies()[1].byte_offset(BUCKET_LOG2), &node).unwrap();
+        // The first copy's bucket was reused since: generation 10, not the pointer's 9.
+        let resident = |copy: &BlockRef| if copy.disk_id == 1 { 10 } else { copy.generation };
+        let checked = |copy: &BlockRef| -> Result<(&dyn BlockDevice, u8), StorageError> {
+            let actual = resident(copy);
+            if actual != copy.generation {
+                return Err(StorageError::StaleBlockRef { expected: copy.generation, actual });
+            }
+            Ok((if copy.disk_id == 1 { &first_disk } else { &second_disk }, BUCKET_LOG2))
+        };
+        let mut buffer = vec![0u8; NODE_SIZE];
+        let read = pointer.read_first_verified(checked, &mut buffer, verifies).unwrap();
+        assert_eq!(read, ReplicaRead { copy_index: 1, failed: vec![pointer.copies()[0]] });
+
+        let all_stale = |copy: &BlockRef| -> Result<(&dyn BlockDevice, u8), StorageError> {
+            Err(StorageError::StaleBlockRef { expected: copy.generation, actual: copy.generation + 1 })
+        };
+        assert!(matches!(
+            pointer.read_first_verified(all_stale, &mut buffer, verifies),
+            Err(StorageError::StaleBlockRef { expected: 4, actual: 5 })
         ));
     }
 

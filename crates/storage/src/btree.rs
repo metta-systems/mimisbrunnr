@@ -12,6 +12,7 @@ use crate::{
     journal_pin::JournalPin,
     node_ptr::NodePtr,
     region::{Region, RegionKey, RegionParams, RunEntry, Value},
+    root_pointer::BlockRef,
 };
 
 /// A node in memory (BTREE-DESIGN§1.3): its region's header and run
@@ -93,13 +94,15 @@ impl<K: RegionKey + Clone> LoadedNode<K> {
 }
 
 /// The value stored for `key` in the tree whose root node `root` names, or
-/// `None` when absent. `resolve` maps a `disk_id` to its device and
-/// `bucket_size_log2`; `replicas` is `R` of every `NodePtr` in the tree.
+/// `None` when absent. `resolve` maps each copy a pointer names to its disk's
+/// device and `bucket_size_log2`, after the dereference check
+/// (ALLOCATION-DESIGN§1.3); `replicas` is `R` of every `NodePtr` in the tree.
 ///
 /// Fails with [`StorageError::RegionCorrupt`] when a child's first key is
-/// below its separator or its level is not one below its parent's.
+/// below its separator or its level is not one below its parent's, and with
+/// `resolve`'s [`StorageError::StaleBlockRef`] when no copy of a node passes it.
 pub fn tree_lookup<'device, D: BlockDevice + 'device, K: RegionKey>(
-    resolve: impl Fn(u16) -> Result<(&'device D, u8), StorageError>,
+    resolve: impl Fn(&BlockRef) -> Result<(&'device D, u8), StorageError>,
     root: &NodePtr,
     kind: BtreeKind,
     replicas: usize,
@@ -128,21 +131,28 @@ pub fn tree_lookup<'device, D: BlockDevice + 'device, K: RegionKey>(
     }
 }
 
-/// Open the first copy of `pointer` whose region loads.
+/// Open the first copy of `pointer` that resolves and whose region loads; when none does and a
+/// copy failed the dereference check, that is the error.
 fn open_node<'device, D: BlockDevice + 'device>(
-    resolve: &impl Fn(u16) -> Result<(&'device D, u8), StorageError>,
+    resolve: &impl Fn(&BlockRef) -> Result<(&'device D, u8), StorageError>,
     pointer: &NodePtr,
     kind: BtreeKind,
 ) -> Result<(&'device D, Region), StorageError> {
+    let mut stale = None;
     for copy in pointer.copies() {
-        let Ok((device, bucket_size_log2)) = resolve(copy.disk_id) else {
-            continue;
+        let (device, bucket_size_log2) = match resolve(copy) {
+            Ok(resolved) => resolved,
+            Err(error @ StorageError::StaleBlockRef { .. }) => {
+                stale = Some(error);
+                continue;
+            }
+            Err(_) => continue,
         };
         if let Ok(region) = Region::open(device, copy.byte_offset(bucket_size_log2), kind) {
             return Ok((device, region));
         }
     }
-    Err(StorageError::NoReplicaVerified { replicas: pointer.replicas() })
+    Err(stale.unwrap_or(StorageError::NoReplicaVerified { replicas: pointer.replicas() }))
 }
 
 #[cfg(test)]
@@ -346,6 +356,29 @@ mod tests {
         assert!(matches!(
             builder.lookup(&root, &ChunkHash([5, 0, 0, 0])),
             Err(StorageError::RegionCorrupt("child's first key is below its separator"))
+        ));
+    }
+
+    #[test]
+    fn a_child_pointer_with_a_tampered_generation_fails_the_read_with_stale_block_ref() {
+        let dir = TempDir::new().unwrap();
+        let mut builder = TreeBuilder::new(&dir, BtreeKind::ChunkIndex);
+        let leaf = builder.node(0, &[(ChunkHash([1, 0, 0, 0]), vec![1])]);
+        let mut tampered = leaf.copies()[0];
+        tampered.generation = 2;
+        let fresh_root = builder.node(1, &[(ChunkHash([1, 0, 0, 0]), leaf.to_bytes())]);
+        let stale_root = builder.node(1, &[(ChunkHash([1, 0, 0, 0]), NodePtr::new(&[tampered]).unwrap().to_bytes())]);
+        // Every bucket the builder wrote is at generation 1.
+        let mut generations = crate::alloc::BucketAllocTable::new();
+        for bucket_no in 0..64 {
+            generations.insert(bucket_no, crate::alloc::BucketAllocEntry::new(1, crate::alloc::BucketKind::Node, 0, 0));
+        }
+        let checked = |copy: &BlockRef| generations.check(copy).map(|()| (&builder.device, BUCKET_SIZE_LOG2));
+        let key = ChunkHash([1, 0, 0, 0]);
+        assert_eq!(tree_lookup(checked, &fresh_root, builder.kind, 1, &key).unwrap().unwrap().as_bytes(), [1]);
+        assert!(matches!(
+            tree_lookup(checked, &stale_root, builder.kind, 1, &key),
+            Err(StorageError::StaleBlockRef { expected: 2, actual: 1 })
         ));
     }
 

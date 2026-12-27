@@ -969,7 +969,7 @@ fn a_second_disk_s_table_change_outlives_an_administrative_change_undone_at_any_
         let primary: Arc<dyn BlockDevice> = killed.clone();
         let pool = PoolManager::create_with(setup, |disk| Ok(if disk.device == DeviceSpec::whole("memory0") { primary.clone() } else { second.clone() }));
         let mut de = DiskEngine::create_on(pool.unwrap()).unwrap();
-        de.engine.bucket_alloc.entry(1).or_default().insert(5, entry);
+        de.engine.bucket_alloc.entry(1).or_default().insert(2, entry); // of the 4 MiB disk's 4
 
         killed.writes_left.store(writes_before_kill, std::sync::atomic::Ordering::SeqCst);
         let result = de.set_disk_tier(1, StorageTier::Cold);
@@ -981,7 +981,7 @@ fn a_second_disk_s_table_change_outlives_an_administrative_change_undone_at_any_
         let pool = PoolManager::open_with(&devices, |spec| Ok(if spec.to_string() == "memory0" { memory.clone() } else { second.clone() }));
         let reopened = DiskEngine::open_on(pool.unwrap()).unwrap();
         let table = reopened.engine.bucket_alloc.get(&1);
-        assert_eq!(table.and_then(|table| table.get(5)), Some(&entry), "undone after {writes_before_kill} writes");
+        assert_eq!(table.and_then(|table| table.get(2)), Some(&entry), "undone after {writes_before_kill} writes");
         if result.is_ok() {
             break;
         }
@@ -2516,7 +2516,7 @@ fn r1b4_bucket_alloc_table_persists_across_commit_drop_open() {
     for (k, v) in &entries {
         table.insert(*k, *v);
     }
-    table.insert(9999, BucketAllocEntry::new(42, BucketKind::Bad, 0, 17));
+    table.insert(31, BucketAllocEntry::new(42, BucketKind::Bad, 0, 17)); // the 32 MiB disk's last bucket
     de.checkpoint().unwrap();
     // The injected entries and the buckets the checkpoint allocated for the trees.
     let pre_len = primary_alloc(&de).len();
@@ -2529,9 +2529,70 @@ fn r1b4_bucket_alloc_table_persists_across_commit_drop_open() {
         let got = primary_alloc(&de2).get(*k).expect("bucket missing after round-trip");
         assert_eq!(got, v);
     }
-    let bad = primary_alloc(&de2).get(9999).expect("bad bucket missing");
+    let bad = primary_alloc(&de2).get(31).expect("bad bucket missing");
     assert_eq!(bad.kind().unwrap(), BucketKind::Bad);
     assert_eq!(bad.live_sectors(), 17);
+}
+
+#[test]
+fn a_committed_root_slot_whose_bucket_generation_moved_on_fails_the_mount_with_stale_block_ref() {
+    use mimisbrunnr_storage::{BtreeKind, BucketAllocTable, StorageError};
+    let (setup, device) = small_memory_pool();
+    let mut de = create_on_memory(setup, &device);
+    de.create_object(SYNC).unwrap();
+    de.checkpoint().unwrap();
+    let slot = de.committed_root().first_copy(BtreeKind::ObjectTable);
+    assert!(!slot.is_null());
+    let (_, descriptor) = de.pool.descriptors().iter().find(|(disk_id, _)| *disk_id == de.superblock.disk_id).unwrap();
+    let table_offset = descriptor.buckets_root.as_ref().unwrap().copies()[0].byte_offset(de.superblock.bucket_size_log2);
+    let bucket_count = descriptor.bucket_count;
+    drop(de);
+    open_on_memory(&device); // the untampered pool mounts
+
+    // The slot's bucket reused since: its generation one past the slot's.
+    let mut table = BucketAllocTable::load_from_region(&device, table_offset, bucket_count).unwrap();
+    let mut entry = *table.get(slot.bucket_no).unwrap();
+    entry.generation += 1;
+    table.insert(slot.bucket_no, entry);
+    table.write_to_region(&device, table_offset, 1).unwrap();
+    let mounted = DiskEngine::open_on(PoolManager::open_with(&[DeviceSpec::whole("memory0")], |_| Ok(device.clone())).unwrap());
+    let expected = slot.generation;
+    assert!(
+        matches!(mounted, Err(EngineError::Storage(StorageError::StaleBlockRef { expected: e, actual: a })) if e == expected && a == expected + 1),
+        "{:?}",
+        mounted.err()
+    );
+}
+
+#[test]
+fn bucket_alloc_and_gen_bump_replay_maintain_the_resident_generations() {
+    use mimisbrunnr_journal::{BucketAlloc, BucketGenBump};
+    use mimisbrunnr_storage::{BlockRef, BucketKind, StorageError};
+    let mut engine = Engine::new(1);
+    let mut lsn = 0;
+    let mut replay = |engine: &mut Engine, op: WalOp| {
+        lsn += 1;
+        let (kind, payload) = op.encode().unwrap();
+        replay_wal_op(engine, kind, &payload, lsn, 0)
+    };
+    let alloc = |kind: BucketKind, generation| WalOp::BucketAlloc(BucketAlloc { disk_id: 2, bucket_no: 7, kind: kind as u8, generation });
+
+    replay(&mut engine, alloc(BucketKind::Data, 5)).unwrap();
+    engine.bucket_alloc[&2].check(&BlockRef::new(2, 7, 0, 5)).unwrap();
+
+    replay(&mut engine, WalOp::BucketGenBump(BucketGenBump { disk_id: 2, bucket_no: 7, new_generation: 6 })).unwrap();
+    let table = &engine.bucket_alloc[&2];
+    assert!(matches!(table.check(&BlockRef::new(2, 7, 0, 5)), Err(StorageError::StaleBlockRef { expected: 5, actual: 6 })));
+    assert_eq!(table.get(7).unwrap().kind().unwrap(), BucketKind::Free);
+
+    replay(&mut engine, alloc(BucketKind::Data, 7)).unwrap();
+    engine.bucket_alloc.get_mut(&2).unwrap().add_live_sectors(7, 3, 256).unwrap();
+    replay(&mut engine, alloc(BucketKind::Bad, 7)).unwrap();
+    let bad = engine.bucket_alloc[&2].get(7).unwrap();
+    assert_eq!((bad.kind().unwrap(), bad.generation, bad.live_sectors()), (BucketKind::Bad, 7, 3), "marked bad, sectors kept");
+
+    let unknown = WalOp::BucketGenBump(BucketGenBump { disk_id: 2, bucket_no: 8, new_generation: 1 });
+    assert!(matches!(replay(&mut engine, unknown), Err(EngineError::Storage(StorageError::UnknownBucket { bucket_no: 8 }))));
 }
 
 #[test]

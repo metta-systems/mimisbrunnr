@@ -234,19 +234,7 @@ impl<'a> BucketAllocator<'a> {
                 got_disk: block_ref.disk_id,
             });
         }
-        let expected = block_ref.generation;
-        let entry = self
-            .table
-            .get(block_ref.bucket_no)
-            .ok_or(StorageError::StaleBlockRef { expected, actual: 0 })?;
-        let actual = entry.generation;
-        if expected != actual {
-            return Err(StorageError::StaleBlockRef {
-                expected,
-                actual,
-            });
-        }
-        Ok(())
+        self.table.check(block_ref)
     }
 
     /// Seed the freelist at format time: every bucket past

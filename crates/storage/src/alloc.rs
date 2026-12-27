@@ -33,6 +33,7 @@ use crate::{
     block_device::BlockDevice,
     error::StorageError,
     region::{Region, RegionParams, RunEntry},
+    root_pointer::BlockRef,
 };
 
 /// 256 KiB region size in bytes (matches the spec's 18-bit `region_size_log2`).
@@ -168,6 +169,9 @@ pub struct BucketAllocTable {
     entries: BTreeMap<u32, BucketAllocEntry>,
     /// An entry changed since the table was last written or loaded.
     changed: bool,
+    /// Every bucket's generation by `bucket_no`, resident for the dereference check
+    /// (ALLOCATION-DESIGN§1.3); 0, which no allocated bucket has, for a bucket without an entry.
+    generations: Vec<u32>,
 }
 
 impl BucketAllocTable {
@@ -178,6 +182,11 @@ impl BucketAllocTable {
 
     /// Insert / overwrite the entry for `bucket_no`.
     pub fn insert(&mut self, bucket_no: u32, entry: BucketAllocEntry) {
+        let index = bucket_no as usize;
+        if index >= self.generations.len() {
+            self.generations.resize(index + 1, 0);
+        }
+        self.generations[index] = entry.generation;
         self.entries.insert(bucket_no, entry);
         self.changed = true;
     }
@@ -190,6 +199,23 @@ impl BucketAllocTable {
     /// Count the table as changed: the region it was last written to will not be committed.
     pub fn mark_changed(&mut self) {
         self.changed = true;
+    }
+
+    /// The resident generation of `bucket_no`; `None` for a bucket without an entry.
+    pub fn generation(&self, bucket_no: u32) -> Option<u32> {
+        self.generations.get(bucket_no as usize).copied().filter(|&generation| generation != 0)
+    }
+
+    /// The dereference check (ALLOCATION-DESIGN§1.3): `block_ref` must carry its bucket's
+    /// resident generation, else it fails with [`StorageError::StaleBlockRef`] (`actual` 0
+    /// for a bucket without an entry). The disk is the caller's to check.
+    pub fn check(&self, block_ref: &BlockRef) -> Result<(), StorageError> {
+        let actual = self.generation(block_ref.bucket_no).unwrap_or(0);
+        if actual == block_ref.generation && actual != 0 {
+            Ok(())
+        } else {
+            Err(StorageError::StaleBlockRef { expected: block_ref.generation, actual })
+        }
     }
 
     /// Look up the entry for `bucket_no`.
@@ -283,16 +309,21 @@ impl BucketAllocTable {
         Ok(())
     }
 
-    /// Read the table from the region at byte `offset`.
-    pub fn load_from_region<D: BlockDevice>(device: &D, offset: u64) -> Result<Self, StorageError> {
+    /// Read the table of a disk of `bucket_count` buckets from the region at byte `offset`,
+    /// with its resident generations; an entry past the disk's last bucket is corrupt.
+    pub fn load_from_region<D: BlockDevice>(device: &D, offset: u64, bucket_count: u32) -> Result<Self, StorageError> {
         let region = Region::open(device, offset, BtreeKind::BucketAlloc)?;
-        let mut entries = BTreeMap::new();
+        let mut table = Self::default();
         for (bucket_no, value) in region.entries::<D, u32>(device)? {
+            if bucket_no >= bucket_count {
+                return Err(StorageError::RegionCorrupt("bucket alloc entry past the disk's last bucket"));
+            }
             let entry = bytemuck::try_from_bytes::<BucketAllocEntry>(&value)
                 .map_err(|_| StorageError::RegionCorrupt("bucket alloc entry is not 8 bytes"))?;
-            entries.insert(bucket_no, *entry);
+            table.insert(bucket_no, *entry);
         }
-        Ok(Self { entries, changed: false })
+        table.changed = false;
+        Ok(table)
     }
 }
 
@@ -396,6 +427,30 @@ mod tests {
         assert_eq!(got.live_sectors(), 12);
     }
 
+    #[test]
+    fn the_dereference_check_compares_with_the_resident_generation() {
+        let mut t = BucketAllocTable::new();
+        t.insert(7, BucketAllocEntry::new(5, BucketKind::Node, 0, 12));
+        assert_eq!((t.generation(7), t.generation(6), t.generation(8)), (Some(5), None, None));
+        t.check(&BlockRef::new(0, 7, 3, 5)).unwrap();
+        assert!(matches!(t.check(&BlockRef::new(0, 7, 3, 4)), Err(StorageError::StaleBlockRef { expected: 4, actual: 5 })));
+        assert!(matches!(t.check(&BlockRef::new(0, 6, 0, 0)), Err(StorageError::StaleBlockRef { expected: 0, actual: 0 })));
+        t.insert(7, BucketAllocEntry::new(6, BucketKind::Free, 0, 0));
+        assert!(t.check(&BlockRef::new(0, 7, 3, 5)).is_err(), "a reuse bumped it");
+    }
+
+    #[test]
+    fn loading_rebuilds_the_resident_generations_and_refuses_a_bucket_past_the_disk() {
+        let (_dir, dev) = fresh_device();
+        let mut t = BucketAllocTable::new();
+        t.insert(3, entry(9, BucketKind::Node, 0));
+        t.insert(127, entry(2, BucketKind::Data, 0));
+        t.write_to_region(&dev, 0, 1).unwrap();
+        let back = BucketAllocTable::load_from_region(&dev, 0, 128).unwrap();
+        assert_eq!((back.generation(3), back.generation(127)), (Some(9), Some(2)));
+        assert!(matches!(BucketAllocTable::load_from_region(&dev, 0, 127), Err(StorageError::RegionCorrupt(_))));
+    }
+
     // ----- B+ tree region round-trip -----
 
     use crate::file_device::FileBlockDevice;
@@ -432,7 +487,7 @@ mod tests {
     fn bucket_alloc_region_round_trip_empty() {
         let (_dir, dev) = fresh_device();
         BucketAllocTable::new().write_to_region(&dev, 0, 1).unwrap();
-        let t = BucketAllocTable::load_from_region(&dev, 0).unwrap();
+        let t = BucketAllocTable::load_from_region(&dev, 0, 128).unwrap();
         assert!(t.is_empty());
     }
 
@@ -454,7 +509,7 @@ mod tests {
         table.write_to_region(&dev, 0, 3).unwrap();
         table.mark_changed();
         assert!(table.is_changed());
-        assert!(!BucketAllocTable::load_from_region(&dev, 0).unwrap().is_changed());
+        assert!(!BucketAllocTable::load_from_region(&dev, 0, 128).unwrap().is_changed());
     }
 
     #[test]
@@ -468,7 +523,7 @@ mod tests {
         t.insert(100, entry(42, BucketKind::Bad, 0));
 
         t.write_to_region(&dev, 0, 1).unwrap();
-        let back = BucketAllocTable::load_from_region(&dev, 0).unwrap();
+        let back = BucketAllocTable::load_from_region(&dev, 0, 128).unwrap();
         assert_eq!(back.len(), t.len());
         for i in 0u32..50 {
             let got = back.get(i).expect("bucket missing");
@@ -488,7 +543,7 @@ mod tests {
         let mut t = BucketAllocTable::new();
         t.insert(42, entry(7, BucketKind::Node, 0));
         t.write_to_region(&dev, 0, 1).unwrap();
-        let back = BucketAllocTable::load_from_region(&dev, 0).unwrap();
+        let back = BucketAllocTable::load_from_region(&dev, 0, 128).unwrap();
         assert_eq!(back.len(), 1);
         let got = back.get(42).unwrap();
         assert_eq!(got.generation, 7);
@@ -508,7 +563,7 @@ mod tests {
         second.insert(99, entry(7, BucketKind::Stripe, 0));
         second.write_to_region(&dev, 0, 2).unwrap();
 
-        let back = BucketAllocTable::load_from_region(&dev, 0).unwrap();
+        let back = BucketAllocTable::load_from_region(&dev, 0, 128).unwrap();
         assert_eq!(back.len(), 1);
         assert_eq!(back.get(99).unwrap().generation, 7);
         assert!(back.get(1).is_none());
@@ -522,7 +577,7 @@ mod tests {
         // Borrow the freespace path to write a different kind at offset 0.
         let lru = crate::freespace::FreespaceLru::new();
         lru.flush_to_region(&dev, 0).unwrap();
-        let err = BucketAllocTable::load_from_region(&dev, 0).err();
+        let err = BucketAllocTable::load_from_region(&dev, 0, 128).err();
         assert!(matches!(err, Some(StorageError::RegionKindMismatch { expected: 12, actual: 13 })));
     }
 }

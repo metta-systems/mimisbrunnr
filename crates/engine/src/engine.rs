@@ -17,7 +17,7 @@ use mimisbrunnr_ontology::{
     ScrubPolicy, Term, ValueRule,
 };
 use mimisbrunnr_query::QueryExecutor;
-use mimisbrunnr_storage::{BucketAllocTable, FreespaceLru, JournalPin};
+use mimisbrunnr_storage::{BucketAllocEntry, BucketAllocTable, BucketKind, FreespaceLru, JournalPin};
 use mimisbrunnr_transform::{TransformPipeline, TransformResult};
 use mimisbrunnr_types::{
     Assertion, ChangeInterest, ChunkParams, ChunkingAlgo, DiskId, NodeId, ObjectId, ObjectState, Query, RecordField, SubscriptionId, SystemLabel, TagId,
@@ -1727,6 +1727,32 @@ impl Engine {
     // Replay helpers — called by `wal_proj::replay_wal_op` only. `at_ns` is the
     // journal entry's time: the change's time, as it was live.
     // ----------------------------------------------------------------------
+
+    /// `BucketAlloc`: the bucket opened as `kind` at `generation`, or with `kind` Bad marked bad,
+    /// its live sectors and flags kept (ALLOCATION-DESIGN§1.2, §1.3).
+    pub(crate) fn replay_bucket_alloc(&mut self, disk_id: DiskId, bucket_no: u32, kind: u8, generation: u32) -> Result<(), EngineError> {
+        let kind = BucketKind::from_u8(kind)?;
+        let table = self.bucket_alloc.entry(disk_id).or_default();
+        let entry = match table.get(bucket_no) {
+            Some(previous) if kind == BucketKind::Bad => {
+                BucketAllocEntry::new(generation, kind, previous.flags(), previous.live_sectors())
+            }
+            _ => BucketAllocEntry::new(generation, kind, 0, 0),
+        };
+        table.insert(bucket_no, entry);
+        Ok(())
+    }
+
+    /// `BucketGenBump`: the bucket freed for reuse at `new_generation`, its flags kept; a bucket
+    /// the table does not hold fails with [`StorageError::UnknownBucket`].
+    ///
+    /// [`StorageError::UnknownBucket`]: mimisbrunnr_storage::StorageError::UnknownBucket
+    pub(crate) fn replay_bucket_gen_bump(&mut self, disk_id: DiskId, bucket_no: u32, new_generation: u32) -> Result<(), EngineError> {
+        let table = self.bucket_alloc.entry(disk_id).or_default();
+        let flags = table.get(bucket_no).ok_or(mimisbrunnr_storage::StorageError::UnknownBucket { bucket_no })?.flags();
+        table.insert(bucket_no, BucketAllocEntry::new(new_generation, BucketKind::Free, flags, 0));
+        Ok(())
+    }
 
     pub(crate) fn replay_create_object(&mut self, oid: ObjectId, created_ns: i64) -> Result<(), EngineError> {
         let raw = oid.to_u64();
