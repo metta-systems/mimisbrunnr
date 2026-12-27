@@ -130,7 +130,9 @@ const RUN_BLOCK_FLAG_VALUE:      u16 = 1 << 0;  // raw bytes of large values, no
 A run holds as many data blocks as its index block can describe. At load, a reader walks the
 runs from block 1: each run's index block must carry the magic, the next `seq`, the region's
 tag and a valid checksum; the first block that does not ends the node. A torn append therefore
-loses only the run being written, whose entries the journal still holds.
+loses only the run being written, whose entries the journal still holds. A run appended after the
+committed root is read like any other, so a tree whose changes have no journal ops is never
+appended to: each change writes it whole into a new region (POOL-DESIGN§1.2).
 
 **Region tag.** A run's `region_tag` — a page run's too (BTREE-DESIGN§1.7) — binds it to the region it was appended to: block 0 differs
 between any two regions — its `node_seq` and `created_lsn` change with every new region — so a
