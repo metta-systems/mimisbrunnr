@@ -38,12 +38,12 @@ Independent of each other unless an order is given.
 
 ### 4. Copy-on-write allocation
 
-1. [ALLOCATION3](allocation-implementation-plan.md) — resident generations and the dereference check.
+1. [ALLOCATION4](allocation-implementation-plan.md) — per-disk bucket-alloc tables; then [ALLOCATION3](allocation-implementation-plan.md) — resident generations and the dereference check.
 2. [BTREE7](btree-implementation-plan.md), then [ENGINE2](engine-implementation-plan.md) — compaction.
 3. [METADATA1](metadata-implementation-plan.md) — multi-level radix per origin node.
 4. [ENGINE4](engine-implementation-plan.md) — retire zones and fixed areas.
 5. [SUBSCRIPTION1](subscriptions-implementation-plan.md) — membership containers.
-6. [ALLOCATION4](allocation-implementation-plan.md), [ALLOCATION5](allocation-implementation-plan.md) — per-disk allocation trees; then [ALLOCATION2](allocation-implementation-plan.md) — freelist seeding at format time, and [ENGINE15](engine-implementation-plan.md) — replicated nodes.
+6. [ALLOCATION5](allocation-implementation-plan.md) — per-disk freespace LRU; then [ALLOCATION2](allocation-implementation-plan.md) — freelist seeding at format time, and [ENGINE15](engine-implementation-plan.md) — replicated nodes.
 7. [METADATA4](metadata-implementation-plan.md) — metadata wire-form cleanup.
 8. [INDEX6](index-implementation-plan.md) — footprint benchmark.
 
