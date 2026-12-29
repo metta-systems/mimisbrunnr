@@ -140,7 +140,9 @@ so a bucket's `live_sectors` always equals the sectors its live backpointers cov
 location counted once.
 
 The alloc table is housed in `Node` buckets like every other tree and committed by the same
-checkpoint (ENGINE-DESIGN§1.2).
+checkpoint (ENGINE-DESIGN§1.2). The checkpoint allocates every region it writes, the tables'
+own and the disk descriptors' among them, before it writes any table, so each table holds the
+buckets the new root reaches.
 
 ### 1.3 Generation-checked pointers
 

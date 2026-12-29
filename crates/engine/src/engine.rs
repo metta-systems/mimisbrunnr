@@ -6,6 +6,8 @@
 //! mirrors first; the durable WAL append happens at the [`crate::DiskEngine`]
 //! layer.
 
+use std::collections::BTreeMap;
+
 use mimisbrunnr_index::{ChunkIndex, ForwardEntry, ForwardIndex, SequenceIndex, TermIndex};
 use mimisbrunnr_meta::{
     BackpointerTable, ExtentLocator, OBJECT_RECORD_SIZE, ObjectRecord, ObjectTable,
@@ -18,7 +20,7 @@ use mimisbrunnr_query::QueryExecutor;
 use mimisbrunnr_storage::{BucketAllocTable, FreespaceLru, JournalPin};
 use mimisbrunnr_transform::{TransformPipeline, TransformResult};
 use mimisbrunnr_types::{
-    Assertion, ChangeInterest, ChunkParams, ChunkingAlgo, NodeId, ObjectId, ObjectState, Query, RecordField, SubscriptionId, SystemLabel, TagId,
+    Assertion, ChangeInterest, ChunkParams, ChunkingAlgo, DiskId, NodeId, ObjectId, ObjectState, Query, RecordField, SubscriptionId, SystemLabel, TagId,
     TagOrigin, TagSemantics, Value, ValueType,
 };
 
@@ -124,10 +126,10 @@ pub struct Engine {
     /// commit / load against its dedicated B+ tree region.
     /// TODO(ENGINE5): populate on every blob / chunk write.
     pub backpointer_table: BackpointerTable,
-    /// Bucket allocation table — ALLOCATION-DESIGN§1.2. Pool-scoped; the
-    /// per-disk split is ALLOCATION4. Checkpoints allocate the named trees'
-    /// regions from it; copy GC in RECONCILE3.
-    pub bucket_alloc: BucketAllocTable,
+    /// Each disk's bucket alloc table by `disk_id` (ALLOCATION-DESIGN§1.2); a disk nothing was
+    /// allocated on has none. Checkpoints allocate the named trees' regions from the primary
+    /// disk's; copy GC in RECONCILE3.
+    pub bucket_alloc: BTreeMap<DiskId, BucketAllocTable>,
     /// Freespace LRU — ALLOCATION-DESIGN§1.4. Pool-scoped; the per-disk
     /// split is ALLOCATION5. The engine doesn't drive LRU mutations today
     /// (ALLOCATION5), but having the field lets the empty table
@@ -196,7 +198,7 @@ impl Engine {
         Self {
             object_table: ObjectTable::new(),
             backpointer_table: BackpointerTable::new(),
-            bucket_alloc: BucketAllocTable::new(),
+            bucket_alloc: BTreeMap::new(),
             freespace_lru: FreespaceLru::new(),
             forward_index: ForwardIndex::new(),
             terms: TermIndex::new(),

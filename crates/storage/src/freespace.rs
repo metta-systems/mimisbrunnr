@@ -301,7 +301,7 @@ mod tests {
             0,
             crate::alloc::BucketAllocEntry::new(1, crate::alloc::BucketKind::Free, 0, 0),
         );
-        alloc.flush_to_region(&dev, 0).unwrap();
+        alloc.write_to_region(&dev, 0, 1).unwrap();
         let err = FreespaceLru::load_from_region(&dev, 0).err();
         assert!(matches!(err, Some(StorageError::RegionKindMismatch { expected: 13, actual: 12 })));
     }

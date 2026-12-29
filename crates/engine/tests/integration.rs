@@ -227,6 +227,23 @@ fn pool_contents(de: &DiskEngine, objects: &[ObjectId]) -> impl PartialEq + std:
     (de.engine.object_count(), tagged, rules, de.pool.status().disks, de.pool.state().record.clone(), engine_copies)
 }
 
+/// The primary disk's bucket alloc table.
+fn primary_alloc(de: &DiskEngine) -> &mimisbrunnr_storage::BucketAllocTable {
+    &de.engine.bucket_alloc[&de.superblock.disk_id]
+}
+
+/// Every region the committed root and the disk descriptors name is in a `Node` bucket its
+/// disk's alloc table holds at the generation the pointer carries.
+fn assert_alloc_tables_hold_every_committed_region(de: &DiskEngine, context: &str) {
+    let tables = de.pool.descriptors().iter().filter_map(|(_, descriptor)| descriptor.buckets_root.clone());
+    for copy in de.committed_root().entries().iter().map(|entry| entry.root.clone()).chain(tables).flat_map(|root| root.copies().to_vec()) {
+        let entry = de.engine.bucket_alloc.get(&copy.disk_id).and_then(|table| table.get(copy.bucket_no));
+        let entry = entry.unwrap_or_else(|| panic!("{context}: bucket {} of disk {} is in its table", copy.bucket_no, copy.disk_id));
+        assert_eq!(entry.kind().unwrap(), mimisbrunnr_storage::BucketKind::Node, "{context}");
+        assert_eq!(entry.generation, copy.generation, "{context}");
+    }
+}
+
 fn install_car_vehicle(engine: &mut Engine) -> (TagId, TagId) {
     let module = OntologyModule {
         id: "core".into(),
@@ -862,6 +879,7 @@ fn a_kill_before_a_placement_rule_s_checkpoint_leaves_the_pool_without_it_and_ot
         drop(de);
 
         let de = open_on_memory(&memory);
+        assert_alloc_tables_hold_every_committed_region(&de, &format!("killed after {writes_before_kill} writes"));
         let has_second = de.pool.placement_rules().iter().any(|(_, rule)| *rule == second);
         if has_second {
             assert!(de.committed_root().lsn > root_before, "killed after {writes_before_kill} writes, before the checkpoint committed, the rule is there");
@@ -927,7 +945,45 @@ fn an_administrative_change_whose_checkpoint_fails_is_undone_and_no_later_checkp
             de.checkpoint().unwrap();
             drop(de);
             let de = open_on_memory(&memory);
+            assert_alloc_tables_hold_every_committed_region(&de, &format!("{name}, failed after {writes_before_kill} writes"));
             assert_eq!(pool_contents(&de, &objects), before, "{name}, failed after {writes_before_kill} writes: not committed later");
+        }
+    }
+}
+
+#[test]
+fn a_second_disk_s_table_change_outlives_an_administrative_change_undone_at_any_write() {
+    use mimisbrunnr_storage::{BucketAllocEntry, BucketKind};
+    let entry = BucketAllocEntry::new(7, BucketKind::Data, 0, 4);
+    for writes_before_kill in 0.. {
+        let (mut setup, memory) = small_memory_pool();
+        let second: Arc<dyn BlockDevice> = Arc::new(MemoryDevice::new(4 << 20));
+        setup.disks.push(DiskSetup {
+            device: DeviceSpec::whole("memory1"),
+            disk_uuid: mimisbrunnr_pool::uuid_v4([1; 16]),
+            media_type: MediaType::Ssd,
+            tier: StorageTier::Warm,
+            capacity_bytes: None,
+        });
+        let killed = Arc::new(KilledDevice { device: memory.clone(), writes_left: usize::MAX.into() });
+        let primary: Arc<dyn BlockDevice> = killed.clone();
+        let pool = PoolManager::create_with(setup, |disk| Ok(if disk.device == DeviceSpec::whole("memory0") { primary.clone() } else { second.clone() }));
+        let mut de = DiskEngine::create_on(pool.unwrap()).unwrap();
+        de.engine.bucket_alloc.entry(1).or_default().insert(5, entry);
+
+        killed.writes_left.store(writes_before_kill, std::sync::atomic::Ordering::SeqCst);
+        let result = de.set_disk_tier(1, StorageTier::Cold);
+        killed.writes_left.store(usize::MAX, std::sync::atomic::Ordering::SeqCst);
+        de.checkpoint().unwrap();
+        drop(de);
+
+        let devices = [DeviceSpec::whole("memory0"), DeviceSpec::whole("memory1")];
+        let pool = PoolManager::open_with(&devices, |spec| Ok(if spec.to_string() == "memory0" { memory.clone() } else { second.clone() }));
+        let reopened = DiskEngine::open_on(pool.unwrap()).unwrap();
+        let table = reopened.engine.bucket_alloc.get(&1);
+        assert_eq!(table.and_then(|table| table.get(5)), Some(&entry), "undone after {writes_before_kill} writes");
+        if result.is_ok() {
+            break;
         }
     }
 }
@@ -2185,8 +2241,9 @@ fn fresh_pool_open_before_first_commit_sees_empty_r1b3_tables() {
     let de = DiskEngine::open(&cfg_path).unwrap();
     assert_eq!(de.engine.object_table.len(), 0);
     assert_eq!(de.engine.backpointer_table.len(), 0);
-    // Create's own checkpoint allocated the trees' bucket.
-    assert_eq!(de.engine.bucket_alloc.len(), 1);
+    // Create's own checkpoint allocated the trees' buckets, its alloc table's among them.
+    assert!(primary_alloc(&de).iter().all(|(_, entry)| entry.kind().unwrap() == mimisbrunnr_storage::BucketKind::Node));
+    assert_alloc_tables_hold_every_committed_region(&de, "a fresh pool");
     assert_eq!(de.engine.freespace_lru.len(), 0);
 }
 
@@ -2455,31 +2512,65 @@ fn r1b4_bucket_alloc_table_persists_across_commit_drop_open() {
             (i, BucketAllocEntry::new(i + 1, BucketKind::Data, flags, i & 0xff))
         })
         .collect();
+    let table = de.engine.bucket_alloc.get_mut(&0).unwrap();
     for (k, v) in &entries {
-        de.engine.bucket_alloc.insert(*k, *v);
+        table.insert(*k, *v);
     }
-    de.engine
-        .bucket_alloc
-        .insert(9999, BucketAllocEntry::new(42, BucketKind::Bad, 0, 17));
+    table.insert(9999, BucketAllocEntry::new(42, BucketKind::Bad, 0, 17));
     de.checkpoint().unwrap();
     // The injected entries and the buckets the checkpoint allocated for the trees.
-    let pre_len = de.engine.bucket_alloc.len();
+    let pre_len = primary_alloc(&de).len();
     assert!(pre_len > 17);
     drop(de);
 
     let de2 = DiskEngine::open(&cfg_path).unwrap();
-    assert_eq!(de2.engine.bucket_alloc.len(), pre_len);
+    assert_eq!(primary_alloc(&de2).len(), pre_len);
     for (k, v) in &entries {
-        let got = de2
-            .engine
-            .bucket_alloc
-            .get(*k)
-            .expect("bucket missing after round-trip");
+        let got = primary_alloc(&de2).get(*k).expect("bucket missing after round-trip");
         assert_eq!(got, v);
     }
-    let bad = de2.engine.bucket_alloc.get(9999).expect("bad bucket missing");
+    let bad = primary_alloc(&de2).get(9999).expect("bad bucket missing");
     assert_eq!(bad.kind().unwrap(), BucketKind::Bad);
     assert_eq!(bad.live_sectors(), 17);
+}
+
+#[test]
+fn in_a_two_disk_pool_each_disk_s_alloc_table_holds_only_its_own_buckets() {
+    use mimisbrunnr_storage::{BucketAllocEntry, BucketKind};
+    let tmp = TempDir::new().unwrap();
+    let (cfg, devices) = pool_of(&tmp, 2);
+    let mut de = DiskEngine::create(cfg).unwrap();
+    assert!(!de.engine.bucket_alloc.contains_key(&1), "nothing allocated on disk 1: no table");
+    assert!(de.pool.descriptors().get(1).unwrap().buckets_root.is_none());
+
+    // The engine allocates nothing on disk 1 yet (ALLOCATION2): its buckets are put in its table.
+    let second_disk: Vec<(u32, BucketAllocEntry)> = [1u32, 2, 3].map(|bucket| (bucket, BucketAllocEntry::new(7, BucketKind::Data, 0, 4))).to_vec();
+    for (bucket, entry) in &second_disk {
+        de.engine.bucket_alloc.entry(1).or_default().insert(*bucket, *entry);
+    }
+    de.checkpoint().unwrap();
+    let disk_1_root = de.pool.descriptors().get(1).unwrap().buckets_root.clone().expect("disk 1's table is rooted in its descriptor");
+    let disk_0_root = de.pool.descriptors().get(0).unwrap().buckets_root.clone().unwrap();
+    assert_eq!(stored_descriptors(&de).get(1).unwrap().buckets_root.as_ref(), Some(&disk_1_root), "the committed descriptor roots it");
+    // A checkpoint leaves an unchanged table where it was, and writes the primary's anew.
+    de.checkpoint().unwrap();
+    assert_eq!(de.pool.descriptors().get(1).unwrap().buckets_root.as_ref(), Some(&disk_1_root));
+    assert_ne!(de.pool.descriptors().get(0).unwrap().buckets_root.as_ref(), Some(&disk_0_root));
+    drop(de);
+
+    let reopened = DiskEngine::open(&devices).unwrap();
+    let disk_1: Vec<(u32, BucketAllocEntry)> = reopened.engine.bucket_alloc[&1].iter().map(|(bucket, entry)| (*bucket, *entry)).collect();
+    assert_eq!(disk_1, second_disk);
+    let disk_0 = primary_alloc(&reopened);
+    assert!(disk_0.iter().all(|(_, entry)| entry.kind().unwrap() == BucketKind::Node), "only the trees' buckets on disk 0");
+    assert!(second_disk.iter().all(|(bucket, _)| disk_0.get(*bucket).is_none()));
+    assert_alloc_tables_hold_every_committed_region(&reopened, "two disks");
+    // Used space is each disk's own live sectors.
+    let status = reopened.pool_status();
+    assert_eq!(status.disks[1].used_bytes, 3 * 4 * 4096);
+    assert!(status.disks[0].used_bytes > 0);
+    assert_eq!(status.disks[0].used_bytes, disk_0.live_bytes());
+    assert_eq!(status.total_used, status.disks[0].used_bytes + status.disks[1].used_bytes);
 }
 
 #[test]
@@ -2606,10 +2697,7 @@ fn all_twelve_migrated_structures_round_trip_together() {
     de.engine.backpointer_table.insert(bk, bv);
 
     // BucketAllocTable.
-    de.engine.bucket_alloc.insert(
-        13,
-        BucketAllocEntry::new(13, BucketKind::Data, 0, 1),
-    );
+    de.engine.bucket_alloc.get_mut(&0).unwrap().insert(13, BucketAllocEntry::new(13, BucketKind::Data, 0, 1));
 
     // FreespaceLru.
     de.engine.freespace_lru.insert(0, 0, 13);
@@ -2665,7 +2753,7 @@ fn all_twelve_migrated_structures_round_trip_together() {
     assert_eq!(de2.engine.backpointer_table.len(), 1);
     assert!(de2.engine.backpointer_table.get(&bk).is_some());
     // Bucket alloc + freespace LRU.
-    let ba = de2.engine.bucket_alloc.get(13).unwrap();
+    let ba = primary_alloc(&de2).get(13).unwrap();
     assert_eq!(ba.generation, 13);
     assert_eq!(de2.engine.freespace_lru.len(), 2);
     assert!(de2.engine.freespace_lru.contains(0, 0, 13));
@@ -2699,7 +2787,7 @@ fn a_checkpoint_names_each_written_tree_at_a_live_node_bucket_past_the_fixed_are
     ] {
         assert!(!slot.is_null(), "{name} has a region");
         assert!(slot.byte_offset(de.superblock.bucket_size_log2) >= fixed_areas_end, "{name} past the fixed areas");
-        let entry = de.engine.bucket_alloc.get(slot.bucket_no).expect("its bucket is in the table");
+        let entry = primary_alloc(&de).get(slot.bucket_no).expect("its bucket is in the table");
         assert_eq!(entry.kind().unwrap(), BucketKind::Node, "{name}");
         assert_eq!(entry.generation, slot.generation, "{name}");
         assert!(entry.live_sectors() >= 64, "{name}'s region counts as live");
@@ -2721,7 +2809,7 @@ fn an_appended_tree_keeps_its_region_and_a_rewritten_one_moves_freeing_the_old_a
     use mimisbrunnr_storage::BtreeKind::{ObjectTable, TermTable};
     let before = de.committed_root().clone();
     let left_bucket = before.first_copy(ObjectTable).bucket_no;
-    let live_before = de.engine.bucket_alloc.get(left_bucket).unwrap().live_sectors();
+    let live_before = primary_alloc(&de).get(left_bucket).unwrap().live_sectors();
 
     // A new object rewrites the object table whole; its tag appends a run to the term table.
     let second = de.create_object(SYNC).unwrap();
@@ -2730,7 +2818,7 @@ fn an_appended_tree_keeps_its_region_and_a_rewritten_one_moves_freeing_the_old_a
     let after = de.committed_root().clone();
     assert_eq!(after.first_copy(TermTable), before.first_copy(TermTable), "an append keeps the region");
     assert_ne!(after.first_copy(ObjectTable), before.first_copy(ObjectTable), "a rewrite moves");
-    let left = de.engine.bucket_alloc.get(left_bucket).unwrap();
+    let left = primary_alloc(&de).get(left_bucket).unwrap();
     let freed = left.kind().unwrap() == mimisbrunnr_storage::BucketKind::Free;
     assert!(
         freed || left.live_sectors() < live_before + 64,

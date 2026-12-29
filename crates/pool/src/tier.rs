@@ -138,6 +138,21 @@ pub struct PoolStatus {
     pub faulted_disks: Vec<DiskId>,
 }
 
+impl PoolStatus {
+    /// Set each disk's used bytes to `used_bytes` of its id, and the tier and pool totals to
+    /// their sums.
+    pub fn count_used(&mut self, used_bytes: impl Fn(DiskId) -> u64) {
+        self.by_tier.values_mut().for_each(|tier| tier.used_bytes = 0);
+        for disk in &mut self.disks {
+            disk.used_bytes = used_bytes(disk.disk_id);
+            if let Some(tier) = self.by_tier.get_mut(&disk.tier) {
+                tier.used_bytes = tier.used_bytes.saturating_add(disk.used_bytes);
+            }
+        }
+        self.total_used = self.disks.iter().map(|disk| disk.used_bytes).sum();
+    }
+}
+
 /// What administrative changes alter (POOL-DESIGN§1.2), taken before one so that a failed
 /// checkpoint restores it.
 #[derive(Clone, Debug)]
@@ -391,8 +406,8 @@ impl PoolManager {
         if self.missing.contains(&disk_id) { DiskState::Faulted } else { descriptor.state }
     }
 
-    /// Snapshot of pool capacity / health, one entry per descriptor.
-    // TODO(ALLOCATION4): used bytes from each disk's alloc table.
+    /// Snapshot of pool capacity / health, one entry per descriptor; used bytes are zero until
+    /// [`PoolStatus::count_used`] counts them from the disks' alloc tables.
     pub fn status(&self) -> PoolStatus {
         let bucket_size_log2 = self.disks.get(&self.journal_disk).map_or(FMT_BUCKET_SIZE_LOG2, |runtime| runtime.superblock.bucket_size_log2);
         let mut disks = Vec::with_capacity(self.descriptors.len());

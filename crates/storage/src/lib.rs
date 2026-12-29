@@ -8,7 +8,7 @@
 //!   sorted-run envelopes (structs only — see crate docs for deferred items).
 //! - ENGINE-DESIGN§1 — superblock with its checkpoint hint, the root list, zone map.
 //! - ALLOCATION-DESIGN§1 (partial) — bucket alloc record, data-type enum, generation
-//!   check, in-memory `BucketAllocTable` placeholder.
+//!   check, each disk's `BucketAllocTable`.
 //!
 //! Not yet implemented: the remaining BTREE-DESIGN§1 B+ tree machinery
 //! (BTREE7), encryption ciphers (ENCRYPTION1, ENCRYPTION4); zones and
@@ -43,7 +43,7 @@ pub use {
     },
     node_ptr::{MAX_METADATA_REPLICAS, NODE_PTR_COPY_SIZE, NodePtr, ReplicaRead},
     alloc::{
-        BUCKET_ALLOC_ENTRY_SIZE, BUCKET_ALLOC_REGION_SIZE, BUCKET_FLAG_NEEDS_DISCARD,
+        BUCKET_ALLOC_ENTRY_SIZE, BUCKET_ALLOC_REGION_SIZE, BUCKET_ALLOC_REGION_SIZE_LOG2, BUCKET_FLAG_NEEDS_DISCARD,
         BucketAllocEntry, BucketAllocTable,
         BucketKind, LIVE_SECTORS_MAX,
     },

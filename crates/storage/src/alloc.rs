@@ -18,8 +18,8 @@
 //! TODO(ALLOCATION10): call them from replay of the data ops and from the
 //! checkpoint's region accounting.
 //!
-//! TODO(ALLOCATION4): one table per disk, rooted in its disk descriptor
-//! (ALLOCATION-DESIGN§1.2); for now one pool-scoped table in the index zone.
+//! Each disk has its own table, rooted in its disk descriptor (ALLOCATION-DESIGN§1.2);
+//! a change writes it whole into a new region, never over the committed one.
 
 use std::collections::BTreeMap;
 
@@ -29,17 +29,16 @@ use {
 };
 
 use crate::{
-    block::BtreeKind,
+    block::{BLOCK_SIZE, BtreeKind},
     block_device::BlockDevice,
     error::StorageError,
     region::{Region, RegionParams, RunEntry},
 };
 
-/// 256 KiB region size in bytes (matches the spec's 18-bit
-/// `region_size_log2`). Engine code sizes the on-disk slot from this.
-#[allow(dead_code)] // not yet consumed by the engine layout.
-pub const BUCKET_ALLOC_REGION_SIZE: u64 = 256 * 1024;
-const BUCKET_ALLOC_REGION_SIZE_LOG2: u8 = 18;
+/// 256 KiB region size in bytes (matches the spec's 18-bit `region_size_log2`).
+pub const BUCKET_ALLOC_REGION_SIZE: u64 = 1 << BUCKET_ALLOC_REGION_SIZE_LOG2;
+/// `region_size_log2` of a bucket alloc table's region.
+pub const BUCKET_ALLOC_REGION_SIZE_LOG2: u8 = 18;
 
 /// Flag, in the high nibble of `kind_flags`: freed, TRIM not yet issued
 /// (ALLOCATION-DESIGN§1.7).
@@ -162,16 +161,13 @@ impl BucketKind {
     }
 }
 
-/// In-memory placeholder for the per-disk bucket alloc table.
-///
-/// Backed by a `BTreeMap<u32, BucketAllocEntry>`. Keys are `bucket_no`.
-///
-/// This keeps this in-memory state pool-scoped (single allocator, no
-/// per-disk split) while the on-disk wire shape is already
-/// `(disk_id, bucket_no)`-keyed for forward compatibility with ALLOCATION4.
+/// One disk's bucket alloc table in memory, keyed by `bucket_no`; on disk the tree its disk
+/// descriptor's `buckets_root` names (ALLOCATION-DESIGN§1.2).
 #[derive(Clone, Debug, Default)]
 pub struct BucketAllocTable {
     entries: BTreeMap<u32, BucketAllocEntry>,
+    /// An entry changed since the table was last written or loaded.
+    changed: bool,
 }
 
 impl BucketAllocTable {
@@ -183,6 +179,17 @@ impl BucketAllocTable {
     /// Insert / overwrite the entry for `bucket_no`.
     pub fn insert(&mut self, bucket_no: u32, entry: BucketAllocEntry) {
         self.entries.insert(bucket_no, entry);
+        self.changed = true;
+    }
+
+    /// Whether an entry changed since the table was last written or loaded.
+    pub fn is_changed(&self) -> bool {
+        self.changed
+    }
+
+    /// Count the table as changed: the region it was last written to will not be committed.
+    pub fn mark_changed(&mut self) {
+        self.changed = true;
     }
 
     /// Look up the entry for `bucket_no`.
@@ -205,6 +212,11 @@ impl BucketAllocTable {
         self.entries.iter()
     }
 
+    /// Bytes of the disk's live 4 KiB sectors, every bucket's counted.
+    pub fn live_bytes(&self) -> u64 {
+        self.entries.values().map(|entry| u64::from(entry.live_sectors()) * BLOCK_SIZE as u64).sum()
+    }
+
     /// Count `sectors` newly live in `bucket_no`, a bucket of
     /// `sectors_per_bucket` sectors (ALLOCATION-DESIGN§1.2 live-sector
     /// accounting: a location newly written or a region newly reached
@@ -224,6 +236,7 @@ impl BucketAllocTable {
         match live.checked_add(sectors) {
             Some(total) if total <= capacity => {
                 entry.set_live_sectors(total);
+                self.changed = true;
                 Ok(())
             }
             _ => Err(StorageError::LiveSectorsOverflow {
@@ -249,29 +262,29 @@ impl BucketAllocTable {
             removed: sectors,
         })?;
         entry.set_live_sectors(remaining);
+        self.changed = true;
         Ok(())
     }
 
-    /// Write the table as the 256 KiB region at byte `offset`, keyed by
-    /// `bucket_no`, each value an 8-byte [`BucketAllocEntry`].
-    pub fn flush_to_region<D: BlockDevice>(&self, device: &D, offset: u64) -> Result<(), StorageError> {
-        let mut region = Region::create_in_place(device, offset, region_params(), &[])?;
+    /// Write the whole table into the fresh 256 KiB region at byte `offset`, created at
+    /// `created_lsn`, keyed by `bucket_no`, each value an 8-byte [`BucketAllocEntry`]. The
+    /// region is allocated before the table is written, so the table counts it
+    /// (ALLOCATION-DESIGN§1.2). Fails with [`StorageError::RegionFull`] for a table one
+    /// region cannot hold. TODO(BTREE7): split it into leaves under an inner node.
+    pub fn write_to_region<D: BlockDevice>(&mut self, device: &D, offset: u64, created_lsn: u64) -> Result<(), StorageError> {
+        let mut region = Region::create(device, offset, region_params(created_lsn), &[])?;
         let entries: Vec<(u32, RunEntry<'_>)> = self
             .entries
             .iter()
             .map(|(bucket_no, entry)| (*bucket_no, RunEntry::Value(bytemuck::bytes_of(entry))))
             .collect();
-        region.append_entries(device, 0, &entries)
+        region.append_entries(device, 0, &entries)?;
+        self.changed = false;
+        Ok(())
     }
 
-    /// Read the table from the region at byte `offset`; a never-written
-    /// (all-zero) region is an empty table.
+    /// Read the table from the region at byte `offset`.
     pub fn load_from_region<D: BlockDevice>(device: &D, offset: u64) -> Result<Self, StorageError> {
-        let mut probe = [0u8; 8];
-        device.read_at(offset, &mut probe)?;
-        if probe.iter().all(|&byte| byte == 0) {
-            return Ok(Self::default());
-        }
         let region = Region::open(device, offset, BtreeKind::BucketAlloc)?;
         let mut entries = BTreeMap::new();
         for (bucket_no, value) in region.entries::<D, u32>(device)? {
@@ -279,17 +292,17 @@ impl BucketAllocTable {
                 .map_err(|_| StorageError::RegionCorrupt("bucket alloc entry is not 8 bytes"))?;
             entries.insert(bucket_no, *entry);
         }
-        Ok(Self { entries })
+        Ok(Self { entries, changed: false })
     }
 }
 
-fn region_params() -> RegionParams {
+fn region_params(created_lsn: u64) -> RegionParams {
     RegionParams {
         kind: BtreeKind::BucketAlloc,
         level: 0,
         region_size_log2: BUCKET_ALLOC_REGION_SIZE_LOG2,
         node_seq: 0,
-        created_lsn: 0,
+        created_lsn,
     }
 }
 
@@ -407,7 +420,7 @@ mod tests {
         for i in 0u32..16 {
             t.insert(i, entry(i, BucketKind::Data, 0));
         }
-        t.flush_to_region(&dev, 0).unwrap();
+        t.write_to_region(&dev, 0, 1).unwrap();
         let region = Region::open(&dev, 0, BtreeKind::BucketAlloc).unwrap();
         assert_eq!(region.run_count(), 1);
         assert_eq!(region.next_block(), 3, "block 0, one index block, one data block");
@@ -418,8 +431,30 @@ mod tests {
     #[test]
     fn bucket_alloc_region_round_trip_empty() {
         let (_dir, dev) = fresh_device();
+        BucketAllocTable::new().write_to_region(&dev, 0, 1).unwrap();
         let t = BucketAllocTable::load_from_region(&dev, 0).unwrap();
         assert!(t.is_empty());
+    }
+
+    #[test]
+    fn a_table_is_changed_by_every_entry_change_until_written_or_loaded() {
+        let (_dir, dev) = fresh_device();
+        let mut table = BucketAllocTable::new();
+        assert!(!table.is_changed(), "a new table has nothing to write");
+        table.insert(3, entry(1, BucketKind::Node, 0));
+        assert!(table.is_changed());
+        table.write_to_region(&dev, 0, 1).unwrap();
+        assert!(!table.is_changed());
+        table.add_live_sectors(3, 4, 256).unwrap();
+        assert!(table.is_changed());
+        assert_eq!(table.live_bytes(), (1 + 4) * 4096, "the one sector `entry` starts with, and four");
+        table.write_to_region(&dev, 0, 2).unwrap();
+        table.remove_live_sectors(3, 4).unwrap();
+        assert!(table.is_changed());
+        table.write_to_region(&dev, 0, 3).unwrap();
+        table.mark_changed();
+        assert!(table.is_changed());
+        assert!(!BucketAllocTable::load_from_region(&dev, 0).unwrap().is_changed());
     }
 
     #[test]
@@ -432,7 +467,7 @@ mod tests {
         t.insert(99, entry(7, BucketKind::Journal, BUCKET_FLAG_NEEDS_DISCARD));
         t.insert(100, entry(42, BucketKind::Bad, 0));
 
-        t.flush_to_region(&dev, 0).unwrap();
+        t.write_to_region(&dev, 0, 1).unwrap();
         let back = BucketAllocTable::load_from_region(&dev, 0).unwrap();
         assert_eq!(back.len(), t.len());
         for i in 0u32..50 {
@@ -452,7 +487,7 @@ mod tests {
         let (_dir, dev) = fresh_device();
         let mut t = BucketAllocTable::new();
         t.insert(42, entry(7, BucketKind::Node, 0));
-        t.flush_to_region(&dev, 0).unwrap();
+        t.write_to_region(&dev, 0, 1).unwrap();
         let back = BucketAllocTable::load_from_region(&dev, 0).unwrap();
         assert_eq!(back.len(), 1);
         let got = back.get(42).unwrap();
@@ -466,11 +501,12 @@ mod tests {
         let mut first = BucketAllocTable::new();
         first.insert(1, entry(1, BucketKind::Free, 0));
         first.insert(2, entry(2, BucketKind::Free, 0));
-        first.flush_to_region(&dev, 0).unwrap();
+        first.write_to_region(&dev, 0, 1).unwrap();
 
+        // Over space that held another table: only the new region's runs are read.
         let mut second = BucketAllocTable::new();
         second.insert(99, entry(7, BucketKind::Stripe, 0));
-        second.flush_to_region(&dev, 0).unwrap();
+        second.write_to_region(&dev, 0, 2).unwrap();
 
         let back = BucketAllocTable::load_from_region(&dev, 0).unwrap();
         assert_eq!(back.len(), 1);

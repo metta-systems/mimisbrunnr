@@ -50,7 +50,7 @@ pub struct DiskDescriptor {
     pub write_errors: u32,
     pub checksum_errors: u32,
     pub repaired: u32,
-    /// The disk's bucket alloc table, `None` until it has one. TODO(ALLOCATION4).
+    /// The disk's bucket alloc table, `None` until anything is allocated on it.
     pub buckets_root: Option<NodePtr>,
     /// The disk's freespace LRU, `None` until it has one. TODO(ALLOCATION5).
     pub freespace_root: Option<NodePtr>,

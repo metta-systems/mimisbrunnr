@@ -85,8 +85,7 @@ impl WritePoints {
 ///
 /// Borrows the table mutably; callers create one allocator per
 /// engine-mutation scope and drop it when done. The persisted state
-/// lives in `BucketAllocTable` and is round-tripped via the standard
-/// BTREE-DESIGN§1 B+ tree region (today; per-disk roots in ALLOCATION4).
+/// lives in the disk's `BucketAllocTable`, a BTREE-DESIGN§1 tree its disk descriptor roots.
 pub struct BucketAllocator<'a> {
     table: &'a mut BucketAllocTable,
     bucket_size_log2: u8,

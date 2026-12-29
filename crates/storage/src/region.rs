@@ -701,7 +701,7 @@ impl Region {
     /// [`Self::create`].
     ///
     /// shortcut: a region is written once and replaced by a fresh one
-    /// (BTREE-DESIGN§1.1); the fixed areas and allocation tables rewrite in place until
+    /// (BTREE-DESIGN§1.1); the fixed areas and the freespace LRU rewrite in place until
     /// ENGINE4 places them in allocated regions (TODO(ENGINE4)). Rewritten in
     /// place with the same `node_seq` and `created_lsn`, block 0 — and so the
     /// region tag — would repeat; zeroing first keeps runs of the previous

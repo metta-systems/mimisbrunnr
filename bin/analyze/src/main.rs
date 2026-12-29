@@ -236,7 +236,7 @@ pub struct OpLogEntryView {
 /// path only) and walks the in-memory engine mirrors for the rest.
 pub fn build_snapshot(engine: &DiskEngine) -> Result<PoolSnapshot, EngineError> {
     let journal_disk = engine.pool.journal_disk();
-    let pool_status = engine.pool.status();
+    let pool_status = engine.pool_status();
     let node_id = engine.engine.node_id;
 
     let disks = collect_disks(engine);
@@ -284,7 +284,8 @@ fn collect_trees(engine: &DiskEngine) -> Vec<TreeView> {
         .iter()
         .map(|entry| {
             let (name, slot, kind) = (format!("{:?}", entry.tree), entry.root.copies()[0], entry.tree);
-            let bucket = engine.engine.bucket_alloc.get(slot.bucket_no).map(|entry| {
+            let table = engine.engine.bucket_alloc.get(&slot.disk_id);
+            let bucket = table.and_then(|table| table.get(slot.bucket_no)).map(|entry| {
                 let kind = entry.kind().map_or_else(|error| error.to_string(), |kind| format!("{kind:?}"));
                 (kind, entry.live_sectors())
             });

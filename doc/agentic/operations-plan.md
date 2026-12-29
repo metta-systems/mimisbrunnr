@@ -38,7 +38,7 @@ Independent of each other unless an order is given.
 
 ### 4. Copy-on-write allocation
 
-1. [ALLOCATION4](allocation-implementation-plan.md) — per-disk bucket-alloc tables; then [ALLOCATION3](allocation-implementation-plan.md) — resident generations and the dereference check.
+1. [ALLOCATION3](allocation-implementation-plan.md) — resident generations and the dereference check.
 2. [BTREE7](btree-implementation-plan.md), then [ENGINE2](engine-implementation-plan.md) — compaction.
 3. [METADATA1](metadata-implementation-plan.md) — multi-level radix per origin node.
 4. [ENGINE4](engine-implementation-plan.md) — retire zones and fixed areas.
