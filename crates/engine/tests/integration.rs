@@ -2781,6 +2781,24 @@ fn a_kill_at_any_write_of_a_flush_or_checkpoint_loses_nothing_journaled() {
 }
 
 #[test]
+fn a_legacy_blob_past_its_room_fails_the_checkpoint_and_the_pool_reopens() {
+    let (setup, device) = small_memory_pool();
+    let mut de = create_on_memory(setup, &device);
+    let tag = de.engine.register_tag("bulk");
+    for _ in 0..10 {
+        let oid = de.create_object(SYNC).unwrap();
+        de.add_tag(oid, tag, SYNC).unwrap();
+    }
+    de.checkpoint().unwrap();
+    // Five MiB lie between the blob and the forward-overflow area.
+    let large = mimisbrunnr_engine::OpKind::SetAttr { oid: ObjectId::from_parts(1, 1), key: tag, value: Value::Text("x".repeat(5 << 20)) };
+    de.engine.oplog.record(large, 0, mimisbrunnr_types::HybridTimestamp::zero());
+    assert!(matches!(de.checkpoint(), Err(EngineError::NotImplemented(_))));
+    drop(de);
+    assert_eq!(open_on_memory(&device).engine.query(&Query::has_tag(tag)).unwrap().len(), 10);
+}
+
+#[test]
 fn a_journal_entry_that_does_not_apply_fails_the_mount() {
     use mimisbrunnr_journal::BucketGenBump;
     use mimisbrunnr_storage::StorageError;

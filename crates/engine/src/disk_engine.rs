@@ -60,8 +60,8 @@ use mimisbrunnr_meta::{BackpointerTable, ObjectTable};
 pub(crate) const FREESPACE_LRU_REGION_OFFSET: u64 = 2816 * 1024;
 /// See [`FREESPACE_LRU_REGION_OFFSET`].
 pub(crate) const LEGACY_CBOR_BLOB_OFFSET: u64 = 3072 * 1024;
-/// The legacy CBOR blob's room.
-const LEGACY_CBOR_BLOB_ROOM: u64 = INDEX_AREA_LENGTH - LEGACY_CBOR_BLOB_OFFSET;
+/// The legacy CBOR blob's room: the forward-overflow area follows it.
+const LEGACY_CBOR_BLOB_ROOM: u64 = FORWARD_OVERFLOW_AREA_OFFSET - LEGACY_CBOR_BLOB_OFFSET;
 /// ForwardIndex per-object `ForwardOverflowRegion` chains
 /// live in this area. Sits after the tag bitmap area. Each slot holds
 /// one 256 KiB `ForwardOverflowRegion`, chained via the trailing
