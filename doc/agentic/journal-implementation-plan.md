@@ -4,6 +4,8 @@ Design: [journal-design.md](journal-design.md) · Decisions: [journal-decisions.
 
 ## Commits and checkpoints
 
+- [ ] **JOURNAL15 — A failed replay fails the mount.** `DiskEngine::replay_wal` returns the error of an entry that does not decode or apply; only an entry already applied (`LsnAlreadyApplied`) is passed over (JOURNAL-DESIGN§1.5). Acceptance: a journal holding a `BucketGenBump` for a bucket the table does not hold fails the mount with `UnknownBucket`; every existing recovery test still mounts.
+
 - [ ] **JOURNAL11 — One barrier per commit with extent verification.** Entries referencing new extents carry `extent_sum`; a commit issues data writes, jset write and one barrier; recovery verifies the extents named by the tail's entries and drops a commit whose data failed (JOURNAL-DESIGN§1.5). Prerequisite: [BLOB1](blob-implementation-plan.md). Acceptance: with a test device that drops the data write but keeps the jset, recovery leaves the object at its previous state and the rest of the pool intact; a normal commit issues exactly one barrier.
 
 - [ ] **JOURNAL14 — Object lifecycle ops.** The engine writes `CreateObject` with the initial `state` (`Active` or `Writing`) and replay applies it; replaying `FinalizeObject` closes streams, chunk writes and re-cuts (JOURNAL-DESIGN§1.3). Acceptance: fixed expected bytes for both payloads; replaying `CreateObject` with each state yields that state; an `Active` chunk write killed before `FinalizeObject` shows no content.

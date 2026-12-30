@@ -677,7 +677,8 @@ read one jset instead of scanning the journal.
    `extent_sum`. An entry whose extent fails is dropped together with every later entry of its
    commit; the objects it touched stay at their previous state.
 4. Replay the remaining entries after the root's LSN, in LSN order. Each in-memory mutation is
-   idempotent under `lsn ≤ structure.lsn`, so a crash during replay is safe.
+   idempotent under `lsn ≤ structure.lsn`, so a crash during replay is safe. An entry that does
+   not decode or does not apply fails the mount with its error; recovery never skips one.
 
 Recovery reads one jset per bucket plus the unflushed tail, and verifies data proportional to
 that tail, never to the pool.
