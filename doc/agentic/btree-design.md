@@ -170,7 +170,11 @@ struct LargeValueRef {                       // 8 bytes
 
 A value too large for the block (an 8 KiB bitmap container, a long forward entry) is stored
 block-aligned in consecutive value blocks of the same run. Inner-node entries are separator
-keys — the first key of each child — with a `NodePtr` value (ENGINE-DESIGN§1.2).
+keys — the first key of each child when the inner node was written — with a `NodePtr` value
+(ENGINE-DESIGN§1.2). A key descends into the child with the largest separator not above it, and
+a key below a node's first separator into its first child. Runs appended to a leaf can therefore
+leave a first child holding keys below its separator; in any other child such a key is
+corruption.
 
 **Lookup** in a node: for each run, newest first, binary-search its fence keys, read the one
 data block that can hold the key (one 4 KiB read; the index block is cached), and binary-search
