@@ -132,7 +132,8 @@ runs from block 1: each run's index block must carry the magic, the next `seq`, 
 tag and a valid checksum; the first block that does not ends the node. A torn append therefore
 loses only the run being written, whose entries the journal still holds. A run appended after the
 committed root is read like any other, so a tree whose changes have no journal ops is never
-appended to: each change writes it whole into a new region (POOL-DESIGN§1.2).
+appended to: each change writes it whole into new regions (POOL-DESIGN§1.2), one run per node,
+its leaves and inner nodes filled to capacity.
 
 **Region tag.** A run's `region_tag` — a page run's too (BTREE-DESIGN§1.7) — binds it to the region it was appended to: block 0 differs
 between any two regions — its `node_seq` and `created_lsn` change with every new region — so a
@@ -201,15 +202,21 @@ Nothing else in the region is written.
 When a node lacks the blocks for its next run, holds more than 4 runs, or has more than 75 % of
 its blocks in use, compaction:
 
-1. Allocates a fresh region (ALLOCATION-DESIGN§1.5).
-2. Merges all runs and the pending entries into one run, dropping whiteouts whose deletion no
-   older run or snapshot still needs (SNAPSHOTS-DESIGN§1.3), and splits the node if the run
-   would not fit.
-3. Updates the parent's `NodePtr` (a pending entry in the parent, flushed in turn).
-4. Leaves the old region to be freed when a checkpoint commits the new pointer; its bucket's
+1. Merges all runs and the pending entries into one run, dropping whiteouts whose deletion no
+   older run or snapshot still needs (SNAPSHOTS-DESIGN§1.3).
+2. Writes the run into a fresh region (ALLOCATION-DESIGN§1.5) when it uses at most half the
+   region's blocks; otherwise splits the node into the fewest leaves that each use at most half,
+   the entries spread evenly, each in a fresh region. A compacted leaf therefore has room for
+   several runs before it compacts again.
+3. Gives the parent the new children's `NodePtr`s, each under its child's first key. An inner
+   node's changes have no journal ops, so at the next checkpoint the parent is written whole into
+   a fresh region (BTREE-DESIGN§1.2), and so on up to the root, whose new location the checkpoint
+   commits. An inner node whose entries do not fit one region splits into full nodes, and a root
+   that splits gains an inner node above it.
+4. Leaves the old regions to be freed when the checkpoint commits the new root; their buckets'
    live sectors drop then (ALLOCATION-DESIGN§1.2).
 
-Compaction is COW like any flush: the committed root keeps pointing at the old region until a
+Compaction is COW like any flush: the committed root keeps reaching the old regions until a
 checkpoint commits the new one, so an interrupted compaction needs no recovery step.
 
 ### 1.5 Bucket packing and depth

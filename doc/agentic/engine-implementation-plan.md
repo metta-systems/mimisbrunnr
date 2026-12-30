@@ -4,7 +4,7 @@ Design: [engine-design.md](engine-design.md) · Decisions: [engine-decisions.md]
 
 ## Live trees
 
-- [ ] **ENGINE2 — Compaction hook in commit.** After appending, a tree that meets `should_compact` is compacted into a fresh region and the root slot (or parent inner node) is updated. Prerequisite: [BTREE7](btree-implementation-plan.md).
+- [ ] **ENGINE2 — Compaction hook in commit.** After appending, a tree that meets `should_compact` is compacted into a fresh region and the root slot (or parent inner node) is updated. Prerequisite: [BTREE13](btree-implementation-plan.md).
 
 ## Copy-on-write commit
 
