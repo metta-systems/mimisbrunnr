@@ -1,5 +1,5 @@
 //! A journaled tree with every node open (BTREE-DESIGN§1.4): changes are appended to the
-//! leaves they fall in, a leaf without room compacts into fresh regions, and the inner nodes
+//! leaves they fall in, a leaf due for it compacts into fresh regions, and the inner nodes
 //! above it are written whole up to the root, all beside the tree the committed root reaches.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -117,9 +117,10 @@ impl<K: RegionKey + Clone> SplitTree<K> {
     }
 
     /// Record `changes` (`None` a delete), journaled at or before `lsn`: each changed leaf gets
-    /// them as one appended run, or compacts into fresh regions from `place` when the run does
-    /// not fit, and the inner nodes above a compacted leaf are then written whole into fresh
-    /// regions up to the root. A leaf opened without its newest runs compacts, changed or not:
+    /// them as one appended run, or compacts into fresh regions from `place` when that run would
+    /// leave it due ([`Region::should_compact`]), and the inner nodes above a compacted leaf are
+    /// then written whole into fresh regions up to the root. A leaf opened without its newest
+    /// runs compacts, changed or not:
     /// a later root would read them. On error the tree reads as before, but for leaves already
     /// appended to, and the same changes may be applied again.
     pub fn apply<D: BlockDevice>(
@@ -143,15 +144,12 @@ impl<K: RegionKey + Clone> SplitTree<K> {
         let mut moved = BTreeMap::new();
         for index in changed {
             let changed_leaf = &mut self.leaves[index];
-            let dropped_runs = changed_leaf.node.region().has_dropped_runs();
-            match changed_leaf.node.flush(device) {
-                Ok(_) if !dropped_runs => {}
-                Ok(_) | Err(StorageError::RegionFull { .. }) => {
-                    let compacted = changed_leaf.node.compact(device, place)?;
-                    let separator = changed_leaf.separator.as_ref();
-                    moved.insert(index, compacted.into_iter().map(|written| leaf(written, separator)).collect::<Vec<_>>());
-                }
-                Err(error) => return Err(error),
+            if changed_leaf.node.should_compact()? {
+                let compacted = changed_leaf.node.compact(device, place)?;
+                let separator = changed_leaf.separator.as_ref();
+                moved.insert(index, compacted.into_iter().map(|written| leaf(written, separator)).collect::<Vec<_>>());
+            } else {
+                changed_leaf.node.flush(device)?;
             }
         }
         if moved.is_empty() {
@@ -411,6 +409,25 @@ mod tests {
     }
 
     #[test]
+    fn a_leaf_compacts_instead_of_taking_a_fifth_run() {
+        let dir = TempDir::new().unwrap();
+        let device = device(&dir);
+        let mut place = sequential_placer(0);
+        let mut model: BTreeMap<u64, Vec<u8>> = (0..3_000).map(|key| (key, value_of(key, 0))).collect();
+        let mut tree = write(&device, 18, &model, &mut place);
+        let (root, untouched) = (tree.root().clone(), tree.leaves[1].pointer.clone());
+        for round in 1..4 {
+            apply(&device, &mut tree, &mut model, vec![(1, Some(value_of(1, round)))], &mut place);
+        }
+        assert_eq!((tree.root(), tree.leaves[0].node.region().run_count()), (&root, 4), "appended in place");
+        apply(&device, &mut tree, &mut model, vec![(1, None)], &mut place);
+        assert_ne!(tree.root(), &root);
+        assert_eq!(tree.leaves[0].node.region().run_count(), 1);
+        assert_eq!(tree.leaves[1].pointer, untouched, "the other leaves stay");
+        check(&device, &tree, &model);
+    }
+
+    #[test]
     fn random_changes_keep_a_three_level_tree_equal_to_a_map() {
         let dir = TempDir::new().unwrap();
         let device = device(&dir);
@@ -503,8 +520,8 @@ mod tests {
         let root = tree.root().clone();
         tree.apply(&device, vec![(1, Some(value_of(1, 1)))], 10, &mut place).unwrap();
         model.insert(1, value_of(1, 1));
-        // The root commits at 20; then three runs of one entry each, all one size.
-        for lsn in 21..24 {
+        // The root commits at 20; then two runs of one entry each, all one size.
+        for lsn in 21..23 {
             tree.apply(&device, vec![(1, Some(value_of(1, lsn as u8)))], lsn, &mut place).unwrap();
         }
         assert_eq!(tree.root(), &root, "appended in place");

@@ -497,7 +497,7 @@ mod tests {
     }
 
     #[test]
-    fn a_full_region_moves_to_a_fresh_one_with_its_own_tag_and_every_entry() {
+    fn a_region_due_for_compaction_moves_to_a_fresh_one_with_its_own_tag_and_every_entry() {
         let (_dir, dev) = fresh_device();
         let mut sequential = mimisbrunnr_storage::region::sequential_placer(0);
         let mut offsets = Vec::new();
@@ -508,20 +508,19 @@ mod tests {
         };
         let mut idx = ChunkIndex::new();
         let mut count = 0u8;
-        // One single-entry run per flush, each at least a block, fills the 64-block region.
-        while count < 100 {
+        // One run per flush: the fifth is due.
+        while count < 5 {
             count += 1;
             idx.insert_or_bump(h(count), b(u32::from(count)), TEST_LEN);
             idx.flush_to_region(&dev, &mut place).unwrap();
         }
-        assert!(offsets.len() >= 2, "placed at the first write and again when full");
-        let [.., left, current] = offsets[..] else { unreachable!() };
+        let [left, current] = offsets[..] else { panic!("placed at the first write and again when due: {offsets:?}") };
         let left = Region::open(&dev, left, BtreeKind::ChunkIndex).unwrap();
         let moved = Region::open(&dev, current, BtreeKind::ChunkIndex).unwrap();
         assert_eq!(moved.header().node_seq, left.header().node_seq + 1);
         assert_ne!(moved.region_tag(), left.region_tag());
         let back = ChunkIndex::load_from_region(&dev, current).unwrap();
-        assert_eq!(back.chunk_count(), 100);
+        assert_eq!(back.chunk_count(), 5);
         assert_eq!(back.lookup(&h(1)), Some(b(1)));
     }
 

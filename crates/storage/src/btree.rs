@@ -79,11 +79,7 @@ impl<K: RegionKey + Clone> LoadedNode<K> {
         if self.pending.is_empty() {
             return Ok(0);
         }
-        let entries: Vec<(K, RunEntry<'_>)> = self
-            .pending
-            .iter()
-            .map(|(key, value)| (key.clone(), value.as_deref().map_or(RunEntry::Whiteout, RunEntry::Value)))
-            .collect();
+        let entries = pending_run(&self.pending);
         self.region.append_entries(device, self.pin.lsn_max, &entries)?;
         let written = entries.len();
         drop(entries);
@@ -92,9 +88,10 @@ impl<K: RegionKey + Clone> LoadedNode<K> {
         Ok(written)
     }
 
-    /// Whether the node is due for compaction (BTREE-DESIGN§1.4); see [`Region::should_compact`].
-    pub fn should_compact(&self) -> bool {
-        self.region.should_compact()
+    /// Whether the node is due for compaction (BTREE-DESIGN§1.4) once its pending entries are
+    /// appended; see [`Region::should_compact`]. Compacting it instead writes them once.
+    pub fn should_compact(&self) -> Result<bool, StorageError> {
+        Ok(self.region.should_compact(entries_blocks(&pending_run(&self.pending))?))
     }
 
     /// Compact the node (BTREE-DESIGN§1.4): its live entries, the pending ones winning and
@@ -120,6 +117,11 @@ impl<K: RegionKey + Clone> LoadedNode<K> {
         let journal_seq = self.region.journal_seq().max(self.pin.lsn_max);
         write_levels(device, params, fill, journal_seq, &entries, false, place)
     }
+}
+
+/// Pending entries as a run, deletes as whiteouts.
+fn pending_run<K: Clone>(pending: &BTreeMap<K, Option<Vec<u8>>>) -> Vec<(K, RunEntry<'_>)> {
+    pending.iter().map(|(key, value)| (key.clone(), value.as_deref().map_or(RunEntry::Whiteout, RunEntry::Value))).collect()
 }
 
 /// How full a write packs leaves (BTREE-DESIGN§1.2, BTREE-DESIGN§1.4); inner nodes are always
@@ -812,19 +814,22 @@ mod tests {
             node.flush(&device).unwrap();
         }
         assert_eq!(node.region().run_count(), 4);
-        assert!(!node.should_compact(), "four runs over few blocks");
+        assert!(!node.should_compact().unwrap(), "four runs over few blocks");
         node.insert(5, vec![2; 16], 200);
+        assert!(node.should_compact().unwrap(), "a fifth run is pending");
         node.flush(&device).unwrap();
-        assert!(node.should_compact(), "a fifth run");
+        assert!(node.should_compact().unwrap(), "a fifth run");
 
         // 64 blocks: 20 entries of 200 bytes per data block.
         let three_quarters = leaf_of(&device, 1 << 20, 0..20 * 50, 200);
         assert_eq!(three_quarters.region().run_count(), 1);
         assert_eq!(three_quarters.region().next_block(), 52);
-        assert!(three_quarters.should_compact());
-        let under = leaf_of(&device, 2 << 20, 0..20 * 46, 200);
+        assert!(three_quarters.should_compact().unwrap());
+        let mut under = leaf_of(&device, 2 << 20, 0..20 * 46, 200);
         assert_eq!(under.region().next_block(), 48);
-        assert!(!under.should_compact(), "exactly three quarters");
+        assert!(!under.should_compact().unwrap(), "exactly three quarters");
+        under.insert(1, vec![1; 16], 2_000);
+        assert!(under.should_compact().unwrap(), "the pending run passes three quarters");
     }
 
     #[test]
@@ -873,7 +878,7 @@ mod tests {
         for leaf in &leaves {
             assert!(leaf.region.next_block() <= 32, "{} of 64 blocks", leaf.region.next_block());
             assert_eq!(leaf.region.run_count(), 1);
-            assert!(!leaf.region.should_compact());
+            assert!(!leaf.region.should_compact(0));
         }
     }
 

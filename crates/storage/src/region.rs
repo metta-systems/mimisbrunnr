@@ -1007,11 +1007,14 @@ impl Region {
         self.offset
     }
 
-    /// Whether the node is due for compaction (BTREE-DESIGN§1.4): it holds more than 4 runs,
-    /// or more than 75 % of its blocks are in use. A node without room for its next run is
-    /// due too; its append fails with [`StorageError::RegionFull`].
-    pub fn should_compact(&self) -> bool {
-        self.runs.len() > 4 || self.next_block * 4 > self.total_blocks() * 3
+    /// Whether the node is due for compaction (BTREE-DESIGN§1.4) once a run of `next_run_blocks`
+    /// ([`entries_blocks`]; 0 for none) is appended: it would then hold more than 4 runs, or
+    /// have more than 75 % of its blocks in use, so a run it has no room for makes it due too.
+    /// A node that left runs out ([`Self::drop_runs_after`]) always is.
+    pub fn should_compact(&self, next_run_blocks: u64) -> bool {
+        let runs = self.runs.len() + usize::from(next_run_blocks > 0);
+        let used_blocks = u64::from(self.next_block) + next_run_blocks;
+        self.dropped_runs || runs > 4 || used_blocks * 4 > u64::from(self.total_blocks()) * 3
     }
 
     /// The parameters of the region this node moves to: the same, with the next `node_seq`.

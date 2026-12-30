@@ -2,10 +2,6 @@
 
 Design: [engine-design.md](engine-design.md) · Decisions: [engine-decisions.md](engine-decisions.md) · Order: [operations-plan.md](operations-plan.md)
 
-## Live trees
-
-- [ ] **ENGINE2 — Compaction hook in commit.** After appending, a tree that meets `should_compact` is compacted into a fresh region and the root slot (or parent inner node) is updated.
-
 ## Copy-on-write commit
 
 - [ ] **ENGINE15 — Replicated tree nodes.** Each node is written to its `metadata_replicas` copies on different disks through `NodePtr::write_all` before any pointer to it is committed, and read through `NodePtr::read_first_verified`, failed copies handed to reconcile (ENGINE-DESIGN§1.2); trees reach their copies through the root list's `NodePtr`s. Acceptance: a two-disk pool with R = 2 writes every node to both disks and reopens after the first copy of each is corrupted.

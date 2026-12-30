@@ -12,8 +12,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use mimisbrunnr_storage::{
-    BlockDevice, BtreeKind, StorageError,
-    region::{Placer, Region, RegionParams, RunEntry},
+    BlockDevice, BtreeKind,
+    region::{Placer, Region, RegionParams, RunEntry, entries_blocks},
 };
 use mimisbrunnr_types::{
     ChunkParams, Collection, CompressionAlgo, KeyOptions, ModuleId, StoragePolicy, TagDefinition,
@@ -1179,8 +1179,8 @@ impl OntologyState {
 
     /// Write the records that changed since the last flush or load of its region as one run
     /// (whiteouts for removed records), and return how many it wrote. A state not yet written
-    /// to a region, or one too full for the run, writes every record to a fresh region `place`
-    /// allocates; [`Self::region_offset`] then names it. No change was journaled after `lsn`.
+    /// to a region, or one the run would leave due for compaction (BTREE-DESIGN§1.4), writes
+    /// every record to a fresh region `place` allocates; [`Self::region_offset`] then names it. No change was journaled after `lsn`.
     pub fn flush_to_region<D: BlockDevice>(
         &mut self,
         device: &D,
@@ -1204,14 +1204,11 @@ impl OntologyState {
                 return Ok(0);
             }
             let mut region = Region::open(device, offset, BtreeKind::Ontology)?;
-            match region.append_entries(device, lsn, &changes) {
-                Ok(()) => {
-                    drop(changes);
-                    self.persisted = Some((offset, records));
-                    return Ok(written);
-                }
-                Err(StorageError::RegionFull { .. }) => {}
-                Err(error) => return Err(error.into()),
+            if !region.should_compact(entries_blocks(&changes)?) {
+                region.append_entries(device, lsn, &changes)?;
+                drop(changes);
+                self.persisted = Some((offset, records));
+                return Ok(written);
             }
         }
         let entries: Vec<(OntologyKey, RunEntry<'_>)> =
@@ -2321,6 +2318,25 @@ mod tests {
         assert!(!back.installed_modules.contains_key("a"));
         assert!(back.names.contains_key("z"));
         assert!(!back.names.contains_key("x"));
+    }
+
+    #[test]
+    fn a_fifth_run_moves_the_ontology_to_a_fresh_region() {
+        let (_dir, dev) = fresh_device();
+        let mut place = mimisbrunnr_storage::region::sequential_placer(0);
+        let mut state = OntologyState::new();
+        let mut offsets = Vec::new();
+        for round in 0..5 {
+            state.install(module(&format!("m{round}"), vec![label(&format!("tag{round}"))], &[])).unwrap();
+            state.flush_to_region(&dev, &mut place, 0).unwrap();
+            offsets.push(state.region_offset().unwrap());
+        }
+        assert_eq!(offsets[..4], [offsets[0]; 4], "four runs in place");
+        assert_ne!(offsets[4], offsets[0]);
+        let region = Region::open(&dev, offsets[4], BtreeKind::Ontology).unwrap();
+        assert_eq!(region.run_count(), 1);
+        let back = OntologyState::load_from_region(&dev, offsets[4], u64::MAX).unwrap();
+        assert!((0..5).all(|round| back.names.contains_key(format!("tag{round}").as_str())));
     }
 
     #[test]

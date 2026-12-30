@@ -829,12 +829,12 @@ mod tests {
         index.remove_object(oid(1)).unwrap();
         flush(&mut index, 11).unwrap();
         assert!(index.has_left_chains());
-        for (lsn, local) in [(12, 2), (13, 3), (14, 4)] {
+        for local in 2..5 {
             for term in &entry.terms {
                 index.add_term(oid(local), *term, 1).unwrap();
             }
-            flush(&mut index, lsn).unwrap();
         }
+        flush(&mut index, 12).unwrap();
         for term in &entry.terms {
             index.add_term(oid(5), *term, 1).unwrap();
         }

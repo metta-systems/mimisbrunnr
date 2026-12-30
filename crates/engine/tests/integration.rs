@@ -2659,6 +2659,40 @@ fn split_trees_survive_a_crash_between_compaction_and_checkpoint_and_free_what_t
 }
 
 #[test]
+fn many_small_checkpoints_keep_every_node_at_most_four_runs_and_free_what_compaction_leaves() {
+    use mimisbrunnr_storage::{BtreeKind, region::Region};
+    let (setup, device) = small_memory_pool();
+    let mut de = create_on_memory(setup, &device);
+    let key = de.engine.register_tag("note");
+    // Enough objects sharing a value for its postings to lie in the postings tree.
+    let objects: Vec<ObjectId> = (0..8).map(|_| de.create_object(SYNC).unwrap()).collect();
+    de.checkpoint().unwrap();
+    let mut roots = std::collections::BTreeSet::new();
+    for round in 0..12 {
+        de.engine.register_tag(&format!("tag{round}"));
+        for oid in &objects {
+            de.set_attr(*oid, key, Value::Text(format!("text {round}")), SYNC).unwrap();
+        }
+        de.checkpoint().unwrap();
+        for kind in [BtreeKind::TermDictionary, BtreeKind::TermTable, BtreeKind::Postings, BtreeKind::Forward, BtreeKind::Ontology] {
+            let offset = de.committed_root().get(kind).unwrap().copies()[0].byte_offset(20);
+            let region = Region::open(&device, offset, kind).unwrap();
+            assert!(region.run_count() <= 4, "{kind:?} holds {} runs after round {round}", region.run_count());
+            if kind == BtreeKind::Forward {
+                roots.insert(offset);
+            }
+        }
+        assert_eq!(unreached_live_bytes(&de), 0, "round {round}");
+    }
+    assert!(roots.len() > 1, "the forward index compacted");
+    drop(de);
+    let de = open_on_memory(&device);
+    for round in 0..12 {
+        assert_eq!(de.engine.terms.values_for(key, &Value::Text(format!("text {round}"))).len(), 8, "text {round}");
+    }
+}
+
+#[test]
 fn a_child_pointer_with_a_tampered_generation_fails_the_mount_with_stale_block_ref() {
     use mimisbrunnr_storage::{
         BtreeKind, NodePtr, StorageError,
