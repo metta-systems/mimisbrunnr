@@ -802,12 +802,11 @@ impl DiskEngine {
             if matches!(kind, WalOpKind::Checkpoint) {
                 continue;
             }
-            // Skip ops the engine doesn't model — `replay_wal_op` handles
-            // both engine-known and engine-unknown variants.
-            if let Err(EngineError::LsnAlreadyApplied(_)) =
-                replay_wal_op(&mut self.engine, kind, &entry.payload, lsn, entry.timestamp.physical_ns)
-            {
-                continue;
+            // An entry already applied is passed over; any other failure fails the mount
+            // (JOURNAL-DESIGN§1.5).
+            match replay_wal_op(&mut self.engine, kind, &entry.payload, lsn, entry.timestamp.physical_ns) {
+                Err(EngineError::LsnAlreadyApplied(_)) => continue,
+                result => result?,
             }
             self.engine.note_journaled(lsn);
             self.wal.note_replayed(&entry);

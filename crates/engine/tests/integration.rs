@@ -2565,6 +2565,24 @@ fn a_committed_root_slot_whose_bucket_generation_moved_on_fails_the_mount_with_s
 }
 
 #[test]
+fn a_journal_entry_that_does_not_apply_fails_the_mount() {
+    use mimisbrunnr_journal::BucketGenBump;
+    use mimisbrunnr_storage::StorageError;
+    let (setup, device) = small_memory_pool();
+    let mut de = create_on_memory(setup, &device);
+    de.create_object(SYNC).unwrap();
+    let unknown = WalOp::BucketGenBump(BucketGenBump { disk_id: de.superblock.disk_id, bucket_no: 30, new_generation: 9 });
+    de.wal.append(device.as_ref(), &unknown, mimisbrunnr_types::HybridTimestamp::zero()).unwrap();
+    drop(de);
+    let mounted = DiskEngine::open_on(PoolManager::open_with(&[DeviceSpec::whole("memory0")], |_| Ok(device.clone())).unwrap());
+    assert!(
+        matches!(mounted, Err(EngineError::Storage(StorageError::UnknownBucket { bucket_no: 30 }))),
+        "{:?}",
+        mounted.err()
+    );
+}
+
+#[test]
 fn bucket_alloc_and_gen_bump_replay_maintain_the_resident_generations() {
     use mimisbrunnr_journal::{BucketAlloc, BucketGenBump};
     use mimisbrunnr_storage::{BlockRef, BucketKind, StorageError};
