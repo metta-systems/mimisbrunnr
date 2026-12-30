@@ -61,8 +61,8 @@ fn key_flavours_and_options_compile_install_and_round_trip_through_the_region() 
     assert_eq!(CompiledModule::decode(&compiled.encode().unwrap()).unwrap(), compiled, "the compiled form round-trips");
     let mut state = OntologyState::new();
     state.install_compiled(compiled, "test").unwrap();
-    state.flush_to_region(&device, &mut mimisbrunnr_storage::region::placer_at(0)).unwrap();
-    let back = OntologyState::load_from_region(&device, 0).unwrap();
+    state.flush_to_region(&device, &mut mimisbrunnr_storage::region::placer_at(0), 0).unwrap();
+    let back = OntologyState::load_from_region(&device, 0, u64::MAX).unwrap();
     let tag = |name: &str| &back.tags[&back.names[name]];
     assert_eq!(tag("location").key_options, KeyOptions { hierarchy_sep: Some('/'), ..KeyOptions::default() });
     assert_eq!(tag("title").key_options.ngram, 3);
@@ -166,8 +166,8 @@ fn value_implies_and_bucket_rules_compile_install_and_round_trip_through_the_reg
         ValueRule::ValueImplies { key: id("mime"), value: Value::Text("audio/flac".into()), to: Term::Tag(id("flac")) },
     ];
     assert!(state.value_rules.len() == 3 && expected.iter().all(|rule| state.value_rules.contains(rule)), "{:?}", state.value_rules);
-    state.flush_to_region(&device, &mut mimisbrunnr_storage::region::placer_at(0)).unwrap();
-    let back = OntologyState::load_from_region(&device, 0).unwrap();
+    state.flush_to_region(&device, &mut mimisbrunnr_storage::region::placer_at(0), 0).unwrap();
+    let back = OntologyState::load_from_region(&device, 0, u64::MAX).unwrap();
     let same_rules = |rules: &[ValueRule]| rules.len() == state.value_rules.len() && rules.iter().all(|rule| state.value_rules.contains(rule));
     assert!(same_rules(&back.value_rules), "{:?}", back.value_rules);
     assert!(same_rules(&back.installed_modules["releases"].installed_value_rules));
@@ -250,8 +250,8 @@ fn rules_constraints_aliases_and_requirements_compile_and_round_trip() {
     let mut state = OntologyState::new();
     state.install_compiled(compile(&core("1.2.0")).unwrap(), "system").unwrap();
     state.install_compiled(compiled, "music-app").unwrap();
-    state.flush_to_region(&device, &mut mimisbrunnr_storage::region::placer_at(0)).unwrap();
-    let back = OntologyState::load_from_region(&device, 0).unwrap();
+    state.flush_to_region(&device, &mut mimisbrunnr_storage::region::placer_at(0), 0).unwrap();
+    let back = OntologyState::load_from_region(&device, 0, u64::MAX).unwrap();
     let music_tag = |name: &str| back.resolve(&format!("systems.metta.music:{name}")).unwrap();
     let (playlist, audio, flac) = (music_tag("playlist"), music_tag("audio"), music_tag("flac"));
     assert_eq!(back.resolve("free-lossless-audio").unwrap(), flac);
@@ -497,8 +497,8 @@ fn predicates_round_trip_resolve_their_inverse_and_reject_bad_declarations() {
     let device = device(&dir);
     let mut state = OntologyState::new();
     state.install_compiled(compile(RELATIONS).unwrap(), "test").unwrap();
-    state.flush_to_region(&device, &mut mimisbrunnr_storage::region::placer_at(0)).unwrap();
-    let back = OntologyState::load_from_region(&device, 0).unwrap();
+    state.flush_to_region(&device, &mut mimisbrunnr_storage::region::placer_at(0), 0).unwrap();
+    let back = OntologyState::load_from_region(&device, 0, u64::MAX).unwrap();
     let derived_from = back.resolve("derived-from").unwrap();
     assert_eq!(
         back.tags[&derived_from].semantics,

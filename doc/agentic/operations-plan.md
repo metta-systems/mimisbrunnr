@@ -38,7 +38,7 @@ Independent of each other unless an order is given.
 
 ### 4. Copy-on-write allocation
 
-1. [BTREE13](btree-implementation-plan.md), then [ENGINE2](engine-implementation-plan.md) — compaction.
+1. [ENGINE2](engine-implementation-plan.md) — compaction.
 2. [METADATA1](metadata-implementation-plan.md) — multi-level radix per origin node.
 3. [ENGINE4](engine-implementation-plan.md) — retire zones and fixed areas.
 4. [SUBSCRIPTION1](subscriptions-implementation-plan.md) — membership containers.

@@ -26,13 +26,16 @@ use std::{collections::HashMap, sync::Arc};
 use {
     bytemuck::{Pod, Zeroable},
     mimisbrunnr_storage::{
-        BlobRef, BlockDevice, BtreeKind, JournalPin, StorageError,
-        region::{FieldKind, Placer, Region, RegionKey, RegionParams},
+        BlobRef, BlockDevice, BtreeKind, JournalPin, NodePtr, StorageError,
+        region::{FieldKind, Placer, RefCheck, RegionKey, RegionParams},
     },
     static_assertions::const_assert_eq,
 };
 
-use crate::{error::IndexError, live_tree::LiveTree};
+use crate::{
+    error::IndexError,
+    live_tree::{LiveTree, TreeRegions},
+};
 
 /// 256 KiB region size in bytes (matches the spec's 18-bit
 /// `region_size_log2`). Engine code sizes the on-disk slot from this.
@@ -257,9 +260,14 @@ impl ChunkIndex {
         self.tree.pin()
     }
 
-    /// Blocks the region holds so far.
+    /// Blocks the tree's regions hold so far.
     pub fn region_blocks(&self) -> u64 {
         self.tree.region_blocks()
+    }
+
+    /// Where the tree lies, once read or written.
+    pub fn regions(&self) -> Option<TreeRegions> {
+        self.tree.regions()
     }
 
     /// Decrement the refcount; remove if it reaches zero. Returns `true` if
@@ -297,8 +305,8 @@ impl ChunkIndex {
     // BTREE-DESIGN§1 region persistence.
     // ----------------------------------------------------------------
 
-    /// Append the chunks changed since the last flush as one run to the tree's 256 KiB region,
-    /// or move to a fresh one `place` allocates (LiveTree). Returns the entries written.
+    /// Record the chunks changed since the last flush in the tree, a leaf without room moving
+    /// to regions `place` allocates (LiveTree). Returns the entries written.
     pub fn flush_to_region(&mut self, device: &Arc<dyn BlockDevice>, place: &mut Placer<'_>) -> Result<usize, IndexError> {
         let entries = &self.entries;
         self.tree.flush(
@@ -315,21 +323,21 @@ impl ChunkIndex {
         )
     }
 
-    /// Read the in-memory state from the 256 KiB region at byte `offset` on
-    /// `device`. A never-written (all-zero) region is an empty index.
-    pub fn load_from_region(device: &Arc<dyn BlockDevice>, offset: u64) -> Result<Self, IndexError> {
-        let mut probe = [0u8; 8];
-        device.read_at(offset, &mut probe)?;
-        if probe.iter().all(|&byte| byte == 0) {
-            return Ok(Self::default());
-        }
-        let region = Region::open(device, offset, BtreeKind::ChunkIndex)?;
+    /// Read the in-memory state from the tree `root` names on `device`, its pointers passing
+    /// `check`, as the root committed at `committed_lsn` left it.
+    pub fn load_from_tree(
+        device: &Arc<dyn BlockDevice>,
+        check: &RefCheck<'_>,
+        root: &NodePtr,
+        committed_lsn: u64,
+    ) -> Result<Self, IndexError> {
+        let tree = LiveTree::open(device, check, root, BtreeKind::ChunkIndex, committed_lsn)?;
         let mut entries: HashMap<ChunkHashKey, ChunkIndexValue> = HashMap::new();
         // TODO(BLOB3): read through the cache as the other trees are, once chunk writes land.
-        for (hash, value) in region.entries::<_, ChunkHashKey>(device)? {
+        for (hash, value) in tree.read_all()? {
             entries.insert(hash, ChunkIndexValue::from_bytes(&value)?);
         }
-        Ok(Self { entries, tree: LiveTree::opened(region, Arc::clone(device)) })
+        Ok(Self { entries, tree })
     }
 }
 
@@ -411,8 +419,18 @@ mod tests {
 
     // ----- B+ tree region round-trip -----
 
-    use mimisbrunnr_storage::{FileBlockDevice, region::placer_at};
+    use mimisbrunnr_storage::{
+        FileBlockDevice,
+        region::{Region, bare_check, bare_pointer, placer_at},
+    };
     use tempfile::TempDir;
+
+    impl ChunkIndex {
+        /// Load the tree whose root is at byte `offset` of a bare device.
+        fn load_from_region(device: &Arc<dyn BlockDevice>, offset: u64) -> Result<Self, IndexError> {
+            Self::load_from_tree(device, &bare_check, &bare_pointer(offset)?, u64::MAX)
+        }
+    }
 
     fn fresh_device() -> (TempDir, Arc<dyn BlockDevice>) {
         let dir = TempDir::new().unwrap();
@@ -420,13 +438,6 @@ mod tests {
         // 1 MiB is plenty for one 256 KiB region.
         let dev: Arc<dyn BlockDevice> = Arc::new(FileBlockDevice::open(&path, 1 << 20).unwrap());
         (dir, dev)
-    }
-
-    #[test]
-    fn region_round_trip_empty_returns_default() {
-        let (_dir, dev) = fresh_device();
-        let idx = ChunkIndex::load_from_region(&dev, 0).unwrap();
-        assert_eq!(idx.chunk_count(), 0);
     }
 
     #[test]
@@ -492,7 +503,7 @@ mod tests {
         let mut offsets = Vec::new();
         let mut place = |params: &mimisbrunnr_storage::region::RegionParams| {
             let placed = sequential(params)?;
-            offsets.push(placed.0);
+            offsets.push(placed.offset);
             Ok(placed)
         };
         let mut idx = ChunkIndex::new();
@@ -535,14 +546,9 @@ mod tests {
     #[test]
     fn an_empty_index_never_written_places_no_region() {
         let (_dir, dev) = fresh_device();
-        let mut placed = 0;
-        let mut place = |_: &mimisbrunnr_storage::region::RegionParams| {
-            placed += 1;
-            Ok((0, 1))
-        };
         let mut idx = ChunkIndex::new();
-        assert_eq!(idx.flush_to_region(&dev, &mut place).unwrap(), 0);
-        assert_eq!(placed, 0);
+        assert_eq!(idx.flush_to_region(&dev, &mut placer_at(0)).unwrap(), 0);
+        assert!(idx.regions().is_none());
         assert_eq!(idx.region_blocks(), 0);
     }
 

@@ -200,13 +200,13 @@ impl DiskDescriptorSet {
         }
         let entries: Vec<(DiskId, RunEntry<'_>)> = records.iter().map(|(key, bytes)| (*key, RunEntry::Value(bytes))).collect();
         let mut params = region_params();
-        let (offset, created_lsn) = place(&params)?;
-        params.created_lsn = created_lsn;
-        let mut region = Region::create(device, offset, params, &[])?;
+        let placed = place(&params)?;
+        params.created_lsn = placed.created_lsn;
+        let mut region = Region::create(device, placed.offset, params, &[])?;
         region.append_entries(device, 0, &entries)?;
         let written = entries.len();
         drop(entries);
-        self.persisted = Some((offset, records));
+        self.persisted = Some((placed.offset, records));
         Ok(written)
     }
 

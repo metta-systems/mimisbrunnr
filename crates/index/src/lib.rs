@@ -43,7 +43,7 @@ pub use {
     chunk_list::{CHUNK_LIST_ENTRY_SIZE, ChunkListEntry},
     error::IndexError,
     faceted::{FacetCount, FacetedExplorer},
-    live_tree::LiveTree,
+    live_tree::{LiveTree, TreeRegions},
     forward_index::{
         ANNOTATION_FLAG_OUT_OF_LINE, FORWARD_FLAG_OVERFLOW, FORWARD_FLAG_WHITEOUT, FORWARD_HEAD_SIZE,
         FORWARD_INLINE_MAX, FORWARD_OVERFLOW_HEADER_SIZE, ForwardEntry, ForwardHead, ForwardIndex,
@@ -52,7 +52,7 @@ pub use {
     normalised_value::{NORMALISED_VALUE_LEN, NormalisedValue},
     postings::{
         CONTAINER_ARRAY, CONTAINER_BITMAP, CONTAINER_HEAD_SIZE, CONTAINER_RUN, CONTAINER_WHITEOUT,
-        ContainerHead, PostingsArea, PostingsKey, decode_container, encode_container,
+        ContainerHead, PostingsKey, decode_container, encode_container,
     },
     sequences::{SEQUENCE_SPACING, SequenceIndex, SequenceKey, encode_score},
     terms::{

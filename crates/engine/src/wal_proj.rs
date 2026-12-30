@@ -37,13 +37,13 @@ use mimisbrunnr_journal::{
 use crate::{Engine, EngineError, OpKind};
 
 /// Project an engine `OpKind` into the equivalent WAL payload (`WalOp` carries
-/// both the kind discriminant and the payload record).
-pub fn project_op(op: &OpKind) -> WalOp {
+/// both the kind discriminant and the payload record), `at_ns` the time of the mutation.
+pub fn project_op(op: &OpKind, at_ns: i64) -> WalOp {
     match op {
         // TODO(JOURNAL14): the initial state (`Active` or `Writing`) and its replay.
         OpKind::CreateObject { oid } => WalOp::CreateObject(WalCreateObject {
             oid: oid.to_u64(),
-            created_ns: 0,
+            created_ns: at_ns,
             state: ObjectState::Active as u8,
         }),
         OpKind::DeleteObject { oid } => WalOp::DeleteObject(WalDeleteObject {

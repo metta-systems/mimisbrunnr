@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 
-use mimisbrunnr_index::{ChunkIndex, ForwardEntry, ForwardIndex, SequenceIndex, TermIndex};
+use mimisbrunnr_index::{ChunkIndex, ForwardEntry, ForwardIndex, SequenceIndex, TermIndex, TreeRegions};
 use mimisbrunnr_meta::{
     BackpointerTable, ExtentLocator, OBJECT_RECORD_SIZE, ObjectRecord, ObjectTable,
 };
@@ -17,7 +17,7 @@ use mimisbrunnr_ontology::{
     ScrubPolicy, Term, ValueRule,
 };
 use mimisbrunnr_query::QueryExecutor;
-use mimisbrunnr_storage::{BucketAllocEntry, BucketAllocTable, BucketKind, FreespaceLru, JournalPin};
+use mimisbrunnr_storage::{BtreeKind, BucketAllocEntry, BucketAllocTable, BucketKind, FreespaceLru, JournalPin};
 use mimisbrunnr_transform::{TransformPipeline, TransformResult};
 use mimisbrunnr_types::{
     Assertion, ChangeInterest, ChunkParams, ChunkingAlgo, DiskId, NodeId, ObjectId, ObjectState, Query, RecordField, SubscriptionId, SystemLabel, TagId,
@@ -1382,6 +1382,22 @@ impl Engine {
         }
     }
 
+    /// Where each journaled tree lies, those ever written.
+    pub(crate) fn journaled_trees(&self) -> Vec<(BtreeKind, TreeRegions)> {
+        [
+            (BtreeKind::TermDictionary, self.terms.dictionary_regions()),
+            (BtreeKind::TermTable, self.terms.table_regions()),
+            (BtreeKind::Postings, self.terms.postings_regions()),
+            (BtreeKind::Forward, self.forward_index.regions()),
+            (BtreeKind::Sequences, self.sequences.regions()),
+            (BtreeKind::ChunkIndex, self.chunk_index.regions()),
+            (BtreeKind::Subscriptions, self.subscriptions.regions()),
+        ]
+        .into_iter()
+        .filter_map(|(kind, regions)| Some((kind, regions?)))
+        .collect()
+    }
+
     /// The journal pins of the index and subscriptions trees' unflushed changes.
     pub fn journal_pins(&self) -> Vec<&JournalPin> {
         let mut pins = self.terms.pins().to_vec();
@@ -1871,6 +1887,11 @@ impl Engine {
     /// Borrow the highest local sequence number issued so far.
     pub fn next_oid_local(&self) -> u64 {
         self.next_oid_local
+    }
+
+    /// Raise the object counter to `next`; never lowers it.
+    pub(crate) fn raise_next_oid_local(&mut self, next: u64) {
+        self.next_oid_local = self.next_oid_local.max(next);
     }
 
     /// Number of objects currently in the table (active + tombstoned).

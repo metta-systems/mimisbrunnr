@@ -148,9 +148,9 @@ impl ObjectTable {
         place: &mut Placer<'_>,
     ) -> Result<(), MetaError> {
         let mut params = region_params();
-        let (offset, created_lsn) = place(&params)?;
-        params.created_lsn = created_lsn;
-        let mut region = Region::create(device, offset, params, &[])?;
+        let placed = place(&params)?;
+        params.created_lsn = placed.created_lsn;
+        let mut region = Region::create(device, placed.offset, params, &[])?;
         let entries: Vec<(ObjectTableKey, RunEntry<'_>)> = self
             .records
             .iter()

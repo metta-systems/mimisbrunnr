@@ -666,7 +666,7 @@ fn wal_projection_round_trip_add_tag() {
     let (car, vehicle) = install_car_vehicle(&mut e);
     let oid = e.create_object().unwrap();
     let op = OpKind::AddTag { oid, tag: car };
-    let wal_op = project_op(&op);
+    let wal_op = project_op(&op, 0);
     let (kind, payload) = wal_op.encode().unwrap();
     assert_eq!(kind, WalOpKind::AddTag);
 
@@ -679,7 +679,7 @@ fn wal_projection_round_trip_add_tag() {
     let mut fresh = Engine::new(1);
     install_car_vehicle(&mut fresh);
     // Replay a CreateObject so the oid exists.
-    let create_op = project_op(&OpKind::CreateObject { oid });
+    let create_op = project_op(&OpKind::CreateObject { oid }, 0);
     let (cknd, cpl) = create_op.encode().unwrap();
     replay_wal_op(&mut fresh, cknd, &cpl, 1, 0).unwrap();
     replay_wal_op(&mut fresh, kind, &payload, 2, 0).unwrap();
@@ -693,7 +693,7 @@ fn wal_replay_idempotent_under_lsn() {
     let mut e = Engine::new(1);
     let oid = ObjectId::from_parts(1, 42);
     let op = OpKind::CreateObject { oid };
-    let wal_op = project_op(&op);
+    let wal_op = project_op(&op, 0);
     let (kind, payload) = wal_op.encode().unwrap();
     replay_wal_op(&mut e, kind, &payload, 1, 0).unwrap();
     let snapshot_count = e.object_count();
@@ -2536,7 +2536,7 @@ fn r1b4_bucket_alloc_table_persists_across_commit_drop_open() {
 
 #[test]
 fn a_committed_root_slot_whose_bucket_generation_moved_on_fails_the_mount_with_stale_block_ref() {
-    use mimisbrunnr_storage::{BtreeKind, BucketAllocTable, PlacedNode, StorageError};
+    use mimisbrunnr_storage::{BtreeKind, BucketAllocTable, StorageError, region::PlacedNode};
     let (setup, device) = small_memory_pool();
     let mut de = create_on_memory(setup, &device);
     de.create_object(SYNC).unwrap();
@@ -2566,6 +2566,218 @@ fn a_committed_root_slot_whose_bucket_generation_moved_on_fails_the_mount_with_s
         "{:?}",
         mounted.err()
     );
+}
+
+fn many_objects(de: &mut DiskEngine) -> Vec<ObjectId> {
+    (0..100).map(|_| de.create_object(Durability::Buffered { max_delay: std::time::Duration::from_secs(60) }).unwrap()).collect()
+}
+
+/// Give 100 objects 25 distinct texts each under `key`, starting with `prefix`: enough term
+/// records to fill several leaves of the term table and the dictionary.
+fn set_many_texts(de: &mut DiskEngine, objects: &[ObjectId], key: TagId, prefix: &str) {
+    let buffered = Durability::Buffered { max_delay: std::time::Duration::from_secs(60) };
+    for (object, oid) in objects.iter().enumerate() {
+        for index in 0..25 {
+            de.set_attr(*oid, key, Value::Text(many_text(prefix, object, index)), buffered).unwrap();
+        }
+    }
+    // Thousands of operations with their texts outgrow the legacy blob (TODO(ENGINE8)).
+    de.engine.oplog = mimisbrunnr_engine::OpLog::new(16);
+}
+
+fn many_text(prefix: &str, object: usize, index: usize) -> String {
+    format!("{prefix}{object:03}-{index:02}-{}", "x".repeat(70))
+}
+
+fn assert_many_texts(de: &DiskEngine, key: TagId, prefix: &str) {
+    for object in 0..100 {
+        for index in 0..25 {
+            let text = many_text(prefix, object, index);
+            assert_eq!(de.engine.terms.values_for(key, &Value::Text(text.clone())).len(), 1, "{text}");
+        }
+    }
+}
+
+/// The bytes counted live in a pool without data beyond the regions its trees reach.
+fn unreached_live_bytes(de: &DiskEngine) -> u64 {
+    let engine = &de.engine;
+    let journaled = [
+        engine.terms.dictionary_regions(),
+        engine.terms.table_regions(),
+        engine.terms.postings_regions(),
+        engine.forward_index.regions(),
+        engine.sequences.regions(),
+        engine.chunk_index.regions(),
+        engine.subscriptions.regions(),
+    ];
+    let trees: Vec<_> = journaled.into_iter().flatten().collect();
+    let nodes: usize = trees.iter().map(|tree| tree.nodes.len()).sum();
+    let one_region_trees = de.committed_root().entries().len() - trees.len();
+    let regions = nodes + one_region_trees + primary_alloc(de).tree_regions().len();
+    primary_alloc(de).live_bytes().checked_sub(regions as u64 * 256 * 1024).expect("every reached region is live")
+}
+
+#[test]
+fn split_trees_survive_a_crash_between_compaction_and_checkpoint_and_free_what_they_leave() {
+    use mimisbrunnr_storage::BtreeKind;
+    let (setup, device) = small_memory_pool();
+    let mut de = create_on_memory(setup, &device);
+    let key = de.engine.register_tag("note");
+    let objects = many_objects(&mut de);
+    set_many_texts(&mut de, &objects, key, "m");
+    de.checkpoint().unwrap();
+    assert!(de.engine.terms.table_regions().unwrap().nodes.len() > 2, "leaves under a root");
+    assert_eq!(unreached_live_bytes(&de), 0);
+
+    // Keys below every earlier one, compacted into new regions no committed root reaches.
+    set_many_texts(&mut de, &objects, key, "a");
+    de.commit().unwrap();
+    let committed = de.committed_root().clone();
+    de.save_index_state().unwrap();
+    for (kind, tree) in
+        [(BtreeKind::TermTable, de.engine.terms.table_regions()), (BtreeKind::TermDictionary, de.engine.terms.dictionary_regions())]
+    {
+        assert_ne!(committed.get(kind), Some(&tree.unwrap().root), "{kind:?} moved");
+    }
+    drop(de);
+
+    let mut de = open_on_memory(&device);
+    assert_eq!(de.committed_root().get(BtreeKind::TermTable), committed.get(BtreeKind::TermTable));
+    assert_many_texts(&de, key, "m");
+    assert_many_texts(&de, key, "a");
+
+    // The checkpoint reaches the moved nodes and frees the ones they replaced. What the first
+    // checkpoint freed after writing its table leaked in the crash. TODO(ALLOCATION10)
+    let leaked = unreached_live_bytes(&de);
+    de.checkpoint().unwrap();
+    assert_ne!(de.committed_root().get(BtreeKind::TermTable), committed.get(BtreeKind::TermTable));
+    assert_eq!(unreached_live_bytes(&de), leaked);
+    drop(de);
+    let de = open_on_memory(&device);
+    assert_many_texts(&de, key, "m");
+    assert_many_texts(&de, key, "a");
+}
+
+#[test]
+fn a_child_pointer_with_a_tampered_generation_fails_the_mount_with_stale_block_ref() {
+    use mimisbrunnr_storage::{
+        BtreeKind, NodePtr, StorageError,
+        region::{Region, RegionParams, RunEntry},
+    };
+    let (setup, device) = small_memory_pool();
+    let mut de = create_on_memory(setup, &device);
+    let key = de.engine.register_tag("note");
+    let objects = many_objects(&mut de);
+    set_many_texts(&mut de, &objects, key, "m");
+    de.checkpoint().unwrap();
+    let root_ref = de.committed_root().first_copy(BtreeKind::TermTable);
+    let offset = root_ref.byte_offset(de.superblock.bucket_size_log2);
+    drop(de);
+    open_on_memory(&device); // the untampered pool mounts
+
+    let root = Region::open(&device, offset, BtreeKind::TermTable).unwrap();
+    let mut children: Vec<(u64, Vec<u8>)> =
+        root.entries::<_, u64>(&device).unwrap().into_iter().map(|(key, pointer)| (key, pointer.to_vec())).collect();
+    let mut child = NodePtr::decode(&children[1].1, 1).unwrap().copies()[0];
+    let resident = child.generation;
+    child.generation += 1;
+    children[1].1 = NodePtr::new(&[child]).unwrap().to_bytes();
+    let header = root.header();
+    let params = RegionParams {
+        kind: BtreeKind::TermTable,
+        level: header.level,
+        region_size_log2: header.region_size_log2,
+        node_seq: header.node_seq + 1,
+        created_lsn: header.created_lsn,
+    };
+    let run: Vec<(u64, RunEntry<'_>)> = children.iter().map(|(key, pointer)| (*key, RunEntry::Value(pointer))).collect();
+    Region::create(&device, offset, params, &[]).unwrap().append_entries(&device, 0, &run).unwrap();
+
+    let mounted = DiskEngine::open_on(PoolManager::open_with(&[DeviceSpec::whole("memory0")], |_| Ok(device.clone())).unwrap());
+    let error = mounted.err().unwrap();
+    let stale = match &error {
+        EngineError::Storage(error) => Some(error),
+        EngineError::Index(mimisbrunnr_index::IndexError::Storage(error)) => Some(error),
+        _ => None,
+    };
+    assert!(
+        matches!(stale, Some(StorageError::StaleBlockRef { expected, actual }) if *expected == resident + 1 && *actual == resident),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn a_kill_at_any_write_of_a_flush_or_checkpoint_loses_nothing_journaled() {
+    use mimisbrunnr_engine::IndexNode;
+    type Flush = fn(&mut DiskEngine) -> Result<(), EngineError>;
+    let flushes: [(&str, Flush); 3] = [
+        ("forward index alone", |de| de.flush_node(IndexNode::Forward).map(drop)),
+        ("terms alone", |de| de.flush_node(IndexNode::Terms).map(drop)),
+        ("checkpoint", DiskEngine::checkpoint),
+    ];
+    for (name, flush) in flushes {
+        for writes_before_kill in 0.. {
+            let context = format!("{name} killed after {writes_before_kill} writes");
+            let (mut de, device, memory, _) = killable_pool();
+            let (seen, year) = (de.engine.resolve_tag_name("seen").unwrap(), de.engine.register_tag("year"));
+            // `seen` keeps its members in the postings tree, `rare` moves out of it below.
+            let rare = de.engine.register_tag("rare");
+            let mut objects: Vec<ObjectId> = (0..10).map(|_| de.create_object(SYNC).unwrap()).collect();
+            for (index, oid) in objects.iter().enumerate() {
+                de.add_tag(*oid, seen, SYNC).unwrap();
+                de.set_attr(*oid, year, Value::Int(index as i64 % 2), SYNC).unwrap();
+                if index < 5 {
+                    de.add_tag(*oid, rare, SYNC).unwrap();
+                }
+            }
+            de.checkpoint().unwrap();
+
+            let created = de.create_object(SYNC).unwrap();
+            de.add_tag(created, seen, SYNC).unwrap();
+            de.set_attr(created, year, Value::Int(7), SYNC).unwrap();
+            de.set_attr(objects[0], year, Value::Int(8), SYNC).unwrap();
+            for oid in &objects[..3] {
+                de.remove_tag(*oid, rare, SYNC).unwrap();
+            }
+            let late = de.engine.register_tag("late");
+            de.add_tag(objects[4], late, SYNC).unwrap();
+            de.delete_object(objects[9], SYNC).unwrap();
+            objects.push(created);
+
+            let contents = |de: &DiskEngine| {
+                let tagged = |tag| de.engine.query_full(&Query::has_tag(tag)).unwrap();
+                let years: Vec<_> = (0..9).map(|number| de.engine.terms.lookup(year, &Value::Int(number)).unwrap()).collect();
+                let entries: Vec<_> = objects.iter().map(|oid| de.engine.forward_index.entry(*oid).unwrap().map(|entry| entry.into_owned())).collect();
+                let created: Vec<_> = objects.iter().map(|oid| de.engine.object_table.get(oid.to_u64()).unwrap().created_ns).collect();
+                let late_name = de.engine.resolve_tag_name("late");
+                (tagged(seen), tagged(rare), tagged(late), years, entries, created, late_name, de.engine.terms.next_term_id())
+            };
+            let live = contents(&de);
+            device.writes_left.store(writes_before_kill, std::sync::atomic::Ordering::SeqCst);
+            let finished = flush(&mut de).is_ok();
+            drop(de);
+
+            let mut de = open_on_memory(&memory);
+            assert_eq!(contents(&de), live, "{context}");
+            // A second crash, once every tree and the blob are written and no root names them.
+            de.save_index_state().unwrap();
+            drop(de);
+            let mut de = open_on_memory(&memory);
+            assert_eq!(contents(&de), live, "{context}, then a crash before the next root");
+            // The next root takes in no run left out at mount.
+            de.remove_attr(created, year, &Value::Int(7), SYNC).unwrap();
+            de.set_attr(created, year, Value::Int(7), SYNC).unwrap();
+            de.checkpoint().unwrap();
+            let after = contents(&de);
+            assert_eq!((&after.0, &after.1, &after.3), (&live.0, &live.1, &live.3), "{context}");
+            drop(de);
+            assert_eq!(contents(&open_on_memory(&memory)), after, "{context}, checkpointed");
+            if finished {
+                assert!(writes_before_kill > 0, "{context}");
+                break;
+            }
+        }
+    }
 }
 
 #[test]
@@ -3545,7 +3757,7 @@ fn an_applied_batch_violating_requires_is_accepted_and_reported_until_a_later_ba
     let mut lsn = 0;
     let mut apply = |engine: &mut Engine, op: OpKind| {
         lsn += 1;
-        let (kind, payload) = project_op(&op).encode().unwrap();
+        let (kind, payload) = project_op(&op, 0).encode().unwrap();
         replay_wal_op(engine, kind, &payload, lsn, 0).unwrap();
     };
     apply(&mut engine, OpKind::CreateObject { oid });
@@ -4003,7 +4215,7 @@ fn growing_content_past_a_size_class_adds_the_tag_its_value_implies_and_shrinkin
     let mut lsn = 0;
     let mut write = |engine: &mut Engine, size: u64| {
         lsn += 1;
-        let (kind, payload) = project_op(&OpKind::WriteBlob { oid, content_hash: [7; 32], size }).encode().unwrap();
+        let (kind, payload) = project_op(&OpKind::WriteBlob { oid, content_hash: [7; 32], size }, 0).encode().unwrap();
         replay_wal_op(engine, kind, &payload, lsn, 0).unwrap();
     };
     write(&mut engine, 1_500_000_000);

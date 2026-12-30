@@ -18,13 +18,16 @@ use std::{
 
 use {
     mimisbrunnr_storage::{
-        BlockDevice, BtreeKind, JournalPin, StorageError,
-        region::{FieldKind, Placer, Region, RegionKey, RegionParams},
+        BlockDevice, BtreeKind, JournalPin, NodePtr, StorageError,
+        region::{FieldKind, Placer, RefCheck, RegionKey, RegionParams},
     },
     mimisbrunnr_types::ObjectId,
 };
 
-use crate::{error::IndexError, live_tree::LiveTree};
+use crate::{
+    error::IndexError,
+    live_tree::{LiveTree, TreeRegions},
+};
 
 /// Spacing between ordered positions after appending or renumbering.
 pub const SEQUENCE_SPACING: u64 = 1 << 20;
@@ -106,14 +109,19 @@ impl SequenceIndex {
         self.tree.pin()
     }
 
-    /// Blocks the region holds so far.
+    /// Blocks the tree's regions hold so far.
     pub fn region_blocks(&self) -> u64 {
         self.tree.region_blocks()
     }
 
-    /// Runs in the tree's region, once read or written.
+    /// Where the tree lies, once read or written.
+    pub fn regions(&self) -> Option<TreeRegions> {
+        self.tree.regions()
+    }
+
+    /// Runs in the tree's leaves, once read or written.
     pub fn run_count(&self) -> Option<usize> {
-        self.tree.region().map(Region::run_count)
+        self.tree.run_count()
     }
 
     /// Members of `term_id` in order, with their orders.
@@ -167,8 +175,8 @@ impl SequenceIndex {
 
     // ---------- Persistence ----------
 
-    /// Append the keys changed since the last flush as one run to the tree's region, or move
-    /// to a fresh one `place` allocates (LiveTree). Returns the entries written.
+    /// Record the keys changed since the last flush in the tree, a leaf without room moving to
+    /// regions `place` allocates (LiveTree). Returns the entries written.
     pub fn flush_to_region(&mut self, device: &Arc<dyn BlockDevice>, place: &mut Placer<'_>) -> Result<usize, IndexError> {
         let params = RegionParams { kind: BtreeKind::Sequences, level: 0, region_size_log2: 18, node_seq: 0, created_lsn: 0 };
         let changed = &self.changed;
@@ -194,25 +202,35 @@ impl SequenceIndex {
         Ok(written)
     }
 
-    /// Open the tree [`Self::flush_to_region`] wrote on `device`, through which its keys
-    /// are read; a never-written region is empty. No key is read.
-    pub fn load_from_region(device: &Arc<dyn BlockDevice>, offset: u64) -> Result<Self, IndexError> {
-        let mut probe = [0u8; 8];
-        device.read_at(offset, &mut probe)?;
-        if probe.iter().all(|&byte| byte == 0) {
-            return Ok(Self::default());
-        }
-        let region = Region::open(device, offset, BtreeKind::Sequences)?;
-        Ok(Self { changed: BTreeMap::new(), scans: 0, tree: LiveTree::opened(region, Arc::clone(device)) })
+    /// Open the tree `root` names on `device`, its pointers passing `check`, as the root
+    /// committed at `committed_lsn` left it, through which its keys are read. No key is read.
+    pub fn load_from_tree(
+        device: &Arc<dyn BlockDevice>,
+        check: &RefCheck<'_>,
+        root: &NodePtr,
+        committed_lsn: u64,
+    ) -> Result<Self, IndexError> {
+        let tree = LiveTree::open(device, check, root, BtreeKind::Sequences, committed_lsn)?;
+        Ok(Self { changed: BTreeMap::new(), scans: 0, tree })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use mimisbrunnr_storage::{FileBlockDevice, region::placer_at};
+    use mimisbrunnr_storage::{
+        FileBlockDevice,
+        region::{bare_check, bare_pointer, placer_at},
+    };
     use tempfile::TempDir;
 
     use super::*;
+
+    impl SequenceIndex {
+        /// Load the tree whose root is at byte `offset` of a bare device.
+        fn load_from_region(device: &Arc<dyn BlockDevice>, offset: u64) -> Result<Self, IndexError> {
+            Self::load_from_tree(device, &bare_check, &bare_pointer(offset)?, u64::MAX)
+        }
+    }
 
     #[test]
     fn scores_encode_in_order() {

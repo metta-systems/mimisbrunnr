@@ -31,10 +31,10 @@ use {
 use crate::{
     block::{BLOCK_SIZE, BtreeKind},
     block_device::BlockDevice,
-    btree::{NodePlacer, tree_entries, tree_node_count, write_tree},
+    btree::{tree_entries, tree_node_count, write_tree},
     error::StorageError,
     node_ptr::NodePtr,
-    region::{RegionParams, RunEntry},
+    region::{Placer, RegionParams, RunEntry},
     root_pointer::BlockRef,
 };
 
@@ -315,7 +315,7 @@ impl BucketAllocTable {
     /// by `bucket_no`, each leaf value an 8-byte [`BucketAllocEntry`]. The regions are allocated
     /// before the table is written, so the table counts them (ALLOCATION-DESIGN§1.2): `place`
     /// hands out [`Self::tree_node_count`] regions, the first one the root's. Returns the root.
-    pub fn write_to_tree<D: BlockDevice>(&mut self, device: &D, place: &mut NodePlacer<'_>) -> Result<NodePtr, StorageError> {
+    pub fn write_to_tree<D: BlockDevice>(&mut self, device: &D, place: &mut Placer<'_>) -> Result<NodePtr, StorageError> {
         let mut placed = Vec::new();
         let mut recording = |params: &RegionParams| {
             let node = place(params)?;
@@ -482,7 +482,7 @@ mod tests {
 
     // ----- B+ tree region round-trip -----
 
-    use crate::{btree::PlacedNode, file_device::FileBlockDevice, region::Region};
+    use crate::{file_device::FileBlockDevice, region::{PlacedNode, Region}};
     use tempfile::TempDir;
 
     fn fresh_device() -> (TempDir, FileBlockDevice) {
@@ -644,12 +644,12 @@ mod tests {
     #[test]
     fn bucket_alloc_region_kind_mismatch_errors() {
         // Write a node with a *different* BtreeKind, then try to load it
-        // back as BucketAlloc: no copy of the root is a bucket alloc node.
+        // back as BucketAlloc.
         let (_dir, dev) = fresh_device();
         // Borrow the freespace path to write a different kind at offset 0.
         let lru = crate::freespace::FreespaceLru::new();
         lru.flush_to_region(&dev, 0).unwrap();
         let err = BucketAllocTable::load_from_region(&dev, 0, 128).err();
-        assert!(matches!(err, Some(StorageError::NoReplicaVerified { replicas: 1 })));
+        assert!(matches!(err, Some(StorageError::RegionKindMismatch { expected: 12, actual: 13 })));
     }
 }

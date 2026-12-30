@@ -42,8 +42,8 @@ const FMT_FIRST_USABLE_BUCKET: u32 = 1;
 /// The first disk's journal (JOURNAL-DESIGN§1.1): buckets 1–4, right after the superblock's.
 // TODO(ENGINE4): the allocator places journal buckets as `Journal` buckets.
 const FMT_JOURNAL_BUCKETS: [u32; 4] = [1, 2, 3, 4];
-/// The journal disk's fixed index area, after the journal: the postings, forward-overflow,
-/// bucket-alloc and freespace areas and the legacy blob the engine places in it.
+/// The journal disk's fixed index area, after the journal: the forward-overflow and freespace
+/// areas and the legacy blob the engine places in it.
 // TODO(ENGINE4): allocated regions in place of the fixed area.
 pub const INDEX_AREA_OFFSET: u64 = (FMT_JOURNAL_BUCKETS.len() as u64 + 1) << FMT_BUCKET_SIZE_LOG2; // 5 MiB
 /// Length of [`INDEX_AREA_OFFSET`]'s area.

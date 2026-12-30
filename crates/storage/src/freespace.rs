@@ -301,9 +301,7 @@ mod tests {
             0,
             crate::alloc::BucketAllocEntry::new(1, crate::alloc::BucketKind::Free, 0, 0),
         );
-        let block_ref = crate::root_pointer::BlockRef::from_byte_offset(0, 0, 20, 1).unwrap();
-        let mut place = |_: &crate::region::RegionParams| Ok(crate::btree::PlacedNode { offset: 0, created_lsn: 1, block_ref });
-        alloc.write_to_tree(&dev, &mut place).unwrap();
+        alloc.write_to_tree(&dev, &mut crate::region::placer_at(0)).unwrap();
         let err = FreespaceLru::load_from_region(&dev, 0).err();
         assert!(matches!(err, Some(StorageError::RegionKindMismatch { expected: 13, actual: 12 })));
     }

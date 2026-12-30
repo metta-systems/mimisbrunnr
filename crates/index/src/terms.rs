@@ -19,8 +19,8 @@ use std::{
 use {
     bytemuck::{Pod, Zeroable},
     mimisbrunnr_storage::{
-        BlockDevice, BtreeKind, JournalPin, StorageError,
-        region::{FieldKind, Placer, Region, RegionKey, RegionParams},
+        BlockDevice, BtreeKind, JournalPin, NodePtr, StorageError,
+        region::{FieldKind, Placer, RefCheck, RegionKey, RegionParams},
     },
     mimisbrunnr_types::{
         KeyOptions, ObjectId, TagId, Value,
@@ -32,9 +32,9 @@ use {
 
 use crate::{
     error::IndexError,
-    live_tree::LiveTree,
+    live_tree::{LiveTree, TreeRegions},
     normalised_value::NormalisedValue,
-    postings::{PersistedPostings, PostingsArea, PostingsKey, containers_of},
+    postings::{PostingsKey, containers_of, tree_members},
 };
 
 /// The first `TermId` the counter hands out; tags keep their `TagId`s below it.
@@ -366,8 +366,9 @@ pub struct TermIndex {
     /// Relation terms interned since the last flush.
     relations: BTreeMap<u64, RelationTerm>,
     next_term_id: u64,
-    /// The postings tree as last written or read.
-    postings_tree: PersistedPostings,
+    /// The containers of tree-held postings; what changed is worked out from the changed
+    /// dictionary entries at each flush.
+    postings_tree: LiveTree<PostingsKey>,
     /// Dictionary entries changed since the last flush; a changed entry's
     /// term also has its tree-held postings rewritten.
     dictionary_tree: LiveTree<DictKey>,
@@ -399,7 +400,7 @@ impl TermIndex {
             table: BTreeMap::new(),
             relations: BTreeMap::new(),
             next_term_id: FIRST_ALLOCATED_TERM_ID,
-            postings_tree: PersistedPostings::default(),
+            postings_tree: LiveTree::default(),
             dictionary_tree: LiveTree::default(),
             table_tree: LiveTree::default(),
             hierarchies: BTreeMap::new(),
@@ -447,14 +448,29 @@ impl TermIndex {
         [self.dictionary_tree.pin(), self.table_tree.pin()]
     }
 
-    /// Blocks the dictionary and term table regions hold so far.
+    /// Blocks the dictionary, term table and postings regions hold so far.
     pub fn region_blocks(&self) -> u64 {
-        self.dictionary_tree.region_blocks() + self.table_tree.region_blocks()
+        self.dictionary_tree.region_blocks() + self.table_tree.region_blocks() + self.postings_tree.region_blocks()
     }
 
-    /// Runs in the dictionary's region, once read or written.
+    /// Where the postings tree lies, once read or written.
+    pub fn postings_regions(&self) -> Option<TreeRegions> {
+        self.postings_tree.regions()
+    }
+
+    /// Where the dictionary lies, once read or written.
+    pub fn dictionary_regions(&self) -> Option<TreeRegions> {
+        self.dictionary_tree.regions()
+    }
+
+    /// Where the term table lies, once read or written.
+    pub fn table_regions(&self) -> Option<TreeRegions> {
+        self.table_tree.regions()
+    }
+
+    /// Runs in the dictionary's leaves, once read or written.
     pub fn dictionary_run_count(&self) -> Option<usize> {
-        self.dictionary_tree.region().map(Region::run_count)
+        self.dictionary_tree.run_count()
     }
 
     /// The next `TermId` interning will hand out.
@@ -1031,7 +1047,7 @@ impl TermIndex {
     /// The members the postings tree holds for `dict_key`, checked against its
     /// cardinality, and the windows holding them.
     fn read_tree_held(&self, dict_key: &DictKey) -> Result<(RoaringTreemap, Vec<u64>), IndexError> {
-        let (objects, highs) = self.postings_tree.read(dict_key.term_id)?;
+        let (objects, highs) = tree_members(&self.postings_tree, dict_key.term_id)?;
         let cardinality = self.entry(dict_key)?.map_or(0, |postings| postings.cardinality);
         if objects.len() != cardinality {
             return Err(IndexError::CorruptDictEntry("cardinality disagrees with postings"));
@@ -1259,24 +1275,32 @@ impl TermIndex {
 
     // ---------- Persistence ----------
 
-    /// Append the dictionary entries and term records changed since the last flush as one run
-    /// each to their trees' regions, moving to fresh ones `place` allocates when needed, and
-    /// the changed terms' containers to the postings tree in `postings`. The term table
-    /// carries the counter. Returns the postings entries written. Afterwards the index holds
-    /// nothing the trees do.
-    pub fn flush_to_regions(
-        &mut self,
-        device: &Arc<dyn BlockDevice>,
-        place: &mut Placer<'_>,
-        postings: PostingsArea,
-    ) -> Result<usize, IndexError> {
+    /// Record the changed terms' containers, then the dictionary entries and term records
+    /// changed since the last flush in their trees, leaves without room moving to regions
+    /// `place` allocates (LiveTree). The term table carries the counter. Returns the postings
+    /// entries written. Afterwards the index holds nothing the trees do.
+    pub fn flush_to_regions(&mut self, device: &Arc<dyn BlockDevice>, place: &mut Placer<'_>) -> Result<usize, IndexError> {
         let mut changes = BTreeMap::new();
         for dict_key in self.dictionary_tree.dirty() {
             if let Some(term_postings) = self.dictionary.get(dict_key) {
                 changes.extend(term_postings.tree_changes(dict_key.term_id));
             }
         }
-        let postings_written = self.postings_tree.flush(device, postings, changes)?;
+        for key in changes.keys() {
+            self.postings_tree.touch(*key);
+        }
+        self.postings_tree.note(self.dictionary_tree.pin().lsn_max);
+        let container = |key: &PostingsKey| Ok::<_, IndexError>(changes.get(key).cloned().flatten());
+        let postings_written = self.postings_tree.flush(device, place, region_params(BtreeKind::Postings), container, |tree| {
+            let mut all: BTreeMap<PostingsKey, Vec<u8>> = tree.read_all()?.into_iter().map(|(key, image)| (key, image.to_vec())).collect();
+            for (key, image) in &changes {
+                match image {
+                    Some(image) => all.insert(*key, image.clone()),
+                    None => all.remove(key),
+                };
+            }
+            Ok(all.into_iter().collect())
+        })?;
 
         let dictionary = &self.dictionary;
         let current = |dict_key: &DictKey| -> Result<Option<Vec<u8>>, IndexError> {
@@ -1317,38 +1341,43 @@ impl TermIndex {
         Ok(postings_written)
     }
 
-    /// Open what [`Self::flush_to_regions`] wrote on `device`, through which its entries
-    /// are read, and restore the counter: the higher of `next_term_id` (the committed
-    /// root's) and the one the table was last flushed with. Never-written regions are
-    /// empty. Only the term table's keys from the counter up are read, which must be none.
-    pub fn load_from_regions(
+    /// Open the trees whose roots `dictionary`, `table` and `postings` name on `device` (`None`
+    /// a tree never written), their pointers passing `check`, as the root committed at
+    /// `committed_lsn` left them, through which their entries are read,
+    /// and restore the counter: the higher of `next_term_id` (the committed root's) and the
+    /// one the table was last flushed with. Only the term table's keys from the counter up
+    /// are read, which must be none.
+    pub fn load_from_trees(
         device: &Arc<dyn BlockDevice>,
-        dictionary_offset: u64,
-        table_offset: u64,
-        postings: PostingsArea,
+        check: &RefCheck<'_>,
+        dictionary: Option<&NodePtr>,
+        table: Option<&NodePtr>,
+        postings: Option<&NodePtr>,
         next_term_id: u64,
+        committed_lsn: u64,
     ) -> Result<Self, IndexError> {
         let mut index = Self::new();
         index.set_next_term_id(next_term_id);
-        if region_is_blank(device, dictionary_offset)? {
-            return Ok(index);
+        if let Some(root) = table {
+            index.table_tree = LiveTree::open(device, check, root, BtreeKind::TermTable, committed_lsn)?;
         }
-        let table = Region::open(device, table_offset, BtreeKind::TermTable)?;
-        if let Some((_, bytes)) = table.range::<_, u64>(device, &TERM_COUNTER_KEY, &TERM_COUNTER_KEY)?.first() {
+        if let Some(bytes) = index.table_tree.read(&TERM_COUNTER_KEY)? {
             let bytes = bytes.as_bytes();
             let flushed: [u8; 8] = bytes.try_into().map_err(|_| IndexError::BufferTooSmall { need: 8, have: bytes.len() })?;
             index.next_term_id = index.next_term_id.max(u64::from_le_bytes(flushed));
         }
-        if let Some((term_id, _)) = table.range::<_, u64>(device, &index.next_term_id, &(TERM_COUNTER_KEY - 1))?.first() {
+        if let Some((term_id, _)) = index.table_tree.read_range(&index.next_term_id, &(TERM_COUNTER_KEY - 1))?.first() {
             return Err(IndexError::TermIdAboveCounter { term_id: *term_id, next_term_id: index.next_term_id });
         }
-        // A term's containers are read when its members are, and checked against its
-        // cardinality then. TODO(RECONCILE9): dictionary entries of no term, containers of
-        // no tree-held term, nodes whose parent is not an earlier node.
-        index.postings_tree = PersistedPostings::load(device, postings)?;
-        let dictionary = Region::open(device, dictionary_offset, BtreeKind::TermDictionary)?;
-        index.table_tree = LiveTree::opened(table, Arc::clone(device));
-        index.dictionary_tree = LiveTree::opened(dictionary, Arc::clone(device));
+        if let Some(root) = postings {
+            // A term's containers are read when its members are, and checked against its
+            // cardinality then. TODO(RECONCILE9): dictionary entries of no term, containers of
+            // no tree-held term, nodes whose parent is not an earlier node.
+            index.postings_tree = LiveTree::open(device, check, root, BtreeKind::Postings, committed_lsn)?;
+        }
+        if let Some(root) = dictionary {
+            index.dictionary_tree = LiveTree::open(device, check, root, BtreeKind::TermDictionary, committed_lsn)?;
+        }
         Ok(index)
     }
 }
@@ -1359,12 +1388,6 @@ fn union(postings: Vec<Cow<'_, RoaringTreemap>>) -> RoaringTreemap {
 
 fn region_params(kind: BtreeKind) -> RegionParams {
     RegionParams { kind, level: 0, region_size_log2: 18, node_seq: 0, created_lsn: 0 }
-}
-
-fn region_is_blank<D: BlockDevice + ?Sized>(device: &D, offset: u64) -> Result<bool, IndexError> {
-    let mut probe = [0u8; 8];
-    device.read_at(offset, &mut probe)?;
-    Ok(probe.iter().all(|&byte| byte == 0))
 }
 
 /// A term's `DictEntry`: its postings inline, or the `INLINE` flag clear
@@ -1481,13 +1504,16 @@ fn decode_term_record(bytes: &[u8]) -> Result<StoredTerm, IndexError> {
 
 #[cfg(test)]
 mod tests {
-    use mimisbrunnr_storage::FileBlockDevice;
+    use mimisbrunnr_storage::{
+        FileBlockDevice,
+        region::{Region, bare_check, bare_pointer},
+    };
     use tempfile::TempDir;
 
     use super::*;
 
     const KEY: TagId = TagId::new(7);
-    const TABLE_OFFSET: u64 = 256 * 1024;
+    const REGION_SIZE: u64 = 256 * 1024;
 
     fn object(local: u64) -> ObjectId {
         ObjectId::from_parts(0, local)
@@ -1723,14 +1749,14 @@ mod tests {
         index.add_tag_member(tag, object(5)).unwrap();
         assert!(in_tree(&index), "the fifth promotes");
         flush(&mut index, &device);
-        assert_eq!(index.postings_tree.read(u64::from(tag.raw())).unwrap().1.len(), 1);
+        assert_eq!(tree_members(&index.postings_tree, u64::from(tag.raw())).unwrap().1.len(), 1);
         index.remove_tag_member(tag, object(5)).unwrap();
         index.remove_tag_member(tag, object(4)).unwrap();
         assert!(in_tree(&index), "three stay in the tree");
         index.remove_tag_member(tag, object(3)).unwrap();
         assert!(!in_tree(&index), "two demote");
         flush(&mut index, &device);
-        assert!(index.postings_tree.read(u64::from(tag.raw())).unwrap().1.is_empty(), "the container is whited out");
+        assert!(tree_members(&index.postings_tree, u64::from(tag.raw())).unwrap().1.is_empty(), "the container is whited out");
         let back = load(&device, index.next_term_id()).unwrap();
         assert_eq!(back.tag_members(tag).unwrap().iter().collect::<Vec<_>>(), [1, 2]);
     }
@@ -1757,24 +1783,53 @@ mod tests {
         assert!(members.contains(ObjectId::from_parts(0, (3 << 16) | 1).to_u64()) && !members.contains(spread(7).to_u64()));
     }
 
-    fn area() -> PostingsArea {
-        PostingsArea {
-            addressing: mimisbrunnr_storage::DiskAddressing { disk_id: 0, bucket_size_log2: 20 },
-            root_offset: POSTINGS_ROOT,
-            leaf_area_offset: 1 << 20,
-            leaf_area_regions: 4,
+    #[test]
+    fn a_term_on_20000_scattered_objects_splits_the_postings_tree_and_one_more_rewrites_one_container() {
+        let dir = TempDir::new().unwrap();
+        let device: Arc<dyn BlockDevice> = Arc::new(FileBlockDevice::open(&dir.path().join("scattered.img"), 64 << 20).unwrap());
+        let mut place = mimisbrunnr_storage::region::sequential_placer(0);
+        let mut index = TermIndex::new();
+        let tag = TagId::new(9);
+        // Half of them from node 1 with local ids above 2³².
+        let scattered = |index: u64| {
+            let local = index.wrapping_mul(0x9E37_79B9) % (1 << 40);
+            ObjectId::from_u64(if index.is_multiple_of(2) { local } else { (1 << 48) | (1 << 32) | local })
+        };
+        for number in 0..20_000 {
+            index.add_tag_member(tag, scattered(number)).unwrap();
         }
+        let expected = index.tag_members(tag).unwrap();
+        assert_eq!(index.flush_to_regions(&device, &mut place).unwrap(), containers_of(&expected).len());
+        assert!(index.postings_regions().unwrap().nodes.len() > 2, "leaves under a root");
+        assert_eq!(index.tag_members(tag).unwrap(), expected);
+
+        let added = ObjectId::from_u64(1 << 40);
+        index.add_tag_member(tag, added).unwrap();
+        assert_eq!(index.flush_to_regions(&device, &mut place).unwrap(), 1);
+        index.remove_tag_member(tag, added).unwrap();
+        assert_eq!(index.flush_to_regions(&device, &mut place).unwrap(), 1, "a whiteout");
+        assert_eq!(index.flush_to_regions(&device, &mut place).unwrap(), 0);
+        let roots = [index.dictionary_regions(), index.table_regions(), index.postings_regions()].map(|tree| tree.unwrap().root);
+        let [dictionary, table, postings] = roots.each_ref().map(Some);
+        let back = TermIndex::load_from_trees(&device, &bare_check, dictionary, table, postings, 0, u64::MAX).unwrap();
+        assert_eq!(back.tag_members(tag).unwrap(), expected);
     }
 
-    const POSTINGS_ROOT: u64 = 512 * 1024;
-
-    /// Flush `index`; a first flush places the dictionary at 0 and the table at `TABLE_OFFSET`.
+    /// Flush `index`; a first flush places the trees it writes in the first regions.
     fn flush(index: &mut TermIndex, device: &Arc<dyn BlockDevice>) -> usize {
-        index.flush_to_regions(device, &mut mimisbrunnr_storage::region::sequential_placer(0), area()).unwrap()
+        index.flush_to_regions(device, &mut mimisbrunnr_storage::region::sequential_placer(0)).unwrap()
+    }
+
+    /// The one-region tree of `kind` among the first regions.
+    fn root_of(device: &Arc<dyn BlockDevice>, kind: BtreeKind) -> Option<NodePtr> {
+        let offset = (0..3).map(|slot| slot * REGION_SIZE).find(|offset| Region::open(device, *offset, kind).is_ok())?;
+        Some(bare_pointer(offset).unwrap())
     }
 
     fn load(device: &Arc<dyn BlockDevice>, next_term_id: u64) -> Result<TermIndex, IndexError> {
-        TermIndex::load_from_regions(device, 0, TABLE_OFFSET, area(), next_term_id)
+        let [dictionary, table, postings] =
+            [BtreeKind::TermDictionary, BtreeKind::TermTable, BtreeKind::Postings].map(|kind| root_of(device, kind));
+        TermIndex::load_from_trees(device, &bare_check, dictionary.as_ref(), table.as_ref(), postings.as_ref(), next_term_id, u64::MAX)
     }
 
     fn grammed(hierarchy_sep: Option<char>) -> TermIndex {
@@ -1986,10 +2041,10 @@ mod tests {
     }
 
     #[test]
-    fn blank_regions_load_empty_and_the_counter_never_drops_below_the_first_id() {
+    fn trees_never_written_load_empty_and_the_counter_never_drops_below_the_first_id() {
         let dir = TempDir::new().unwrap();
         let device = device(&dir);
-        let index = load(&device, 0).unwrap();
+        let index = TermIndex::load_from_trees(&device, &bare_check, None, None, None, 0, 0).unwrap();
         assert_eq!(index, TermIndex::new());
     }
 

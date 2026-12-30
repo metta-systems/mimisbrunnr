@@ -22,7 +22,9 @@ use crate::{
     checksum::checksum64,
     error::StorageError,
     pod::{view, view_slice},
+    node_ptr::NodePtr,
     preamble::{LAYOUT_VERSION, MAGIC_RUN_INDEX, Preamble, Structure},
+    root_pointer::BlockRef,
 };
 
 // ---------- Region envelope (BTREE-DESIGN§1.1) ----------
@@ -454,12 +456,47 @@ pub struct RegionParams {
     pub created_lsn: u64,
 }
 
-/// Where a tree's node moves when it needs a fresh region (ENGINE-DESIGN§1.2): given the new
-/// region's parameters, the byte offset of a freshly allocated region of that size on the
-/// device, and the journal LSN to record as its `created_lsn`. Allocated space is never
-/// zeroed: the new block 0's `node_seq` and `created_lsn` make its region tag differ from
-/// whatever runs the space held before.
-pub type Placer<'a> = dyn FnMut(&RegionParams) -> Result<(u64, u64), StorageError> + 'a;
+/// A fresh region a [`Placer`] allocated for one node.
+#[derive(Clone, Copy, Debug)]
+pub struct PlacedNode {
+    /// Byte offset of the region on the device the tree is written to.
+    pub offset: u64,
+    /// The journal LSN to record as the region's `created_lsn`.
+    pub created_lsn: u64,
+    /// The reference the node's parent, or its root slot, names it by.
+    pub block_ref: BlockRef,
+}
+
+/// Where a tree's new nodes go (ENGINE-DESIGN§1.2): a freshly allocated region of the size its
+/// parameters name, for a node at `level`. Allocated space is never zeroed: the new block 0's
+/// `node_seq` and `created_lsn` make its region tag differ from whatever runs the space held
+/// before.
+pub type Placer<'a> = dyn FnMut(&RegionParams) -> Result<PlacedNode, StorageError> + 'a;
+
+/// The bucket size of a bare device, whose buckets are all at generation 1 of disk 0.
+const BARE_BUCKET_SIZE_LOG2: u8 = 20;
+
+fn bare_node(offset: u64) -> Result<PlacedNode, StorageError> {
+    Ok(PlacedNode {
+        offset,
+        created_lsn: next_bare_lsn(),
+        block_ref: BlockRef::from_byte_offset(0, offset, BARE_BUCKET_SIZE_LOG2, 1)?,
+    })
+}
+
+/// Runs the dereference check on a copy a pointer names (ALLOCATION-DESIGN§1.3) and gives its
+/// disk's `bucket_size_log2`.
+pub type RefCheck<'a> = dyn Fn(&BlockRef) -> Result<u8, StorageError> + 'a;
+
+/// The [`RefCheck`] of a bare device (see [`sequential_placer`]): every copy passes.
+pub fn bare_check(_: &BlockRef) -> Result<u8, StorageError> {
+    Ok(BARE_BUCKET_SIZE_LOG2)
+}
+
+/// The pointer to the node at byte `offset` of a bare device (see [`sequential_placer`]).
+pub fn bare_pointer(offset: u64) -> Result<NodePtr, StorageError> {
+    NodePtr::new(&[BlockRef::from_byte_offset(0, offset, BARE_BUCKET_SIZE_LOG2, 1)?])
+}
 
 /// A `created_lsn` no earlier placer in this process returned: tools and tests on a bare
 /// device have no journal, and a region placed over another must still differ in tag.
@@ -469,19 +506,19 @@ fn next_bare_lsn() -> u64 {
 }
 
 /// A placer handing out consecutive regions from `next`, each of the requested size: for
-/// tests and tools working on a bare device.
-pub fn sequential_placer(mut next: u64) -> impl FnMut(&RegionParams) -> Result<(u64, u64), StorageError> {
+/// tests and tools working on a bare device of 1 MiB buckets, all at generation 1 of disk 0.
+pub fn sequential_placer(mut next: u64) -> impl FnMut(&RegionParams) -> Result<PlacedNode, StorageError> {
     move |params: &RegionParams| {
         let offset = next;
         next += 1 << params.region_size_log2;
-        Ok((offset, next_bare_lsn()))
+        bare_node(offset)
     }
 }
 
 /// A placer putting every region at `offset`, over what it held: for tests and tools
-/// working on a bare device with one tree there.
-pub fn placer_at(offset: u64) -> impl FnMut(&RegionParams) -> Result<(u64, u64), StorageError> {
-    move |_: &RegionParams| Ok((offset, next_bare_lsn()))
+/// working on a bare device (see [`sequential_placer`]) with one one-node tree there.
+pub fn placer_at(offset: u64) -> impl FnMut(&RegionParams) -> Result<PlacedNode, StorageError> {
+    move |_: &RegionParams| bare_node(offset)
 }
 
 /// An entry block being packed: its entries' indices in the run.
@@ -699,6 +736,8 @@ pub struct Region {
     kind_header: Vec<u8>,
     runs: Vec<RunIndex>,
     next_block: u32,
+    /// Whether [`Self::drop_runs_after`] left runs out.
+    dropped_runs: bool,
 }
 
 /// Read `count` blocks from `first_block` of the region at `offset` into an
@@ -819,6 +858,7 @@ impl Region {
             kind_header: kind_header.to_vec(),
             runs: Vec::new(),
             next_block: 1,
+            dropped_runs: false,
         })
     }
 
@@ -856,6 +896,7 @@ impl Region {
             kind_header,
             runs: Vec::new(),
             next_block: 1,
+            dropped_runs: false,
         };
         let total_blocks = region.total_blocks();
         while region.next_block < total_blocks {
@@ -973,14 +1014,43 @@ impl Region {
         self.runs.len() > 4 || self.next_block * 4 > self.total_blocks() * 3
     }
 
-    /// The newest journal LSN merged into any of the region's runs; 0 when it has none.
+    /// The parameters of the region this node moves to: the same, with the next `node_seq`.
+    pub(crate) fn successor_params(&self) -> Result<RegionParams, StorageError> {
+        Ok(RegionParams {
+            kind: BtreeKind::from_u16(self.header.pre.kind)?,
+            level: self.header.level,
+            region_size_log2: self.header.region_size_log2,
+            node_seq: self.header.node_seq + 1,
+            created_lsn: 0,
+        })
+    }
+
+    /// Read the region as the root committed at `lsn` left it: without its first run newer than
+    /// that and every run after it (BTREE-DESIGN§1.2). They stay on the device, where a run
+    /// written over the first could make the rest readable again, so the region takes no more
+    /// runs: its appends fail with [`StorageError::RegionFull`].
+    pub fn drop_runs_after(&mut self, lsn: u64) {
+        if let Some(first) = self.runs.iter().position(|run| run.header.journal_seq > lsn) {
+            self.runs.truncate(first);
+            self.dropped_runs = true;
+        }
+    }
+
+    /// Whether runs newer than the committed root were left out: the node must move to a fresh
+    /// region before the next root is committed.
+    pub fn has_dropped_runs(&self) -> bool {
+        self.dropped_runs
+    }
+
+    /// The highest `journal_seq` of the region's runs; 0 when it has none.
     pub fn journal_seq(&self) -> u64 {
         self.runs.iter().map(|run| run.header.journal_seq).max().unwrap_or(0)
     }
 
     /// Append one run holding `entries` — ascending, distinct keys — after the
     /// last written block. Data blocks are written before the index block, so
-    /// a torn append leaves no valid index. [`StorageError::RunTooLarge`] when
+    /// a torn append leaves no valid index. No entry was journaled after `journal_seq`, by which
+    /// a mount tells the run from the committed root's. [`StorageError::RunTooLarge`] when
     /// one index block cannot describe the run, [`StorageError::RegionFull`]
     /// when the region has no room for it.
     pub fn append_run<D: BlockDevice, K: RegionKey>(
@@ -1002,7 +1072,7 @@ impl Region {
         // fit no split of them either, while a run the index block cannot
         // describe may still fit as several runs.
         let run_blocks = 1 + block_count as u64;
-        if self.next_block as u64 + run_blocks > self.total_blocks() as u64 {
+        if self.dropped_runs || self.next_block as u64 + run_blocks > self.total_blocks() as u64 {
             return Err(StorageError::RegionFull {
                 used: self.next_block as u64 * BLOCK_SIZE as u64,
                 size: self.total_blocks() as u64 * BLOCK_SIZE as u64,
@@ -1194,14 +1264,6 @@ impl Region {
             }
         }
         Ok(smallest)
-    }
-
-    /// The live entry with the largest key not above `key`.
-    pub fn floor<D: BlockDevice, K: RegionKey>(&self, device: &D, key: &K) -> Result<Option<(K, Value)>, StorageError> {
-        // shortcut: merges every entry of the region; a per-run fence search
-        // reading one block per run needs whiteout handling across runs.
-        // Inner nodes, the only callers, are a small share of a tree.
-        Ok(self.entries::<D, K>(device)?.into_iter().take_while(|(candidate, _)| candidate <= key).last())
     }
 
     /// Every live entry, newest run winning, whiteouts dropped, in key order.

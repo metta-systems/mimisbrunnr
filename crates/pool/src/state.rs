@@ -196,10 +196,10 @@ impl PoolState {
             return Ok(false);
         }
         let mut params = RegionParams { kind: BtreeKind::PoolState, level: 0, region_size_log2: 18, node_seq: 0, created_lsn: 0 };
-        let (offset, created_lsn) = place(&params)?;
-        params.created_lsn = created_lsn;
-        Region::create(device, offset, params, &[])?.append_entries(device, 0, &entry)?;
-        self.persisted = Some((offset, image));
+        let placed = place(&params)?;
+        params.created_lsn = placed.created_lsn;
+        Region::create(device, placed.offset, params, &[])?.append_entries(device, 0, &entry)?;
+        self.persisted = Some((placed.offset, image));
         Ok(true)
     }
 

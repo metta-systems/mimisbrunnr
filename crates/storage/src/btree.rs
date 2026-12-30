@@ -11,7 +11,7 @@ use crate::{
     error::StorageError,
     journal_pin::JournalPin,
     node_ptr::{NODE_PTR_COPY_SIZE, NodePtr},
-    region::{Region, RegionKey, RegionParams, RunEntry, Value, entries_blocks},
+    region::{PlacedNode, Placer, Region, RegionKey, RegionParams, RunEntry, Value, entries_blocks},
     root_pointer::BlockRef,
 };
 
@@ -105,7 +105,7 @@ impl<K: RegionKey + Clone> LoadedNode<K> {
     /// nodes in key order, each one level, kind and size as this one with the next `node_seq`;
     /// the node itself is left as it was, its region freed by the owner once a checkpoint
     /// commits a root that no longer reaches it.
-    pub fn compact<D: BlockDevice>(&self, device: &D, place: &mut NodePlacer<'_>) -> Result<Vec<WrittenNode<K>>, StorageError> {
+    pub fn compact<D: BlockDevice>(&self, device: &D, place: &mut Placer<'_>) -> Result<Vec<WrittenNode<K>>, StorageError> {
         let mut merged: BTreeMap<K, Vec<u8>> =
             self.region.entries::<D, K>(device)?.into_iter().map(|(key, value)| (key, value.to_vec())).collect();
         for (key, pending) in &self.pending {
@@ -115,34 +115,12 @@ impl<K: RegionKey + Clone> LoadedNode<K> {
             };
         }
         let entries: Vec<(K, RunEntry<'_>)> = merged.iter().map(|(key, value)| (key.clone(), RunEntry::Value(value))).collect();
-        let header = self.region.header();
-        let params = RegionParams {
-            kind: BtreeKind::from_u16(header.pre.kind)?,
-            level: header.level,
-            region_size_log2: header.region_size_log2,
-            node_seq: header.node_seq + 1,
-            created_lsn: 0,
-        };
-        let fill = if header.level == 0 { LeafFill::Half } else { LeafFill::Full };
+        let params = self.region.successor_params()?;
+        let fill = if params.level == 0 { LeafFill::Half } else { LeafFill::Full };
         let journal_seq = self.region.journal_seq().max(self.pin.lsn_max);
         write_levels(device, params, fill, journal_seq, &entries, false, place)
     }
 }
-
-/// A fresh region a [`NodePlacer`] allocated for one node.
-#[derive(Clone, Copy, Debug)]
-pub struct PlacedNode {
-    /// Byte offset of the region on the device the tree is written to.
-    pub offset: u64,
-    /// The journal LSN to record as the region's `created_lsn`.
-    pub created_lsn: u64,
-    /// The reference the node's parent, or its root slot, names it by.
-    pub block_ref: BlockRef,
-}
-
-/// Where a tree's new nodes go: a freshly allocated region of the size `params` names, for a
-/// node at `params.level`.
-pub type NodePlacer<'a> = dyn FnMut(&RegionParams) -> Result<PlacedNode, StorageError> + 'a;
 
 /// How full a write packs leaves (BTREE-DESIGN§1.2, BTREE-DESIGN§1.4); inner nodes are always
 /// packed full.
@@ -165,6 +143,8 @@ pub struct WrittenNode<K> {
     pub pointer: NodePtr,
     /// Its region, as written.
     pub region: Region,
+    /// How many entries it holds: an inner node's children.
+    pub entry_count: usize,
 }
 
 /// Write a tree whole (BTREE-DESIGN§1.2): `entries` (ascending, distinct keys) in full leaves
@@ -177,7 +157,7 @@ pub fn write_tree<D: BlockDevice, K: RegionKey + Clone>(
     device: &D,
     params: RegionParams,
     entries: &[(K, RunEntry<'_>)],
-    place: &mut NodePlacer<'_>,
+    place: &mut Placer<'_>,
 ) -> Result<WrittenNode<K>, StorageError> {
     let mut top = write_levels(device, params, LeafFill::Full, 0, entries, true, place)?;
     top.pop().ok_or(StorageError::RegionCorrupt("a tree write yields one root"))
@@ -186,62 +166,6 @@ pub fn write_tree<D: BlockDevice, K: RegionKey + Clone>(
 /// The nodes [`write_tree`] writes for `entries` in regions of `2^region_size_log2` bytes.
 pub fn tree_node_count<K: RegionKey + Clone>(region_size_log2: u8, entries: &[(K, RunEntry<'_>)]) -> Result<usize, StorageError> {
     Ok(plan_levels(region_size_log2, LeafFill::Full, entries, true)?.iter().map(Vec::len).sum())
-}
-
-/// Copy the path above a child that moved (BTREE-DESIGN§1.4). `path` holds the inner nodes
-/// from the root down to the child's parent, each with the separator it holds the next node
-/// down under, the last one the moved child's; `children` replaced the child, in key order.
-/// From the parent up, each node is written whole into fresh regions from `place`, the entry
-/// it held the node below under replaced by the new nodes' entries, and split into full nodes
-/// when they do not fit; a root that splits, or a moved root that split, gains an inner node
-/// above it. An empty child is dropped from its parent. Returns the new root; the path's old
-/// regions and the moved child's are the caller's to free once a checkpoint commits it.
-pub fn rewrite_path<D: BlockDevice, K: RegionKey + Clone>(
-    device: &D,
-    path: &[(Region, K)],
-    children: Vec<WrittenNode<K>>,
-    place: &mut NodePlacer<'_>,
-) -> Result<WrittenNode<K>, StorageError> {
-    let mut replacement = children;
-    if path.is_empty() && replacement.len() == 1 {
-        return replacement.pop().ok_or(StorageError::RegionCorrupt("a tree write yields one root"));
-    }
-    let child_entries = |nodes: &[WrittenNode<K>]| -> Vec<(K, Vec<u8>)> {
-        nodes.iter().filter_map(|node| node.first_key.clone().map(|key| (key, node.pointer.to_bytes()))).collect()
-    };
-    if path.is_empty() {
-        let first = replacement.first().ok_or(StorageError::RegionCorrupt("a moved node yields at least one node"))?;
-        let header = first.region.header();
-        let params = RegionParams {
-            kind: BtreeKind::from_u16(header.pre.kind)?,
-            level: header.level + 1,
-            region_size_log2: header.region_size_log2,
-            node_seq: 0,
-            created_lsn: 0,
-        };
-        let entries = child_entries(&replacement);
-        let run: Vec<(K, RunEntry<'_>)> = entries.iter().map(|(key, value)| (key.clone(), RunEntry::Value(value))).collect();
-        replacement = write_levels(device, params, LeafFill::Full, 0, &run, true, place)?;
-    }
-    for (depth, (node, separator)) in path.iter().enumerate().rev() {
-        let mut entries: BTreeMap<K, Vec<u8>> =
-            node.entries::<D, K>(device)?.into_iter().map(|(key, value)| (key, value.to_vec())).collect();
-        if entries.remove(separator).is_none() {
-            return Err(StorageError::RegionCorrupt("no child under the separator on the path"));
-        }
-        entries.extend(child_entries(&replacement));
-        let header = node.header();
-        let params = RegionParams {
-            kind: BtreeKind::from_u16(header.pre.kind)?,
-            level: header.level,
-            region_size_log2: header.region_size_log2,
-            node_seq: header.node_seq + 1,
-            created_lsn: 0,
-        };
-        let run: Vec<(K, RunEntry<'_>)> = entries.iter().map(|(key, value)| (key.clone(), RunEntry::Value(value))).collect();
-        replacement = write_levels(device, params, LeafFill::Full, 0, &run, depth == 0, place)?;
-    }
-    replacement.pop().ok_or(StorageError::RegionCorrupt("a tree write yields one root"))
 }
 
 /// Blocks after block 0 a node packed per `fill` may use in a region of `2^region_size_log2`
@@ -254,14 +178,19 @@ fn node_capacity(region_size_log2: u8, fill: LeafFill) -> u64 {
     }
 }
 
-/// `entries` cut into the fewest consecutive nodes whose runs use at most `capacity` blocks
-/// each, as index ranges; with `spread`, the same number of nodes of even entry counts when
-/// those fit. No entries make one empty node; an entry no node holds is
-/// [`StorageError::RegionFull`].
-fn pack<K: RegionKey>(entries: &[(K, RunEntry<'_>)], capacity: u64, spread: bool) -> Result<Vec<Range<usize>>, StorageError> {
+/// `entries` cut into the fewest consecutive nodes packed per `fill`, as index ranges; for
+/// [`LeafFill::Half`] the same number of nodes of even entry counts when those fit. An entry
+/// too large for half a region takes a node alone. No entries make one empty node; an entry no
+/// region holds is [`StorageError::RegionFull`].
+fn pack<K: RegionKey>(
+    region_size_log2: u8,
+    fill: LeafFill,
+    entries: &[(K, RunEntry<'_>)],
+) -> Result<Vec<Range<usize>>, StorageError> {
     if entries.is_empty() {
         return Ok(vec![Range { start: 0, end: 0 }]);
     }
+    let capacity = node_capacity(region_size_log2, fill);
     let fits = |range: Range<usize>| -> Result<bool, StorageError> { Ok(entries_blocks(&entries[range])? <= capacity) };
     let mut nodes = Vec::new();
     let mut start = 0;
@@ -288,15 +217,16 @@ fn pack<K: RegionKey>(entries: &[(K, RunEntry<'_>)], capacity: u64, spread: bool
             }
         }
         if fitting == 0 {
-            return Err(StorageError::RegionFull {
-                used: entries_blocks(&entries[start..=start])? * BLOCK_SIZE as u64,
-                size: capacity * BLOCK_SIZE as u64,
-            });
+            let (used, full) = (entries_blocks(&entries[start..=start])?, node_capacity(region_size_log2, LeafFill::Full));
+            if used > full {
+                return Err(StorageError::RegionFull { used: used * BLOCK_SIZE as u64, size: full * BLOCK_SIZE as u64 });
+            }
+            fitting = 1;
         }
         nodes.push(start..start + fitting);
         start += fitting;
     }
-    if spread && nodes.len() > 1 {
+    if fill == LeafFill::Half && nodes.len() > 1 {
         let count = nodes.len();
         let even: Vec<Range<usize>> =
             (0..count).map(|index| index * entries.len() / count..(index + 1) * entries.len() / count).collect();
@@ -324,12 +254,12 @@ fn plan_levels<K: RegionKey + Clone>(
     entries: &[(K, RunEntry<'_>)],
     to_root: bool,
 ) -> Result<Vec<Vec<Range<usize>>>, StorageError> {
-    let mut levels = vec![pack(entries, node_capacity(region_size_log2, fill), fill == LeafFill::Half)?];
+    let mut levels = vec![pack(region_size_log2, fill, entries)?];
     let mut first_keys: Vec<K> = levels[0].iter().filter_map(|range| entries.get(range.start).map(|(key, _)| key.clone())).collect();
     let placeholder = [0u8; NODE_PTR_COPY_SIZE];
     while to_root && first_keys.len() > 1 {
         let inner: Vec<(K, RunEntry<'_>)> = first_keys.iter().map(|key| (key.clone(), RunEntry::Value(&placeholder))).collect();
-        let nodes = pack(&inner, node_capacity(region_size_log2, LeafFill::Full), false)?;
+        let nodes = pack(region_size_log2, LeafFill::Full, &inner)?;
         first_keys = nodes.iter().map(|range| first_keys[range.start].clone()).collect();
         levels.push(nodes);
     }
@@ -340,14 +270,14 @@ fn plan_levels<K: RegionKey + Clone>(
 /// inner levels above them (see [`plan_levels`]), each node in a fresh region from `place`,
 /// its runs at `journal_seq`. Every node is placed before any is written: the top level first,
 /// then each level below, left to right. Returns the top level's nodes in key order.
-fn write_levels<D: BlockDevice, K: RegionKey + Clone>(
+pub(crate) fn write_levels<D: BlockDevice, K: RegionKey + Clone>(
     device: &D,
     params: RegionParams,
     fill: LeafFill,
     journal_seq: u64,
     entries: &[(K, RunEntry<'_>)],
     to_root: bool,
-    place: &mut NodePlacer<'_>,
+    place: &mut Placer<'_>,
 ) -> Result<Vec<WrittenNode<K>>, StorageError> {
     let levels = plan_levels(params.region_size_log2, fill, entries, to_root)?;
     let level_params = |height: usize| RegionParams { level: params.level + height as u8, ..params };
@@ -361,7 +291,12 @@ fn write_levels<D: BlockDevice, K: RegionKey + Clone>(
         let params = RegionParams { created_lsn: placed.created_lsn, ..level_params(height) };
         let mut region = Region::create(device, placed.offset, params, &[])?;
         region.append_entries(device, if height == 0 { journal_seq } else { 0 }, run)?;
-        Ok(WrittenNode { first_key: run.first().map(|(key, _)| key.clone()), pointer: NodePtr::new(&[placed.block_ref])?, region })
+        Ok(WrittenNode {
+            first_key: run.first().map(|(key, _)| key.clone()),
+            pointer: NodePtr::new(&[placed.block_ref])?,
+            region,
+            entry_count: run.len(),
+        })
     };
     let mut written: Vec<WrittenNode<K>> = levels[0]
         .iter()
@@ -386,9 +321,10 @@ fn write_levels<D: BlockDevice, K: RegionKey + Clone>(
 /// device and `bucket_size_log2`, after the dereference check
 /// (ALLOCATION-DESIGN§1.3); `replicas` is `R` of every `NodePtr` in the tree.
 ///
-/// Fails with [`StorageError::RegionCorrupt`] when a child's first key is
-/// below its separator or its level is not one below its parent's, and with
-/// `resolve`'s [`StorageError::StaleBlockRef`] when no copy of a node passes it.
+/// Fails with [`StorageError::RegionCorrupt`] when the first key of a child
+/// other than a node's first is below its separator or a child's level is not
+/// one below its parent's, and with `resolve`'s
+/// [`StorageError::StaleBlockRef`] when no copy of a node passes it.
 pub fn tree_lookup<'device, D: BlockDevice + 'device, K: RegionKey>(
     resolve: impl Fn(&BlockRef) -> Result<(&'device D, u8), StorageError>,
     root: &NodePtr,
@@ -402,21 +338,56 @@ pub fn tree_lookup<'device, D: BlockDevice + 'device, K: RegionKey>(
         if level == 0 {
             return node.lookup(device, key);
         }
-        // Every key of a child is at least its separator, so a key below the
-        // first separator is in no child.
-        let Some((separator, pointer)) = node.floor(device, key)? else {
-            return Ok(None);
-        };
-        let child_pointer = NodePtr::decode(&pointer, replicas)?;
-        let (child_device, child) = open_node(&resolve, &child_pointer, kind)?;
-        if child.header().level + 1 != level {
-            return Err(StorageError::RegionCorrupt("child level is not one below its parent's"));
-        }
-        if child.first_key::<K>()?.is_some_and(|first| first < separator) {
-            return Err(StorageError::RegionCorrupt("child's first key is below its separator"));
-        }
-        (device, node) = (child_device, child);
+        // shortcut: reads every entry of the inner node; a fence search would read one block.
+        let children = child_pointers::<D, K>(device, &node, replicas)?;
+        let index = child_index(children.iter().map(|(separator, _)| separator), key);
+        let (separator, pointer) = &children[index];
+        (device, node) = open_child(&resolve, pointer, kind, level, (index > 0).then_some(separator))?;
     }
+}
+
+/// The child a key descends into (BTREE-DESIGN§1.2), given the children's separators: the last
+/// one whose separator is not above `key`, or the first.
+pub(crate) fn child_index<'keys, K: Ord + 'keys>(separators: impl Iterator<Item = &'keys K>, key: &K) -> usize {
+    separators.take_while(|separator| *separator <= key).count().saturating_sub(1)
+}
+
+/// An inner node's children in key order: each separator and pointer. There is at least one.
+pub(crate) fn child_pointers<D: BlockDevice, K: RegionKey>(
+    device: &D,
+    node: &Region,
+    replicas: usize,
+) -> Result<Vec<(K, NodePtr)>, StorageError> {
+    let children = node
+        .entries::<D, K>(device)?
+        .into_iter()
+        .map(|(separator, pointer)| Ok((separator, NodePtr::decode(&pointer, replicas)?)))
+        .collect::<Result<Vec<_>, StorageError>>()?;
+    if children.is_empty() {
+        return Err(StorageError::RegionCorrupt("an inner node has no children"));
+    }
+    Ok(children)
+}
+
+/// Open the child `pointer` names in an inner node at `parent_level`. `separator` is the lower
+/// bound of its keys; a node's first child has none.
+pub(crate) fn open_child<'device, D: BlockDevice + 'device, K: RegionKey>(
+    resolve: &impl Fn(&BlockRef) -> Result<(&'device D, u8), StorageError>,
+    pointer: &NodePtr,
+    kind: BtreeKind,
+    parent_level: u8,
+    separator: Option<&K>,
+) -> Result<(&'device D, Region), StorageError> {
+    let (device, child) = open_node(resolve, pointer, kind)?;
+    if child.header().level + 1 != parent_level {
+        return Err(StorageError::RegionCorrupt("child level is not one below its parent's"));
+    }
+    if let Some(separator) = separator
+        && child.first_key::<K>()?.is_some_and(|first| first < *separator)
+    {
+        return Err(StorageError::RegionCorrupt("child's first key is below its separator"));
+    }
+    Ok((device, child))
 }
 
 /// Every live entry of the tree whose root node `root` names, in key order, read leaf by leaf
@@ -446,41 +417,32 @@ fn collect_entries<'device, D: BlockDevice + 'device, K: RegionKey>(
         out.extend(node.entries::<D, K>(device)?);
         return Ok(());
     }
-    for (separator, pointer) in node.entries::<D, K>(device)? {
-        let (child_device, child) = open_node(resolve, &NodePtr::decode(&pointer, replicas)?, kind)?;
-        if child.header().level + 1 != level {
-            return Err(StorageError::RegionCorrupt("child level is not one below its parent's"));
-        }
-        if child.first_key::<K>()?.is_some_and(|first| first < separator) {
-            return Err(StorageError::RegionCorrupt("child's first key is below its separator"));
-        }
+    for (index, (separator, pointer)) in child_pointers::<D, K>(device, node, replicas)?.iter().enumerate() {
+        let (child_device, child) = open_child(resolve, pointer, kind, level, (index > 0).then_some(separator))?;
         collect_entries(resolve, child_device, &child, kind, replicas, out)?;
     }
     Ok(())
 }
 
-/// Open the first copy of `pointer` that resolves and whose region loads; when none does and a
-/// copy failed the dereference check, that is the error.
-fn open_node<'device, D: BlockDevice + 'device>(
+/// Open the first copy of `pointer` that resolves and whose region loads. When none does, the
+/// error is the only copy's own, a copy's failed dereference check, or that no copy loaded.
+pub(crate) fn open_node<'device, D: BlockDevice + 'device>(
     resolve: &impl Fn(&BlockRef) -> Result<(&'device D, u8), StorageError>,
     pointer: &NodePtr,
     kind: BtreeKind,
 ) -> Result<(&'device D, Region), StorageError> {
-    let mut stale = None;
+    let mut reported = StorageError::NoReplicaVerified { replicas: pointer.replicas() };
     for copy in pointer.copies() {
-        let (device, bucket_size_log2) = match resolve(copy) {
-            Ok(resolved) => resolved,
-            Err(error @ StorageError::StaleBlockRef { .. }) => {
-                stale = Some(error);
-                continue;
-            }
-            Err(_) => continue,
-        };
-        if let Ok(region) = Region::open(device, copy.byte_offset(bucket_size_log2), kind) {
-            return Ok((device, region));
+        let opened = resolve(copy).and_then(|(device, bucket_size_log2)| {
+            Ok((device, Region::open(device, copy.byte_offset(bucket_size_log2), kind)?))
+        });
+        match opened {
+            Ok(opened) => return Ok(opened),
+            Err(error) if pointer.replicas() == 1 || matches!(error, StorageError::StaleBlockRef { .. }) => reported = error,
+            Err(_) => {}
         }
     }
-    Err(stale.unwrap_or(StorageError::NoReplicaVerified { replicas: pointer.replicas() }))
+    Err(reported)
 }
 
 #[cfg(test)]
@@ -680,7 +642,12 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let mut builder = TreeBuilder::new(&dir, BtreeKind::ChunkIndex);
         let leaf = builder.node(0, &[(ChunkHash([1, 0, 0, 0]), vec![1]), (ChunkHash([5, 0, 0, 0]), vec![5])]);
+        // As a first child the same leaf is sound, and holds the key below its separator.
         let root = builder.node(1, &[(ChunkHash([3, 0, 0, 0]), leaf.to_bytes())]);
+        assert_eq!(builder.lookup(&root, &ChunkHash([1, 0, 0, 0])).unwrap().unwrap().as_bytes(), [1]);
+
+        let first = builder.node(0, &[(ChunkHash([0, 0, 0, 0]), vec![0])]);
+        let root = builder.node(1, &[(ChunkHash([0, 0, 0, 0]), first.to_bytes()), (ChunkHash([3, 0, 0, 0]), leaf.to_bytes())]);
         assert!(matches!(
             builder.lookup(&root, &ChunkHash([5, 0, 0, 0])),
             Err(StorageError::RegionCorrupt("child's first key is below its separator"))
@@ -793,7 +760,7 @@ mod tests {
         builder.kind = BtreeKind::TermDictionary;
         assert!(matches!(
             builder.lookup(&root, &ChunkHash([1, 0, 0, 0])),
-            Err(StorageError::NoReplicaVerified { replicas: 1 })
+            Err(StorageError::RegionKindMismatch { .. })
         ));
     }
 
@@ -894,14 +861,12 @@ mod tests {
     }
 
     #[test]
-    fn a_node_past_half_its_region_splits_into_even_leaves_at_most_half_full_under_a_new_root() {
+    fn a_node_past_half_its_region_splits_into_even_leaves_at_most_half_full() {
         let dir = TempDir::new().unwrap();
         let device = big_device(&dir);
-        let keys = 0..19 * 46;
-        let node = leaf_of(&device, 0, keys.clone(), 200);
+        let node = leaf_of(&device, 0, 0..19 * 46, 200);
         let mut next = 1 << 20;
-        let mut place = consecutive_nodes(&mut next);
-        let leaves = node.compact(&device, &mut place).unwrap();
+        let leaves = node.compact(&device, &mut consecutive_nodes(&mut next)).unwrap();
         assert_eq!(leaves.len(), 2, "the fewest leaves at most half full");
         let counts: Vec<usize> = leaves.iter().map(|leaf| leaf.region.entries::<_, u64>(&device).unwrap().len()).collect();
         assert!(counts[0].abs_diff(counts[1]) <= 1, "spread evenly: {counts:?}");
@@ -910,60 +875,6 @@ mod tests {
             assert_eq!(leaf.region.run_count(), 1);
             assert!(!leaf.region.should_compact());
         }
-
-        let root = rewrite_path(&device, &[], leaves, &mut place).unwrap();
-        assert_eq!(root.region.header().level, 1, "a moved root that split gains an inner node");
-        for key in keys {
-            assert_eq!(lookup_in(&device, &root.pointer, BtreeKind::Forward, &key), Some(value_of(key, 200)), "{key}");
-        }
-        assert_eq!(lookup_in::<u64>(&device, &root.pointer, BtreeKind::Forward, &10_000), None);
-
-        // Every copy passes the dereference check against generation 1; a bucket reused since fails the read.
-        let mut generations = crate::alloc::BucketAllocTable::new();
-        for bucket_no in 0..64 {
-            let generation = if bucket_no == 1 { 2 } else { 1 };
-            generations.insert(bucket_no, crate::alloc::BucketAllocEntry::new(generation, crate::alloc::BucketKind::Node, 0, 0));
-        }
-        let checked = |copy: &BlockRef| generations.check(copy).map(|()| (&device, BUCKET_SIZE_LOG2));
-        assert!(matches!(
-            tree_lookup(checked, &root.pointer, BtreeKind::Forward, 1, &0u64),
-            Err(StorageError::StaleBlockRef { expected: 1, actual: 2 })
-        ));
-    }
-
-    #[test]
-    fn a_moved_child_rewrites_its_parent_and_the_old_root_still_reads_the_old_tree() {
-        let dir = TempDir::new().unwrap();
-        let device = big_device(&dir);
-        let entries: Vec<(u64, Vec<u8>)> = (0..19 * 200).map(|key| (key * 2, value_of(key * 2, 200))).collect();
-        let run: Vec<(u64, RunEntry<'_>)> = entries.iter().map(|(key, value)| (*key, RunEntry::Value(value))).collect();
-        let params = RegionParams { kind: BtreeKind::Forward, level: 0, region_size_log2: 18, node_seq: 0, created_lsn: 0 };
-        let mut next = 0;
-        let mut place = consecutive_nodes(&mut next);
-        let old_root = write_tree(&device, params, &run, &mut place).unwrap();
-        assert_eq!(old_root.region.header().level, 1);
-        let children = old_root.region.entries::<_, u64>(&device).unwrap();
-        assert_eq!(children.len(), 4, "full leaves of about 1 200 entries");
-
-        // The second leaf takes an insert, compacts, and splits.
-        let (separator, pointer) = &children[1];
-        let child_ref = NodePtr::decode(pointer, 1).unwrap().copies()[0];
-        let mut child = LoadedNode::<u64>::open(&device, child_ref.byte_offset(BUCKET_SIZE_LOG2), BtreeKind::Forward).unwrap();
-        child.insert(separator + 1, b"new".to_vec(), 500);
-        let moved = child.compact(&device, &mut place).unwrap();
-        assert_eq!(moved.len(), 3, "a full leaf of 1 241 entries splits into leaves of at most 600");
-        let new_root = rewrite_path(&device, &[(old_root.region.clone(), *separator)], moved, &mut place).unwrap();
-        assert_eq!(new_root.region.header().level, 1);
-        assert_eq!(new_root.region.entries::<_, u64>(&device).unwrap().len(), 3 + 3);
-
-        assert_eq!(lookup_in(&device, &new_root.pointer, BtreeKind::Forward, &(separator + 1)), Some(b"new".to_vec()));
-        assert_eq!(lookup_in::<u64>(&device, &old_root.pointer, BtreeKind::Forward, &(separator + 1)), None, "the old root is untouched");
-        for (key, value) in &entries {
-            assert_eq!(lookup_in(&device, &new_root.pointer, BtreeKind::Forward, key).as_ref(), Some(value), "{key}");
-            assert_eq!(lookup_in(&device, &old_root.pointer, BtreeKind::Forward, key).as_ref(), Some(value), "{key}");
-        }
-        let walked = tree_entries::<_, u64>(|_| Ok((&device, BUCKET_SIZE_LOG2)), &new_root.pointer, BtreeKind::Forward, 1).unwrap();
-        assert_eq!(walked.len(), entries.len() + 1);
     }
 
     #[test]

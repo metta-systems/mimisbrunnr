@@ -7,9 +7,9 @@
 //!
 //! ## Persistence
 //!
-//! On disk the engine occupies one 256 KiB BTREE-DESIGN§1 B+ tree region of
+//! On disk the engine occupies one BTREE-DESIGN§1 B+ tree of
 //! [`BtreeKind::Subscriptions`]. The directory holds one entry per
-//! subscription in an ordinary [`Region`] run, keyed by
+//! subscription, keyed by
 //! [`SubscriptionsKey`] `(SubscriptionId, snapshot)` (BTREE-DESIGN§1.6) with
 //! the value bytes being the CBOR-serialised [`PersistedSub`] (the spec's
 //! `SubscriptionRecord`). `next_id` is not persisted — it's
@@ -26,11 +26,11 @@ use std::{
     sync::Arc,
 };
 
-use mimisbrunnr_index::{LiveTree, RoaringTreemap};
+use mimisbrunnr_index::{LiveTree, RoaringTreemap, TreeRegions};
 use mimisbrunnr_ontology::OntologyState;
 use mimisbrunnr_storage::{
-    BlockDevice, BtreeKind, JournalPin, StorageError,
-    region::{FieldKind, Placer, Region, RegionKey, RegionParams},
+    BlockDevice, BtreeKind, JournalPin, NodePtr, StorageError,
+    region::{FieldKind, Placer, RefCheck, RegionKey, RegionParams},
 };
 use mimisbrunnr_types::{
     ChangeInterest, HybridTimestamp, NodeId, ObjectId, Query, SubscriptionId, SubscriptionState,
@@ -466,12 +466,12 @@ impl SubscriptionEngine {
         Self::from_records(records)
     }
 
-    /// Persist the subscriptions to the 256 KiB [`Region`] of
-    /// [`BtreeKind::Subscriptions`] at byte `offset` on `device`: one entry per
-    /// subscription, keyed by [`SubscriptionsKey`] `(SubscriptionId, snapshot)`,
-    /// the value the CBOR byte image of its [`PersistedSub`]. The region stays
-    /// open across flushes; each appends one run of the records changed since
-    /// the last, a removed subscription as a whiteout. Returns the entries written.
+    /// Persist the subscriptions to the tree of [`BtreeKind::Subscriptions`] on
+    /// `device`: one entry per subscription, keyed by [`SubscriptionsKey`]
+    /// `(SubscriptionId, snapshot)`, the value the CBOR byte image of its
+    /// [`PersistedSub`]. The tree stays open across flushes; each records the
+    /// subscriptions changed since the last, a removed one as a delete, a leaf
+    /// without room moving to regions `place` allocates. Returns the entries written.
     pub fn flush_to_region(&mut self, device: &Arc<dyn BlockDevice>, place: &mut Placer<'_>) -> Result<usize, WatchError> {
         let subscriptions = &self.subscriptions;
         let current = |key: &SubscriptionsKey| subscriptions.get(&key.id).map(encode_record).transpose();
@@ -493,31 +493,30 @@ impl SubscriptionEngine {
         self.tree.pin()
     }
 
-    /// The subscriptions tree's region, once read or written.
-    pub fn region(&self) -> Option<&Region> {
-        self.tree.region()
+    /// Where the subscriptions tree lies, once read or written.
+    pub fn regions(&self) -> Option<TreeRegions> {
+        self.tree.regions()
     }
 
-    /// Read the in-memory state from the 256 KiB region at byte
-    /// `offset` on `device`. An all-zero (never-written) region returns
-    /// [`Self::default`].
+    /// Read the in-memory state from the tree `root` names on `device`, its pointers passing
+    /// `check`, as the root committed at `committed_lsn` left it.
     // TODO(SUBSCRIPTION1): subscription records are few and resident; membership
     // containers are what reads through the cache.
-    pub fn load_from_region(device: &Arc<dyn BlockDevice>, offset: u64) -> Result<Self, WatchError> {
-        let mut probe = [0u8; 8];
-        device.read_at(offset, &mut probe)?;
-        if probe.iter().all(|&b| b == 0) {
-            return Ok(Self::default());
-        }
-        let region = Region::open(device, offset, BtreeKind::Subscriptions)?;
+    pub fn load_from_tree(
+        device: &Arc<dyn BlockDevice>,
+        check: &RefCheck<'_>,
+        root: &NodePtr,
+        committed_lsn: u64,
+    ) -> Result<Self, WatchError> {
+        let tree = LiveTree::open(device, check, root, BtreeKind::Subscriptions, committed_lsn)?;
         let mut records: Vec<PersistedSub> = Vec::new();
-        for (_key, record_bytes) in region.entries::<_, SubscriptionsKey>(device)? {
+        for (_key, record_bytes) in tree.read_all()? {
             let record: PersistedSub = ciborium::de::from_reader(record_bytes.as_bytes())
                 .map_err(|e| WatchError::CborDecode(e.to_string()))?;
             records.push(record);
         }
         let mut engine = Self::from_records(records)?;
-        engine.tree = LiveTree::opened(region, Arc::clone(device));
+        engine.tree = tree;
         Ok(engine)
     }
 
@@ -1114,8 +1113,18 @@ mod tests {
 
     // ----- B+ tree region round-trip (native path) -----
 
-    use mimisbrunnr_storage::{FileBlockDevice, region::RunEntry};
+    use mimisbrunnr_storage::{
+        FileBlockDevice,
+        region::{Region, RunEntry, bare_check, bare_pointer},
+    };
     use tempfile::TempDir;
+
+    impl SubscriptionEngine {
+        /// Load the tree whose root is at byte `offset` of a bare device.
+        fn load_from_region(device: &Arc<dyn BlockDevice>, offset: u64) -> Result<Self, WatchError> {
+            Self::load_from_tree(device, &bare_check, &bare_pointer(offset)?, u64::MAX)
+        }
+    }
 
     fn fresh_device() -> (TempDir, Arc<dyn BlockDevice>) {
         let dir = TempDir::new().unwrap();
@@ -1134,28 +1143,22 @@ mod tests {
                 e.register(format!("sub-{index}"), query, ChangeInterest::ALL, Retention::Unlimited, RoaringTreemap::new(), 0)
             })
             .collect();
-        assert_eq!(e.flush_to_region(&dev, &mut mimisbrunnr_storage::region::placer_at(0)).unwrap(), 1000);
-        let runs = e.region().unwrap().run_count();
-        assert_eq!(e.flush_to_region(&dev, &mut mimisbrunnr_storage::region::placer_at(0)).unwrap(), 0, "nothing changed, nothing written");
+        let mut place = mimisbrunnr_storage::region::sequential_placer(0);
+        assert_eq!(e.flush_to_region(&dev, &mut place).unwrap(), 1000);
+        let runs = e.tree.run_count().unwrap();
+        assert_eq!(e.flush_to_region(&dev, &mut place).unwrap(), 0, "nothing changed, nothing written");
 
         e.pause(ids[500]);
-        assert_eq!(e.flush_to_region(&dev, &mut mimisbrunnr_storage::region::placer_at(0)).unwrap(), 1, "only the paused subscription's record");
-        assert_eq!(e.region().unwrap().run_count(), runs + 1);
+        assert_eq!(e.flush_to_region(&dev, &mut place).unwrap(), 1, "only the paused subscription's record");
+        assert_eq!(e.tree.run_count().unwrap(), runs + 1);
         e.unregister(ids[7]).unwrap();
-        assert_eq!(e.flush_to_region(&dev, &mut mimisbrunnr_storage::region::placer_at(0)).unwrap(), 1, "a whiteout for the removed one");
+        assert_eq!(e.flush_to_region(&dev, &mut place).unwrap(), 1, "a whiteout for the removed one");
 
-        let back = SubscriptionEngine::load_from_region(&dev, 0).unwrap();
+        let back = SubscriptionEngine::load_from_tree(&dev, &bare_check, &e.regions().unwrap().root, u64::MAX).unwrap();
         assert_eq!(back.subscriptions.len(), 999);
         assert!(!back.subscriptions.contains_key(&ids[7]));
         assert_eq!(back.subscriptions[&ids[500]].state, SubscriptionState::Dormant);
         assert!(ids.iter().filter(|id| ![ids[7], ids[500]].contains(id)).all(|id| back.subscriptions[id].state == SubscriptionState::Active));
-    }
-
-    #[test]
-    fn watch_region_round_trip_empty_returns_default() {
-        let (_dir, dev) = fresh_device();
-        let e = SubscriptionEngine::load_from_region(&dev, 0).unwrap();
-        assert!(e.subscriptions.is_empty());
     }
 
     #[test]
@@ -1314,11 +1317,9 @@ mod tests {
     }
 
     #[test]
-    fn watch_region_empty_pool_next_id_zero() {
-        let (_dir, dev) = fresh_device();
-        let e = SubscriptionEngine::load_from_region(&dev, 0).unwrap();
+    fn empty_pool_next_id_zero() {
+        let mut e = SubscriptionEngine::default();
         assert_eq!(e.next_id, 0);
-        let mut e = e;
         let first_id = e.register(
             "first".into(),
             Query::has_tag(t(1)),
