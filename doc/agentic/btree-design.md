@@ -101,7 +101,7 @@ struct RunHeader {                           // 40 bytes, start of the index blo
     seq: u32,                                //  [8..12]  1 for the first run, +1 per run
     block_count: u16,                        // [12..14]  data blocks after this index block
     flags: u16,                              // [14..16]  RUN_FLAG_*
-    journal_seq: u64,                        // [16..24]  newest journal LSN merged into this run
+    journal_seq: u64,                        // [16..24]  LSN no entry merged into this run is newer than
     entry_count: u32,                        // [24..28]
     region_tag: u32,                         // [28..32]  low 32 bits of block 0's checksum
     checksum: u64,                           // [32..40]  of the index block, this field zeroed
@@ -130,10 +130,16 @@ const RUN_BLOCK_FLAG_VALUE:      u16 = 1 << 0;  // raw bytes of large values, no
 A run holds as many data blocks as its index block can describe. At load, a reader walks the
 runs from block 1: each run's index block must carry the magic, the next `seq`, the region's
 tag and a valid checksum; the first block that does not ends the node. A torn append therefore
-loses only the run being written, whose entries the journal still holds. A run appended after the
-committed root is read like any other, so a tree whose changes have no journal ops is never
-appended to: each change writes it whole into new regions (POOL-DESIGN§1.2), one run per node,
-its leaves and inner nodes filled to capacity.
+loses only the run being written, whose entries the journal still holds.
+
+**Runs newer than the root.** A run appended after the committed root lies in a region that root
+reaches. At mount a node ends before its first run whose `journal_seq` is above the root's LSN:
+every tree is read as the root committed it, and replay restores what the later runs held
+(JOURNAL-DESIGN§1.5). A node with such runs is never appended to again; the next flush of its
+tree compacts it into fresh regions (BTREE-DESIGN§1.4), whether or not its entries changed, so
+no later root takes those runs in. A tree whose changes have no journal ops is never appended
+to, as replay could not restore them: each change writes it whole into new regions
+(POOL-DESIGN§1.2), one run per node, its leaves and inner nodes filled to capacity.
 
 **Region tag.** A run's `region_tag` — a page run's too (BTREE-DESIGN§1.7) — binds it to the region it was appended to: block 0 differs
 between any two regions — its `node_seq` and `created_lsn` change with every new region — so a

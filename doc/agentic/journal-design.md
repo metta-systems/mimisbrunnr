@@ -566,7 +566,7 @@ struct JournalPin {                          // in-memory only, one per LoadedNo
 }
 ```
 
-The node's newest run records the newest merged LSN in its `journal_seq` (BTREE-DESIGN§1.2).
+Each run records in its `journal_seq` an LSN none of its entries is newer than (BTREE-DESIGN§1.2).
 
 **Trim point.** Each jset records `last_seq`, the oldest jset replay still needs: the seq of the
 newest `Checkpoint`, or of the lowest live pin's `lsn_min` if that is older, or of the oldest
@@ -586,7 +586,9 @@ Reclaim scheduling follows journal fill — the share of journal buckets not fre
 | > 85 %     | New mutations stall until reclaim catches up.                               |
 
 A flush appends one run (or page run) holding the node's pending entries to its region
-(BTREE-DESIGN§1.2, BTREE-DESIGN§1.7), with `journal_seq = lsn_max`, and clears the pin; a parent
+(BTREE-DESIGN§1.2, BTREE-DESIGN§1.7), and clears the pin; the entries are durable in the journal
+before the run is written, and `journal_seq` is at least `lsn_max` and below the LSN of any later
+`Checkpoint`. A parent
 changes only when compaction moves a node to a fresh region (BTREE-DESIGN§1.4). The next
 `Checkpoint` (JOURNAL-DESIGN§1.5) commits the new root list atomically. "Stall" means a mutation waits for, or
 performs inline, the reclaim the embedder's driver has not yet run; the engine owns no thread.
@@ -596,10 +598,8 @@ journal entries have been written as a run. Clean nodes (no pending entries) and
 blocks can be discarded immediately.
 
 **Read path.** Lookups consult the node's pending entries first, then its runs. Cold reads load
-the node's header and run index blocks from disk, then the engine **replays** journal entries
-newer than the newest run's `journal_seq` whose key range intersects the node. This replay
-is bounded by journal size (~800 K entries worst-case), but the reclaim thresholds keep typical
-lag under ~10 K entries per node.
+the node's header and run index blocks from disk. Journal entries reach a node through recovery
+(JOURNAL-DESIGN§1.5), never through a read.
 
 **Locking model.** Two independent lock domains govern btree state. The mutation pipeline in
 ENGINE-DESIGN§2 and the flush thread cooperate through them without a shared coarse mutex:
@@ -676,7 +676,9 @@ read one jset instead of scanning the journal.
    the tail (those whose commit may have been cut between data and barrier), against its
    `extent_sum`. An entry whose extent fails is dropped together with every later entry of its
    commit; the objects it touched stay at their previous state.
-4. Replay the remaining entries after the root's LSN, in LSN order. Each in-memory mutation is
+4. Read every tree as the root committed it, without the runs appended since
+   (BTREE-DESIGN§1.2). A flush or checkpoint cut short therefore leaves no tree ahead of another.
+5. Replay the remaining entries after the root's LSN, in LSN order. Each in-memory mutation is
    idempotent under `lsn ≤ structure.lsn`, so a crash during replay is safe. An entry that does
    not decode or does not apply fails the mount with its error; recovery never skips one.
 
