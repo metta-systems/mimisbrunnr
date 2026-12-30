@@ -506,6 +506,131 @@ fn inline_value_len(entry: &RunEntry<'_>, large: bool, fixed: Option<usize>) -> 
     }
 }
 
+/// How a run of given entries lays out, worked out before anything is written.
+struct RunPlan {
+    key_format: KeyFormat,
+    /// The value size of a fixed-value run; `None` for variable values.
+    fixed: Option<usize>,
+    /// Per entry: whether its value lives in value blocks.
+    large: Vec<bool>,
+    packed: Vec<PackedBlock>,
+    large_refs: BTreeMap<usize, LargeValueRef>,
+    /// Data blocks: entry blocks, then value blocks.
+    block_count: usize,
+    /// Whether one index block can describe the run.
+    index_fits: bool,
+}
+
+/// Lay out a run of `entries` (ascending, distinct keys): the key format, entry blocks packed
+/// greedily, then the value blocks of large values.
+fn plan_run<K: RegionKey>(entries: &[(K, RunEntry<'_>)]) -> Result<RunPlan, StorageError> {
+    let first_value_len = entries.iter().find_map(|(_, entry)| match entry {
+        RunEntry::Value(bytes) => Some(bytes.len()),
+        RunEntry::Whiteout => None,
+    });
+    let all_same_len = entries.iter().all(|(_, entry)| match entry {
+        RunEntry::Value(bytes) => Some(bytes.len()) == first_value_len,
+        RunEntry::Whiteout => true,
+    });
+    let fixed = match first_value_len {
+        Some(len) if all_same_len && len <= 256 => Some(len),
+        None => Some(0),
+        _ => None,
+    };
+    let keys: Vec<&K> = entries.iter().map(|(key, _)| key).collect();
+    let key_format = match fixed {
+        Some(len) => KeyFormat::for_keys(&keys, VALUE_KIND_FIXED, len as u32),
+        None => KeyFormat::for_keys(&keys, VALUE_KIND_VARIABLE, 0),
+    };
+    let key_width = key_format.key_width();
+    let variable = fixed.is_none();
+
+    // A value is large when it cannot share a block with even one other key.
+    let single_entry_room = BLOCK_SIZE - entry_block_head_len(1, key_width, variable);
+    let large: Vec<bool> = entries
+        .iter()
+        .map(|(_, entry)| match entry {
+            RunEntry::Value(bytes) => fixed.is_none() && align8(bytes.len()) > single_entry_room,
+            RunEntry::Whiteout => false,
+        })
+        .collect();
+
+    // Pack entry blocks greedily.
+    let mut packed: Vec<PackedBlock> = Vec::new();
+    let mut first_entry = 0;
+    while first_entry < entries.len() {
+        let mut count = 0;
+        let mut values_len = 0;
+        while first_entry + count < entries.len() {
+            let index = first_entry + count;
+            let value_len = inline_value_len(&entries[index].1, large[index], fixed);
+            let needed = entry_block_head_len(count + 1, key_width, variable) + values_len + value_len;
+            if needed > BLOCK_SIZE || count == u16::MAX as usize {
+                break;
+            }
+            count += 1;
+            values_len += value_len;
+        }
+        if count == 0 {
+            return Err(StorageError::RunTooLarge);
+        }
+        packed.push(PackedBlock {
+            first_entry,
+            entry_count: count,
+        });
+        first_entry += count;
+    }
+
+    // Value blocks follow the entry blocks.
+    let entry_block_count = packed.len();
+    let mut large_refs: BTreeMap<usize, LargeValueRef> = BTreeMap::new();
+    let mut value_block_count = 0usize;
+    for (index, (_, entry)) in entries.iter().enumerate() {
+        if let (true, RunEntry::Value(bytes)) = (large[index], entry) {
+            let blocks = bytes.len().div_ceil(BLOCK_SIZE);
+            large_refs.insert(
+                index,
+                LargeValueRef {
+                    first_block: (entry_block_count + value_block_count) as u16,
+                    block_count: blocks as u16,
+                    length: bytes.len() as u32,
+                },
+            );
+            value_block_count += blocks;
+        }
+    }
+    let block_count = entry_block_count + value_block_count;
+    let index_len = core::mem::size_of::<RunHeader>()
+        + key_format.encoded_len()
+        + block_count * (core::mem::size_of::<RunBlockEntry>() + key_width);
+    Ok(RunPlan {
+        key_format,
+        fixed,
+        large,
+        packed,
+        large_refs,
+        block_count,
+        index_fits: index_len <= BLOCK_SIZE && block_count <= u16::MAX as usize,
+    })
+}
+
+/// Blocks [`Region::append_entries`] writes for `entries` (ascending, distinct keys), the
+/// index block of each run included, without writing anything.
+pub fn entries_blocks<K: RegionKey>(entries: &[(K, RunEntry<'_>)]) -> Result<u64, StorageError> {
+    if entries.is_empty() {
+        return Ok(0);
+    }
+    let plan = plan_run(entries)?;
+    if plan.index_fits {
+        return Ok(1 + plan.block_count as u64);
+    }
+    if entries.len() == 1 {
+        return Err(StorageError::RunTooLarge);
+    }
+    let (older, newer) = entries.split_at(entries.len() / 2);
+    Ok(entries_blocks(older)? + entries_blocks(newer)?)
+}
+
 // ---------- Reading ----------
 
 /// One loaded run: its header, key format, block entries and fence keys.
@@ -841,6 +966,18 @@ impl Region {
         self.offset
     }
 
+    /// Whether the node is due for compaction (BTREE-DESIGN§1.4): it holds more than 4 runs,
+    /// or more than 75 % of its blocks are in use. A node without room for its next run is
+    /// due too; its append fails with [`StorageError::RegionFull`].
+    pub fn should_compact(&self) -> bool {
+        self.runs.len() > 4 || self.next_block * 4 > self.total_blocks() * 3
+    }
+
+    /// The newest journal LSN merged into any of the region's runs; 0 when it has none.
+    pub fn journal_seq(&self) -> u64 {
+        self.runs.iter().map(|run| run.header.journal_seq).max().unwrap_or(0)
+    }
+
     /// Append one run holding `entries` — ascending, distinct keys — after the
     /// last written block. Data blocks are written before the index block, so
     /// a torn append leaves no valid index. [`StorageError::RunTooLarge`] when
@@ -858,85 +995,9 @@ impl Region {
         if entries.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
             return Err(StorageError::UnsortedRunEntries);
         }
-        let first_value_len = entries.iter().find_map(|(_, entry)| match entry {
-            RunEntry::Value(bytes) => Some(bytes.len()),
-            RunEntry::Whiteout => None,
-        });
-        let all_same_len = entries.iter().all(|(_, entry)| match entry {
-            RunEntry::Value(bytes) => Some(bytes.len()) == first_value_len,
-            RunEntry::Whiteout => true,
-        });
-        let fixed = match first_value_len {
-            Some(len) if all_same_len && len <= 256 => Some(len),
-            None => Some(0),
-            _ => None,
-        };
-        let keys: Vec<&K> = entries.iter().map(|(key, _)| key).collect();
-        let key_format = match fixed {
-            Some(len) => KeyFormat::for_keys(&keys, VALUE_KIND_FIXED, len as u32),
-            None => KeyFormat::for_keys(&keys, VALUE_KIND_VARIABLE, 0),
-        };
+        let RunPlan { key_format, fixed, large, packed, large_refs, block_count, index_fits } = plan_run(entries)?;
         let key_width = key_format.key_width();
         let variable = fixed.is_none();
-
-        // A value is large when it cannot share a block with even one other key.
-        let single_entry_room = BLOCK_SIZE - entry_block_head_len(1, key_width, variable);
-        let large: Vec<bool> = entries
-            .iter()
-            .map(|(_, entry)| match entry {
-                RunEntry::Value(bytes) => fixed.is_none() && align8(bytes.len()) > single_entry_room,
-                RunEntry::Whiteout => false,
-            })
-            .collect();
-
-        // Pack entry blocks greedily.
-        let mut packed: Vec<PackedBlock> = Vec::new();
-        let mut first_entry = 0;
-        while first_entry < entries.len() {
-            let mut count = 0;
-            let mut values_len = 0;
-            while first_entry + count < entries.len() {
-                let index = first_entry + count;
-                let value_len = inline_value_len(&entries[index].1, large[index], fixed);
-                let needed = entry_block_head_len(count + 1, key_width, variable) + values_len + value_len;
-                if needed > BLOCK_SIZE || count == u16::MAX as usize {
-                    break;
-                }
-                count += 1;
-                values_len += value_len;
-            }
-            if count == 0 {
-                return Err(StorageError::RunTooLarge);
-            }
-            packed.push(PackedBlock {
-                first_entry,
-                entry_count: count,
-            });
-            first_entry += count;
-        }
-
-        // Value blocks follow the entry blocks.
-        let entry_block_count = packed.len();
-        let mut large_refs: BTreeMap<usize, LargeValueRef> = BTreeMap::new();
-        let mut value_block_count = 0usize;
-        for (index, (_, entry)) in entries.iter().enumerate() {
-            if let (true, RunEntry::Value(bytes)) = (large[index], entry) {
-                let blocks = bytes.len().div_ceil(BLOCK_SIZE);
-                large_refs.insert(
-                    index,
-                    LargeValueRef {
-                        first_block: (entry_block_count + value_block_count) as u16,
-                        block_count: blocks as u16,
-                        length: bytes.len() as u32,
-                    },
-                );
-                value_block_count += blocks;
-            }
-        }
-        let block_count = entry_block_count + value_block_count;
-        let index_len = core::mem::size_of::<RunHeader>()
-            + key_format.encoded_len()
-            + block_count * (core::mem::size_of::<RunBlockEntry>() + key_width);
         // Room first: entries that cannot fit the region's remaining blocks
         // fit no split of them either, while a run the index block cannot
         // describe may still fit as several runs.
@@ -947,7 +1008,7 @@ impl Region {
                 size: self.total_blocks() as u64 * BLOCK_SIZE as u64,
             });
         }
-        if index_len > BLOCK_SIZE || block_count > u16::MAX as usize {
+        if !index_fits {
             return Err(StorageError::RunTooLarge);
         }
         let run_blocks = run_blocks as u32;

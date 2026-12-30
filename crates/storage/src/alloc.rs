@@ -7,8 +7,8 @@
 //!
 //! ## Persistence
 //!
-//! On disk the table occupies one 256 KiB [`Region`] of
-//! [`BtreeKind::BucketAlloc`] keyed by `bucket_no`; values are the 8-byte
+//! On disk the table is a tree of 256 KiB regions of
+//! [`BtreeKind::BucketAlloc`] keyed by `bucket_no`; leaf values are the 8-byte
 //! [`BucketAllocEntry`].
 //!
 //! `live_sectors` changes only through [`BucketAllocTable::add_live_sectors`]
@@ -19,7 +19,7 @@
 //! checkpoint's region accounting.
 //!
 //! Each disk has its own table, rooted in its disk descriptor (ALLOCATION-DESIGN§1.2);
-//! a change writes it whole into a new region, never over the committed one.
+//! a change writes it whole into new regions, never over the committed ones.
 
 use std::collections::BTreeMap;
 
@@ -31,8 +31,10 @@ use {
 use crate::{
     block::{BLOCK_SIZE, BtreeKind},
     block_device::BlockDevice,
+    btree::{NodePlacer, tree_entries, tree_node_count, write_tree},
     error::StorageError,
-    region::{Region, RegionParams, RunEntry},
+    node_ptr::NodePtr,
+    region::{RegionParams, RunEntry},
     root_pointer::BlockRef,
 };
 
@@ -172,6 +174,8 @@ pub struct BucketAllocTable {
     /// Every bucket's generation by `bucket_no`, resident for the dereference check
     /// (ALLOCATION-DESIGN§1.3); 0, which no allocated bucket has, for a bucket without an entry.
     generations: Vec<u32>,
+    /// The regions of the tree the table was last written to or loaded from, the root first.
+    tree_regions: Vec<BlockRef>,
 }
 
 impl BucketAllocTable {
@@ -292,29 +296,54 @@ impl BucketAllocTable {
         Ok(())
     }
 
-    /// Write the whole table into the fresh 256 KiB region at byte `offset`, created at
-    /// `created_lsn`, keyed by `bucket_no`, each value an 8-byte [`BucketAllocEntry`]. The
-    /// region is allocated before the table is written, so the table counts it
-    /// (ALLOCATION-DESIGN§1.2). Fails with [`StorageError::RegionFull`] for a table one
-    /// region cannot hold. TODO(BTREE7): split it into leaves under an inner node.
-    pub fn write_to_region<D: BlockDevice>(&mut self, device: &D, offset: u64, created_lsn: u64) -> Result<(), StorageError> {
-        let mut region = Region::create(device, offset, region_params(created_lsn), &[])?;
-        let entries: Vec<(u32, RunEntry<'_>)> = self
-            .entries
-            .iter()
-            .map(|(bucket_no, entry)| (*bucket_no, RunEntry::Value(bytemuck::bytes_of(entry))))
-            .collect();
-        region.append_entries(device, 0, &entries)?;
-        self.changed = false;
-        Ok(())
+    /// The regions of the tree the table was last written to or loaded from, the root first;
+    /// none for a table never written or loaded.
+    pub fn tree_regions(&self) -> &[BlockRef] {
+        &self.tree_regions
     }
 
-    /// Read the table of a disk of `bucket_count` buckets from the region at byte `offset`,
-    /// with its resident generations; an entry past the disk's last bucket is corrupt.
-    pub fn load_from_region<D: BlockDevice>(device: &D, offset: u64, bucket_count: u32) -> Result<Self, StorageError> {
-        let region = Region::open(device, offset, BtreeKind::BucketAlloc)?;
-        let mut table = Self::default();
-        for (bucket_no, value) in region.entries::<D, u32>(device)? {
+    fn run_entries(&self) -> Vec<(u32, RunEntry<'_>)> {
+        self.entries.iter().map(|(bucket_no, entry)| (*bucket_no, RunEntry::Value(bytemuck::bytes_of(entry)))).collect()
+    }
+
+    /// The 256 KiB regions [`Self::write_to_tree`] writes for the table as it stands.
+    pub fn tree_node_count(&self) -> Result<usize, StorageError> {
+        tree_node_count(BUCKET_ALLOC_REGION_SIZE_LOG2, &self.run_entries())
+    }
+
+    /// Write the whole table as a tree of 256 KiB regions from `place` (BTREE-DESIGN§1.2), keyed
+    /// by `bucket_no`, each leaf value an 8-byte [`BucketAllocEntry`]. The regions are allocated
+    /// before the table is written, so the table counts them (ALLOCATION-DESIGN§1.2): `place`
+    /// hands out [`Self::tree_node_count`] regions, the first one the root's. Returns the root.
+    pub fn write_to_tree<D: BlockDevice>(&mut self, device: &D, place: &mut NodePlacer<'_>) -> Result<NodePtr, StorageError> {
+        let mut placed = Vec::new();
+        let mut recording = |params: &RegionParams| {
+            let node = place(params)?;
+            placed.push(node.block_ref);
+            Ok(node)
+        };
+        let root = write_tree(device, region_params(), &self.run_entries(), &mut recording)?;
+        self.tree_regions = placed;
+        self.changed = false;
+        Ok(root.pointer)
+    }
+
+    /// Read the table of a disk of `bucket_count` buckets from the tree whose root `root`
+    /// names, each node through `resolve` (see [`tree_entries`]), with its resident
+    /// generations; an entry past the disk's last bucket is corrupt.
+    pub fn load_from_tree<'device, D: BlockDevice + 'device>(
+        resolve: impl Fn(&BlockRef) -> Result<(&'device D, u8), StorageError>,
+        root: &NodePtr,
+        bucket_count: u32,
+    ) -> Result<Self, StorageError> {
+        let read = core::cell::RefCell::new(Vec::new());
+        let recording = |copy: &BlockRef| {
+            read.borrow_mut().push(*copy);
+            resolve(copy)
+        };
+        let entries = tree_entries::<D, u32>(recording, root, BtreeKind::BucketAlloc, root.replicas())?;
+        let mut table = Self { tree_regions: read.into_inner(), ..Self::default() };
+        for (bucket_no, value) in entries {
             if bucket_no >= bucket_count {
                 return Err(StorageError::RegionCorrupt("bucket alloc entry past the disk's last bucket"));
             }
@@ -327,13 +356,13 @@ impl BucketAllocTable {
     }
 }
 
-fn region_params(created_lsn: u64) -> RegionParams {
+fn region_params() -> RegionParams {
     RegionParams {
         kind: BtreeKind::BucketAlloc,
         level: 0,
         region_size_log2: BUCKET_ALLOC_REGION_SIZE_LOG2,
         node_seq: 0,
-        created_lsn,
+        created_lsn: 0,
     }
 }
 
@@ -453,14 +482,57 @@ mod tests {
 
     // ----- B+ tree region round-trip -----
 
-    use crate::file_device::FileBlockDevice;
+    use crate::{btree::PlacedNode, file_device::FileBlockDevice, region::Region};
     use tempfile::TempDir;
 
     fn fresh_device() -> (TempDir, FileBlockDevice) {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("bucket_alloc.bin");
-        let dev = FileBlockDevice::open(&path, 1 << 20).unwrap();
+        let dev = FileBlockDevice::open(&path, 2 << 20).unwrap();
         (dir, dev)
+    }
+
+    /// The table written as a tree in consecutive regions from byte `offset`, the root first,
+    /// and read back from the root there; buckets are 1 MiB, generation 1.
+    trait AtOffset: Sized {
+        fn write_to_region(&mut self, device: &FileBlockDevice, offset: u64, created_lsn: u64) -> Result<(), StorageError>;
+        fn load_from_region(device: &FileBlockDevice, offset: u64, bucket_count: u32) -> Result<Self, StorageError>;
+    }
+
+    impl AtOffset for BucketAllocTable {
+        fn write_to_region(&mut self, device: &FileBlockDevice, offset: u64, created_lsn: u64) -> Result<(), StorageError> {
+            let mut next = offset;
+            let mut place = |params: &RegionParams| {
+                let placed = PlacedNode { offset: next, created_lsn, block_ref: BlockRef::from_byte_offset(0, next, 20, 1)? };
+                next += 1 << params.region_size_log2;
+                Ok(placed)
+            };
+            self.write_to_tree(device, &mut place).map(drop)
+        }
+
+        fn load_from_region(device: &FileBlockDevice, offset: u64, bucket_count: u32) -> Result<Self, StorageError> {
+            let root = NodePtr::new(&[BlockRef::from_byte_offset(0, offset, 20, 1)?])?;
+            BucketAllocTable::load_from_tree(|_| Ok((device, 20)), &root, bucket_count)
+        }
+    }
+
+    #[test]
+    fn a_table_larger_than_one_region_is_written_as_leaves_under_a_root_and_loads_back() {
+        let (_dir, dev) = fresh_device();
+        let mut table = BucketAllocTable::new();
+        for bucket_no in 0..60_000u32 {
+            table.insert(bucket_no, entry(bucket_no % 7 + 1, BucketKind::Data, 0));
+        }
+        assert_eq!(table.tree_node_count().unwrap(), 4, "three full leaves of about 23 000 buckets under one root");
+        table.write_to_region(&dev, 0, 1).unwrap();
+        let root = Region::open(&dev, 0, BtreeKind::BucketAlloc).unwrap();
+        assert_eq!(root.header().level, 1, "the first region placed is the root");
+        let back = BucketAllocTable::load_from_region(&dev, 0, 60_000).unwrap();
+        assert_eq!(back.entries, table.entries);
+        assert_eq!(back.tree_regions().len(), 4);
+        assert_eq!(back.tree_regions(), table.tree_regions(), "the regions read are those written, the root first");
+        assert_eq!(back.generation(59_999), Some(59_999 % 7 + 1));
+        assert!(matches!(BucketAllocTable::load_from_region(&dev, 0, 59_999), Err(StorageError::RegionCorrupt(_))));
     }
 
     fn entry(generation: u32, kind: BucketKind, flags: u8) -> BucketAllocEntry {
@@ -572,12 +644,12 @@ mod tests {
     #[test]
     fn bucket_alloc_region_kind_mismatch_errors() {
         // Write a node with a *different* BtreeKind, then try to load it
-        // back as BucketAlloc — must return RegionKindMismatch.
+        // back as BucketAlloc: no copy of the root is a bucket alloc node.
         let (_dir, dev) = fresh_device();
         // Borrow the freespace path to write a different kind at offset 0.
         let lru = crate::freespace::FreespaceLru::new();
         lru.flush_to_region(&dev, 0).unwrap();
         let err = BucketAllocTable::load_from_region(&dev, 0, 128).err();
-        assert!(matches!(err, Some(StorageError::RegionKindMismatch { expected: 12, actual: 13 })));
+        assert!(matches!(err, Some(StorageError::NoReplicaVerified { replicas: 1 })));
     }
 }

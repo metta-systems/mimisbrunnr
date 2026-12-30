@@ -8,7 +8,7 @@ Design: [allocation-design.md](allocation-design.md) · Decisions: [allocation-d
 
 ## Region allocation
 
-- [ ] **ALLOCATION2 — Seed the freelist at format time.** Format seeds every bucket from `first_usable_bucket` to the last bucket before the trailing superblock as `Free` with generation 1 through `seed_freelist`. Prerequisite: [BTREE7](btree-implementation-plan.md) (a table's one leaf region holds about 23 000 buckets). Acceptance: a freshly created pool's alloc table lists exactly those buckets as free.
+- [ ] **ALLOCATION2 — Seed the freelist at format time.** Format seeds every bucket from `first_usable_bucket` to the last bucket before the trailing superblock as `Free` with generation 1 through `seed_freelist`. Acceptance: a freshly created pool's alloc table lists exactly those buckets as free.
 ## Per-disk trees
 
 - [ ] **ALLOCATION5 — Per-disk freespace LRU.** Rooted in the disk descriptor, key `(fragmentation_band: u8, bucket_no: u32)`, closed buckets only; allocator fast path takes band 0 (ALLOCATION-DESIGN§1.4).

@@ -10,8 +10,7 @@
 //! - ALLOCATION-DESIGN§1 (partial) — bucket alloc record, data-type enum, generation
 //!   check, each disk's `BucketAllocTable`.
 //!
-//! Not yet implemented: the remaining BTREE-DESIGN§1 B+ tree machinery
-//! (BTREE7), encryption ciphers (ENCRYPTION1, ENCRYPTION4); zones and
+//! Not yet implemented: journaled trees over split trees (BTREE13), encryption ciphers (ENCRYPTION1, ENCRYPTION4); zones and
 //! `ZoneMap` are retired in favour of bucket placement (TODO(ENGINE4)).
 
 mod addressing;
@@ -55,7 +54,10 @@ pub use {
     },
     checksum::{Checksum64, checksum64},
     block_device::BlockDevice,
-    btree::{LoadedNode, tree_lookup},
+    btree::{
+        LeafFill, LoadedNode, NodePlacer, PlacedNode, WrittenNode, rewrite_path, tree_entries, tree_lookup,
+        tree_node_count, write_tree,
+    },
     region::{BTREE_NODE_FLAG_HEAD_OF_CHAIN, BtreeNodeHeader},
     journal_pin::JournalPin,
     error::StorageError,

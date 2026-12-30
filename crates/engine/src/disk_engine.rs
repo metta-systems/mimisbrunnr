@@ -29,7 +29,7 @@
 //!
 //! Each disk's bucket alloc table is a tree its disk descriptor's `buckets_root` names
 //! (ALLOCATION-DESIGN§1.2), not the root list; a checkpoint writes a changed one whole into
-//! a new region after allocating every other region it writes. The freespace LRU is still
+//! new regions after allocating every other region it writes. The freespace LRU is still
 //! one pool-scoped region in the index zone. TODO(ALLOCATION5): rooted in
 //! `DiskDescriptor.freespace_root`.
 //!
@@ -150,6 +150,39 @@ fn region_placer<'a>(
     }
 }
 
+/// The regions of each table's tree as last written or loaded.
+fn table_tree_regions(tables: &BTreeMap<DiskId, BucketAllocTable>) -> BTreeMap<DiskId, Vec<BlockRef>> {
+    tables.iter().map(|(disk_id, table)| (*disk_id, table.tree_regions().to_vec())).collect()
+}
+
+/// Allocate regions for the bucket alloc tables of `regions`' disks until each holds as many as
+/// its table's tree takes (BTREE-DESIGN§1.2). Every region comes from the primary disk and
+/// changes its table, which may then take one more, so the counts are taken again until none
+/// grows.
+fn allocate_table_regions(
+    tables: &mut BTreeMap<DiskId, BucketAllocTable>,
+    write_points: &mut WritePoints,
+    geometry: RegionGeometry,
+    regions: &mut BTreeMap<DiskId, Vec<BlockRef>>,
+) -> Result<(), EngineError> {
+    loop {
+        let mut grew = false;
+        for (disk_id, allocated) in regions.iter_mut() {
+            loop {
+                let table = tables.get(disk_id).ok_or(mimisbrunnr_pool::PoolError::DiskNotFound(*disk_id))?;
+                if allocated.len() >= table.tree_node_count()? {
+                    break;
+                }
+                allocated.push(geometry.allocator(tables).alloc_region(write_points, BucketKind::Node, BUCKET_ALLOC_REGION_SIZE_LOG2)?);
+                grew = true;
+            }
+        }
+        if !grew {
+            return Ok(());
+        }
+    }
+}
+
 /// A region allocated for a tree since the last checkpoint.
 #[derive(Clone, Copy)]
 struct PlacedRegion {
@@ -222,7 +255,7 @@ use mimisbrunnr_pool::{
 };
 use mimisbrunnr_storage::{
     BLOCK_SIZE, BUCKET_ALLOC_REGION_SIZE_LOG2, BlockDevice, BlockRef, BtreeKind, BucketAllocTable, BucketAllocator, BucketKind, CheckpointHint,
-    DiskAddressing, FreespaceLru, IdKind, NodePtr, RootList, Superblock, WritePoints,
+    DiskAddressing, FreespaceLru, IdKind, NodePtr, PlacedNode, RootList, Superblock, WritePoints,
     region::RegionParams,
 };
 use std::collections::BTreeMap;
@@ -295,6 +328,9 @@ pub struct DiskEngine {
     write_points: WritePoints,
     /// The regions trees moved to since the last checkpoint, by tree kind: the next root's.
     placed: BTreeMap<u16, PlacedRegion>,
+    /// The regions of each disk's committed bucket alloc table, freed once a checkpoint
+    /// commits a descriptor rooting another.
+    committed_table_regions: BTreeMap<DiskId, Vec<BlockRef>>,
     /// The committed root list: the newest durable `Checkpoint` entry's (JOURNAL-DESIGN§1.5).
     root: RootList,
     /// Where that entry's jset is: the hint [`Self::close`] writes into the superblock.
@@ -370,6 +406,7 @@ impl DiskEngine {
             flushed_bytes_since_checkpoint: 0,
             write_points: WritePoints::new(),
             placed: BTreeMap::new(),
+            committed_table_regions: BTreeMap::new(),
             root,
             hint: CheckpointHint::default(),
             jsets_read_at_mount: None,
@@ -429,6 +466,7 @@ impl DiskEngine {
             blobs = blob.blobs.clone();
             apply_index_blob(&mut engine, blob);
         }
+        let committed_table_regions = table_tree_regions(&engine.bucket_alloc);
 
         let mut de = Self {
             engine,
@@ -442,6 +480,7 @@ impl DiskEngine {
             flushed_bytes_since_checkpoint: 0,
             write_points: WritePoints::new(),
             placed: BTreeMap::new(),
+            committed_table_regions,
             hint: superblock.checkpoint_hint,
             root,
             jsets_read_at_mount,
@@ -571,30 +610,26 @@ impl DiskEngine {
         self.pool.state_mut().flush_to_region(dev, &mut place)?;
         drop(place);
 
-        // Each changed bucket alloc table goes whole into a new region, rooted in its disk's
+        // Each changed bucket alloc table goes whole into new regions, rooted in its disk's
         // descriptor (ALLOCATION-DESIGN§1.2); the primary disk's always, as this checkpoint
         // allocates from it. Every region is allocated before any table is written, so each
         // table counts the regions the new root reaches, its own and the descriptors' among them.
+        // A table's first region is its root (`BucketAllocTable::write_to_tree`).
         let geometry = RegionGeometry::of(&self.superblock);
         let primary = geometry.addressing.disk_id;
         self.engine.bucket_alloc.entry(primary).or_default();
-        let changed_tables: Vec<DiskId> = self
+        let mut table_regions: BTreeMap<DiskId, Vec<BlockRef>> = self
             .engine
             .bucket_alloc
             .iter()
             .filter(|(disk_id, table)| **disk_id == primary || table.is_changed())
-            .map(|(disk_id, _)| *disk_id)
+            .map(|(disk_id, _)| (*disk_id, Vec::new()))
             .collect();
-        let mut table_regions = Vec::with_capacity(changed_tables.len());
-        for disk_id in changed_tables {
-            let block_ref = geometry.allocator(&mut self.engine.bucket_alloc).alloc_region(
-                &mut self.write_points,
-                BucketKind::Node,
-                BUCKET_ALLOC_REGION_SIZE_LOG2,
-            )?;
+        allocate_table_regions(&mut self.engine.bucket_alloc, &mut self.write_points, geometry, &mut table_regions)?;
+        for (&disk_id, regions) in &table_regions {
+            let root = *regions.first().ok_or(EngineError::NotImplemented("a bucket alloc table takes at least one region"))?;
             let descriptor = self.pool.descriptors_mut().get_mut(disk_id).ok_or(mimisbrunnr_pool::PoolError::DiskNotFound(disk_id))?;
-            descriptor.buckets_root = Some(NodePtr::new(&[block_ref])?);
-            table_regions.push((disk_id, block_ref));
+            descriptor.buckets_root = Some(NodePtr::new(&[root])?);
         }
         let mut place = region_placer(
             &mut self.engine.bucket_alloc,
@@ -605,6 +640,9 @@ impl DiskEngine {
         );
         self.pool.descriptors_mut().flush_to_region(dev, &mut place, usize::from(METADATA_REPLICAS))?;
         drop(place);
+        // The descriptors' region may take the primary disk's table past its regions; added
+        // regions come after each root, which stays as the descriptors name it.
+        allocate_table_regions(&mut self.engine.bucket_alloc, &mut self.write_points, geometry, &mut table_regions)?;
         // The new regions count as live in the tables this checkpoint writes; should the root
         // not commit, they only leak until mount recounts live sectors.
         // TODO(ALLOCATION10): live sectors recounted from the committed root.
@@ -612,14 +650,24 @@ impl DiskEngine {
         for placed in self.placed.values() {
             allocator.region_reached(&placed.block_ref, placed.size_log2)?;
         }
-        for (_, block_ref) in &table_regions {
+        for block_ref in table_regions.values().flatten() {
             allocator.region_reached(block_ref, BUCKET_ALLOC_REGION_SIZE_LOG2)?;
         }
         let created_lsn = self.wal.next_lsn();
-        for (disk_id, block_ref) in table_regions {
-            let offset = geometry.addressing.block_offset(&block_ref)?;
+        for (disk_id, regions) in table_regions {
             let table = self.engine.bucket_alloc.get_mut(&disk_id).ok_or(mimisbrunnr_pool::PoolError::DiskNotFound(disk_id))?;
-            table.write_to_region(dev, offset, created_lsn)?;
+            let allocated = regions.len();
+            let mut regions = regions.into_iter();
+            // Reaching a region changes an entry's live sectors, never its key or size, so the
+            // tree takes the regions counted.
+            let mut place = |_: &RegionParams| -> Result<PlacedNode, mimisbrunnr_storage::StorageError> {
+                let block_ref = regions.next().ok_or(mimisbrunnr_storage::StorageError::RegionFull {
+                    used: (allocated as u64 + 1) << BUCKET_ALLOC_REGION_SIZE_LOG2,
+                    size: (allocated as u64) << BUCKET_ALLOC_REGION_SIZE_LOG2,
+                })?;
+                Ok(PlacedNode { offset: geometry.addressing.block_offset(&block_ref)?, created_lsn, block_ref })
+            };
+            table.write_to_tree(dev, &mut place)?;
         }
         // Freespace LRU: pool-scoped until ALLOCATION5 roots it per disk (ALLOCATION-DESIGN§1.4).
         self.engine
@@ -658,6 +706,7 @@ impl DiskEngine {
     pub fn load_index_state(&mut self) -> Result<(), EngineError> {
         // Migrated indices and tables first.
         load_all_regions(&mut self.engine, &self.primary_device, primary_addressing(&self.superblock), &self.root)?;
+        self.committed_table_regions = table_tree_regions(&self.engine.bucket_alloc);
 
         // Legacy CBOR blob (oplog + unix_paths + scalars + transient
         // blob map). Object/location/ontology/subscriptions/backpointer
@@ -862,12 +911,13 @@ impl DiskEngine {
             }
             new_root.set(tree, NodePtr::new(&[placed.block_ref])?)?;
         }
+        let mut rerooted_tables = Vec::new();
         for (disk_id, before) in table_roots_before {
             let now = self.pool.descriptors().get(disk_id).and_then(|descriptor| descriptor.buckets_root.as_ref());
-            if let Some(left) = before.filter(|before| Some(before) != now) {
-                replaced.extend(
-                    left.copies().iter().map(|&block_ref| PlacedRegion { block_ref, size_log2: BUCKET_ALLOC_REGION_SIZE_LOG2 }),
-                );
+            if before.as_ref() != now {
+                let left = self.committed_table_regions.get(&disk_id).into_iter().flatten();
+                replaced.extend(left.map(|&block_ref| PlacedRegion { block_ref, size_log2: BUCKET_ALLOC_REGION_SIZE_LOG2 }));
+                rerooted_tables.push((disk_id, now.is_some()));
             }
         }
         new_root.set_id_counter(IdKind::Term, self.engine.terms.next_term_id());
@@ -888,6 +938,12 @@ impl DiskEngine {
         new_root.lsn = lsn;
         self.root = new_root;
         self.placed.clear();
+        for (disk_id, rooted) in rerooted_tables {
+            match self.engine.bucket_alloc.get(&disk_id).filter(|_| rooted) {
+                Some(table) => self.committed_table_regions.insert(disk_id, table.tree_regions().to_vec()),
+                None => self.committed_table_regions.remove(&disk_id),
+            };
+        }
         // The table on disk still counts them until the next checkpoint writes it: a leak on
         // crash, never a region freed early.
         let mut allocator = RegionGeometry::of(&self.superblock).allocator(&mut self.engine.bucket_alloc);
@@ -1388,7 +1444,7 @@ impl DiskEngine {
 /// [`DiskEngine::open_read_only`] and [`DiskEngine::load_index_state`].
 ///
 /// Each tree is read from the region its root-list entry names (ENGINE-DESIGN§1.2); a tree
-/// the list does not name loads empty. Each disk's bucket alloc table is read from the region
+/// the list does not name loads empty. Each disk's bucket alloc table is read from the tree
 /// its committed descriptor's `buckets_root` names (ALLOCATION-DESIGN§1.2); the freespace LRU
 /// from its fixed area (TODO(ALLOCATION5)).
 fn load_all_regions(
@@ -1398,24 +1454,22 @@ fn load_all_regions(
     root: &RootList,
 ) -> Result<(), EngineError> {
     // The bucket alloc tables first, from the committed descriptors: every root slot, the
-    // descriptors' and the tables' own included, is checked against their resident generations.
+    // descriptors' and every node of the tables included, is checked against their resident
+    // generations once they are loaded.
     let mut tables = BTreeMap::new();
-    let mut table_refs = Vec::new();
     let descriptors_ref = root.first_copy(BtreeKind::DiskDescriptors);
     if !descriptors_ref.is_null() {
         let offset = addressing.block_offset(&descriptors_ref)?;
         let descriptors = DiskDescriptorSet::load_from_region(device.as_ref(), offset, usize::from(METADATA_REPLICAS))?;
+        let on_primary = |copy: &BlockRef| addressing.block_offset(copy).map(|_| (device.as_ref(), addressing.bucket_size_log2));
         for (disk_id, descriptor) in descriptors.iter() {
             if let Some(table_root) = &descriptor.buckets_root {
-                let table_ref = table_root.copies()[0];
-                let offset = addressing.block_offset(&table_ref)?;
-                tables.insert(disk_id, BucketAllocTable::load_from_region(device.as_ref(), offset, descriptor.bucket_count)?);
-                table_refs.push(table_ref);
+                tables.insert(disk_id, BucketAllocTable::load_from_tree(on_primary, table_root, descriptor.bucket_count)?);
             }
         }
     }
-    for table_ref in table_refs {
-        block_ref_offset(table_ref, addressing, &tables)?;
+    for table_ref in tables.values().flat_map(BucketAllocTable::tree_regions) {
+        block_ref_offset(*table_ref, addressing, &tables)?;
     }
     // The region `root` names for `tree`, or `None` for a tree never written.
     let region = |tree: BtreeKind| -> Result<Option<u64>, EngineError> {

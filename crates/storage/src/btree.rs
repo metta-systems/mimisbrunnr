@@ -3,15 +3,15 @@
 //! (BTREE-DESIGN§1.2), and a loaded node's pending entries, flushed as one
 //! appended run (BTREE-DESIGN§1.3).
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, ops::Range};
 
 use crate::{
-    block::BtreeKind,
+    block::{BLOCK_SIZE, BtreeKind},
     block_device::BlockDevice,
     error::StorageError,
     journal_pin::JournalPin,
-    node_ptr::NodePtr,
-    region::{Region, RegionKey, RegionParams, RunEntry, Value},
+    node_ptr::{NODE_PTR_COPY_SIZE, NodePtr},
+    region::{Region, RegionKey, RegionParams, RunEntry, Value, entries_blocks},
     root_pointer::BlockRef,
 };
 
@@ -91,6 +91,294 @@ impl<K: RegionKey + Clone> LoadedNode<K> {
         self.pin = JournalPin::default();
         Ok(written)
     }
+
+    /// Whether the node is due for compaction (BTREE-DESIGN§1.4); see [`Region::should_compact`].
+    pub fn should_compact(&self) -> bool {
+        self.region.should_compact()
+    }
+
+    /// Compact the node (BTREE-DESIGN§1.4): its live entries, the pending ones winning and
+    /// pending deletes dropped, as one run in a fresh region from `place`, or, when that run
+    /// would use more than half the region's blocks, split into the fewest leaves that each
+    /// use at most half, the entries spread evenly. Every whiteout is dropped: the node's runs
+    /// are all merged and no snapshot reads it yet (SNAPSHOTS-DESIGN§1.3). Returns the new
+    /// nodes in key order, each one level, kind and size as this one with the next `node_seq`;
+    /// the node itself is left as it was, its region freed by the owner once a checkpoint
+    /// commits a root that no longer reaches it.
+    pub fn compact<D: BlockDevice>(&self, device: &D, place: &mut NodePlacer<'_>) -> Result<Vec<WrittenNode<K>>, StorageError> {
+        let mut merged: BTreeMap<K, Vec<u8>> =
+            self.region.entries::<D, K>(device)?.into_iter().map(|(key, value)| (key, value.to_vec())).collect();
+        for (key, pending) in &self.pending {
+            match pending {
+                Some(value) => merged.insert(key.clone(), value.clone()),
+                None => merged.remove(key),
+            };
+        }
+        let entries: Vec<(K, RunEntry<'_>)> = merged.iter().map(|(key, value)| (key.clone(), RunEntry::Value(value))).collect();
+        let header = self.region.header();
+        let params = RegionParams {
+            kind: BtreeKind::from_u16(header.pre.kind)?,
+            level: header.level,
+            region_size_log2: header.region_size_log2,
+            node_seq: header.node_seq + 1,
+            created_lsn: 0,
+        };
+        let fill = if header.level == 0 { LeafFill::Half } else { LeafFill::Full };
+        let journal_seq = self.region.journal_seq().max(self.pin.lsn_max);
+        write_levels(device, params, fill, journal_seq, &entries, false, place)
+    }
+}
+
+/// A fresh region a [`NodePlacer`] allocated for one node.
+#[derive(Clone, Copy, Debug)]
+pub struct PlacedNode {
+    /// Byte offset of the region on the device the tree is written to.
+    pub offset: u64,
+    /// The journal LSN to record as the region's `created_lsn`.
+    pub created_lsn: u64,
+    /// The reference the node's parent, or its root slot, names it by.
+    pub block_ref: BlockRef,
+}
+
+/// Where a tree's new nodes go: a freshly allocated region of the size `params` names, for a
+/// node at `params.level`.
+pub type NodePlacer<'a> = dyn FnMut(&RegionParams) -> Result<PlacedNode, StorageError> + 'a;
+
+/// How full a write packs leaves (BTREE-DESIGN§1.2, BTREE-DESIGN§1.4); inner nodes are always
+/// packed full.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeafFill {
+    /// As many entries as the region holds: a tree written whole.
+    Full,
+    /// At most half the region's blocks, the entries spread evenly: a compacted leaf, which
+    /// then has room for several runs.
+    Half,
+}
+
+/// A node just written.
+#[derive(Debug)]
+pub struct WrittenNode<K> {
+    /// Its smallest key, the separator its parent holds it under; `None` for the one empty
+    /// leaf of an empty tree.
+    pub first_key: Option<K>,
+    /// The pointer its parent, or its root slot, holds.
+    pub pointer: NodePtr,
+    /// Its region, as written.
+    pub region: Region,
+}
+
+/// Write a tree whole (BTREE-DESIGN§1.2): `entries` (ascending, distinct keys) in full leaves
+/// of `params`'s kind and size, under full inner nodes up to one root, each node in a fresh
+/// region from `place`. `params.level` must be 0 and `params.created_lsn` is taken from each
+/// placement. The regions are placed before any is written, the root first and then each level
+/// below it left to right, so a writer that must allocate them up front knows the root is the
+/// first of [`tree_node_count`]. An empty tree is one empty leaf. Returns the root.
+pub fn write_tree<D: BlockDevice, K: RegionKey + Clone>(
+    device: &D,
+    params: RegionParams,
+    entries: &[(K, RunEntry<'_>)],
+    place: &mut NodePlacer<'_>,
+) -> Result<WrittenNode<K>, StorageError> {
+    let mut top = write_levels(device, params, LeafFill::Full, 0, entries, true, place)?;
+    top.pop().ok_or(StorageError::RegionCorrupt("a tree write yields one root"))
+}
+
+/// The nodes [`write_tree`] writes for `entries` in regions of `2^region_size_log2` bytes.
+pub fn tree_node_count<K: RegionKey + Clone>(region_size_log2: u8, entries: &[(K, RunEntry<'_>)]) -> Result<usize, StorageError> {
+    Ok(plan_levels(region_size_log2, LeafFill::Full, entries, true)?.iter().map(Vec::len).sum())
+}
+
+/// Copy the path above a child that moved (BTREE-DESIGN§1.4). `path` holds the inner nodes
+/// from the root down to the child's parent, each with the separator it holds the next node
+/// down under, the last one the moved child's; `children` replaced the child, in key order.
+/// From the parent up, each node is written whole into fresh regions from `place`, the entry
+/// it held the node below under replaced by the new nodes' entries, and split into full nodes
+/// when they do not fit; a root that splits, or a moved root that split, gains an inner node
+/// above it. An empty child is dropped from its parent. Returns the new root; the path's old
+/// regions and the moved child's are the caller's to free once a checkpoint commits it.
+pub fn rewrite_path<D: BlockDevice, K: RegionKey + Clone>(
+    device: &D,
+    path: &[(Region, K)],
+    children: Vec<WrittenNode<K>>,
+    place: &mut NodePlacer<'_>,
+) -> Result<WrittenNode<K>, StorageError> {
+    let mut replacement = children;
+    if path.is_empty() && replacement.len() == 1 {
+        return replacement.pop().ok_or(StorageError::RegionCorrupt("a tree write yields one root"));
+    }
+    let child_entries = |nodes: &[WrittenNode<K>]| -> Vec<(K, Vec<u8>)> {
+        nodes.iter().filter_map(|node| node.first_key.clone().map(|key| (key, node.pointer.to_bytes()))).collect()
+    };
+    if path.is_empty() {
+        let first = replacement.first().ok_or(StorageError::RegionCorrupt("a moved node yields at least one node"))?;
+        let header = first.region.header();
+        let params = RegionParams {
+            kind: BtreeKind::from_u16(header.pre.kind)?,
+            level: header.level + 1,
+            region_size_log2: header.region_size_log2,
+            node_seq: 0,
+            created_lsn: 0,
+        };
+        let entries = child_entries(&replacement);
+        let run: Vec<(K, RunEntry<'_>)> = entries.iter().map(|(key, value)| (key.clone(), RunEntry::Value(value))).collect();
+        replacement = write_levels(device, params, LeafFill::Full, 0, &run, true, place)?;
+    }
+    for (depth, (node, separator)) in path.iter().enumerate().rev() {
+        let mut entries: BTreeMap<K, Vec<u8>> =
+            node.entries::<D, K>(device)?.into_iter().map(|(key, value)| (key, value.to_vec())).collect();
+        if entries.remove(separator).is_none() {
+            return Err(StorageError::RegionCorrupt("no child under the separator on the path"));
+        }
+        entries.extend(child_entries(&replacement));
+        let header = node.header();
+        let params = RegionParams {
+            kind: BtreeKind::from_u16(header.pre.kind)?,
+            level: header.level,
+            region_size_log2: header.region_size_log2,
+            node_seq: header.node_seq + 1,
+            created_lsn: 0,
+        };
+        let run: Vec<(K, RunEntry<'_>)> = entries.iter().map(|(key, value)| (key.clone(), RunEntry::Value(value))).collect();
+        replacement = write_levels(device, params, LeafFill::Full, 0, &run, depth == 0, place)?;
+    }
+    replacement.pop().ok_or(StorageError::RegionCorrupt("a tree write yields one root"))
+}
+
+/// Blocks after block 0 a node packed per `fill` may use in a region of `2^region_size_log2`
+/// bytes.
+fn node_capacity(region_size_log2: u8, fill: LeafFill) -> u64 {
+    let total_blocks = 1u64 << region_size_log2.saturating_sub(12);
+    match fill {
+        LeafFill::Full => total_blocks - 1,
+        LeafFill::Half => (total_blocks / 2).saturating_sub(1),
+    }
+}
+
+/// `entries` cut into the fewest consecutive nodes whose runs use at most `capacity` blocks
+/// each, as index ranges; with `spread`, the same number of nodes of even entry counts when
+/// those fit. No entries make one empty node; an entry no node holds is
+/// [`StorageError::RegionFull`].
+fn pack<K: RegionKey>(entries: &[(K, RunEntry<'_>)], capacity: u64, spread: bool) -> Result<Vec<Range<usize>>, StorageError> {
+    if entries.is_empty() {
+        return Ok(vec![Range { start: 0, end: 0 }]);
+    }
+    let fits = |range: Range<usize>| -> Result<bool, StorageError> { Ok(entries_blocks(&entries[range])? <= capacity) };
+    let mut nodes = Vec::new();
+    let mut start = 0;
+    while start < entries.len() {
+        // The longest run of the remaining entries that fits: double its length until it does
+        // not, then binary search, so each probe is at most twice the node's entries.
+        let remaining = entries.len() - start;
+        let (mut fitting, mut too_long) = (0, remaining + 1);
+        let mut probe = 1;
+        while probe <= remaining {
+            if !fits(start..start + probe)? {
+                too_long = probe;
+                break;
+            }
+            fitting = probe;
+            probe *= 2;
+        }
+        while fitting + 1 < too_long {
+            let middle = (fitting + too_long) / 2;
+            if fits(start..start + middle)? {
+                fitting = middle;
+            } else {
+                too_long = middle;
+            }
+        }
+        if fitting == 0 {
+            return Err(StorageError::RegionFull {
+                used: entries_blocks(&entries[start..=start])? * BLOCK_SIZE as u64,
+                size: capacity * BLOCK_SIZE as u64,
+            });
+        }
+        nodes.push(start..start + fitting);
+        start += fitting;
+    }
+    if spread && nodes.len() > 1 {
+        let count = nodes.len();
+        let even: Vec<Range<usize>> =
+            (0..count).map(|index| index * entries.len() / count..(index + 1) * entries.len() / count).collect();
+        let mut all_fit = true;
+        for range in &even {
+            if !fits(range.clone())? {
+                all_fit = false;
+                break;
+            }
+        }
+        if all_fit {
+            return Ok(even);
+        }
+    }
+    Ok(nodes)
+}
+
+/// The nodes of each level a write of `entries` builds, bottom first, as ranges of that
+/// level's entries: the given level packed per `fill`, then — with `to_root` — full inner
+/// levels until one node remains. An inner entry's value is a one-copy `NodePtr`, so its
+/// level's layout is known before its children are placed.
+fn plan_levels<K: RegionKey + Clone>(
+    region_size_log2: u8,
+    fill: LeafFill,
+    entries: &[(K, RunEntry<'_>)],
+    to_root: bool,
+) -> Result<Vec<Vec<Range<usize>>>, StorageError> {
+    let mut levels = vec![pack(entries, node_capacity(region_size_log2, fill), fill == LeafFill::Half)?];
+    let mut first_keys: Vec<K> = levels[0].iter().filter_map(|range| entries.get(range.start).map(|(key, _)| key.clone())).collect();
+    let placeholder = [0u8; NODE_PTR_COPY_SIZE];
+    while to_root && first_keys.len() > 1 {
+        let inner: Vec<(K, RunEntry<'_>)> = first_keys.iter().map(|key| (key.clone(), RunEntry::Value(&placeholder))).collect();
+        let nodes = pack(&inner, node_capacity(region_size_log2, LeafFill::Full), false)?;
+        first_keys = nodes.iter().map(|range| first_keys[range.start].clone()).collect();
+        levels.push(nodes);
+    }
+    Ok(levels)
+}
+
+/// Write `entries` as nodes at `params.level` packed per `fill`, then — with `to_root` — the
+/// inner levels above them (see [`plan_levels`]), each node in a fresh region from `place`,
+/// its runs at `journal_seq`. Every node is placed before any is written: the top level first,
+/// then each level below, left to right. Returns the top level's nodes in key order.
+fn write_levels<D: BlockDevice, K: RegionKey + Clone>(
+    device: &D,
+    params: RegionParams,
+    fill: LeafFill,
+    journal_seq: u64,
+    entries: &[(K, RunEntry<'_>)],
+    to_root: bool,
+    place: &mut NodePlacer<'_>,
+) -> Result<Vec<WrittenNode<K>>, StorageError> {
+    let levels = plan_levels(params.region_size_log2, fill, entries, to_root)?;
+    let level_params = |height: usize| RegionParams { level: params.level + height as u8, ..params };
+    let mut placements: Vec<Vec<PlacedNode>> = vec![Vec::new(); levels.len()];
+    for (height, nodes) in levels.iter().enumerate().rev() {
+        for _ in nodes {
+            placements[height].push(place(&level_params(height))?);
+        }
+    }
+    let write = |height: usize, run: &[(K, RunEntry<'_>)], placed: &PlacedNode| -> Result<WrittenNode<K>, StorageError> {
+        let params = RegionParams { created_lsn: placed.created_lsn, ..level_params(height) };
+        let mut region = Region::create(device, placed.offset, params, &[])?;
+        region.append_entries(device, if height == 0 { journal_seq } else { 0 }, run)?;
+        Ok(WrittenNode { first_key: run.first().map(|(key, _)| key.clone()), pointer: NodePtr::new(&[placed.block_ref])?, region })
+    };
+    let mut written: Vec<WrittenNode<K>> = levels[0]
+        .iter()
+        .zip(&placements[0])
+        .map(|(range, placed)| write(0, &entries[range.clone()], placed))
+        .collect::<Result<_, _>>()?;
+    for (height, nodes) in levels.iter().enumerate().skip(1) {
+        let children: Vec<(K, Vec<u8>)> =
+            written.iter().filter_map(|node| node.first_key.clone().map(|key| (key, node.pointer.to_bytes()))).collect();
+        let inner: Vec<(K, RunEntry<'_>)> = children.iter().map(|(key, value)| (key.clone(), RunEntry::Value(value))).collect();
+        written = nodes
+            .iter()
+            .zip(&placements[height])
+            .map(|(range, placed)| write(height, &inner[range.clone()], placed))
+            .collect::<Result<_, _>>()?;
+    }
+    Ok(written)
 }
 
 /// The value stored for `key` in the tree whose root node `root` names, or
@@ -129,6 +417,46 @@ pub fn tree_lookup<'device, D: BlockDevice + 'device, K: RegionKey>(
         }
         (device, node) = (child_device, child);
     }
+}
+
+/// Every live entry of the tree whose root node `root` names, in key order, read leaf by leaf
+/// through `resolve`, with the checks and errors of [`tree_lookup`].
+pub fn tree_entries<'device, D: BlockDevice + 'device, K: RegionKey>(
+    resolve: impl Fn(&BlockRef) -> Result<(&'device D, u8), StorageError>,
+    root: &NodePtr,
+    kind: BtreeKind,
+    replicas: usize,
+) -> Result<Vec<(K, Value)>, StorageError> {
+    let (device, node) = open_node(&resolve, root, kind)?;
+    let mut entries = Vec::new();
+    collect_entries(&resolve, device, &node, kind, replicas, &mut entries)?;
+    Ok(entries)
+}
+
+fn collect_entries<'device, D: BlockDevice + 'device, K: RegionKey>(
+    resolve: &impl Fn(&BlockRef) -> Result<(&'device D, u8), StorageError>,
+    device: &'device D,
+    node: &Region,
+    kind: BtreeKind,
+    replicas: usize,
+    out: &mut Vec<(K, Value)>,
+) -> Result<(), StorageError> {
+    let level = node.header().level;
+    if level == 0 {
+        out.extend(node.entries::<D, K>(device)?);
+        return Ok(());
+    }
+    for (separator, pointer) in node.entries::<D, K>(device)? {
+        let (child_device, child) = open_node(resolve, &NodePtr::decode(&pointer, replicas)?, kind)?;
+        if child.header().level + 1 != level {
+            return Err(StorageError::RegionCorrupt("child level is not one below its parent's"));
+        }
+        if child.first_key::<K>()?.is_some_and(|first| first < separator) {
+            return Err(StorageError::RegionCorrupt("child's first key is below its separator"));
+        }
+        collect_entries(resolve, child_device, &child, kind, replicas, out)?;
+    }
+    Ok(())
 }
 
 /// Open the first copy of `pointer` that resolves and whose region loads; when none does and a
@@ -467,5 +795,212 @@ mod tests {
             builder.lookup(&root, &ChunkHash([1, 0, 0, 0])),
             Err(StorageError::NoReplicaVerified { replicas: 1 })
         ));
+    }
+
+    // ----- Compaction and split trees -----
+
+    /// Fresh regions one after another from `next`, each in its own place and with its own
+    /// `created_lsn`, in buckets at generation 1.
+    fn consecutive_nodes(next: &mut u64) -> impl FnMut(&RegionParams) -> Result<PlacedNode, StorageError> + '_ {
+        move |params: &RegionParams| {
+            let offset = *next;
+            *next += 1 << params.region_size_log2;
+            Ok(PlacedNode { offset, created_lsn: offset, block_ref: BlockRef::from_byte_offset(0, offset, BUCKET_SIZE_LOG2, 1)? })
+        }
+    }
+
+    fn big_device(dir: &TempDir) -> FileBlockDevice {
+        FileBlockDevice::open(&dir.path().join("split.img"), 64 << 20).unwrap()
+    }
+
+    fn lookup_in<K: RegionKey>(device: &FileBlockDevice, root: &NodePtr, kind: BtreeKind, key: &K) -> Option<Vec<u8>> {
+        tree_lookup(|_| Ok((device, BUCKET_SIZE_LOG2)), root, kind, 1, key).unwrap().map(|value| value.to_vec())
+    }
+
+    fn value_of(key: u64, width: usize) -> Vec<u8> {
+        let mut value = vec![key as u8; width];
+        value[..8].copy_from_slice(&key.to_le_bytes());
+        value
+    }
+
+    /// A forward-kind leaf in a fresh 256 KiB region at `offset`, holding `keys` with
+    /// `width`-byte values, flushed as one run.
+    fn leaf_of(device: &FileBlockDevice, offset: u64, keys: impl Iterator<Item = u64>, width: usize) -> LoadedNode<u64> {
+        let params = RegionParams { kind: BtreeKind::Forward, level: 0, region_size_log2: 18, node_seq: 3, created_lsn: offset };
+        let mut node = LoadedNode::create(device, offset, params).unwrap();
+        for key in keys {
+            node.insert(key, value_of(key, width), key + 1);
+        }
+        node.flush(device).unwrap();
+        node
+    }
+
+    #[test]
+    fn a_node_is_due_for_compaction_past_four_runs_or_three_quarters_of_its_blocks() {
+        let dir = TempDir::new().unwrap();
+        let device = big_device(&dir);
+        let mut node = leaf_of(&device, 0, 0..10, 16);
+        for run in 1..4u64 {
+            node.insert(run, vec![1; 16], 100 + run);
+            node.flush(&device).unwrap();
+        }
+        assert_eq!(node.region().run_count(), 4);
+        assert!(!node.should_compact(), "four runs over few blocks");
+        node.insert(5, vec![2; 16], 200);
+        node.flush(&device).unwrap();
+        assert!(node.should_compact(), "a fifth run");
+
+        // 64 blocks: 20 entries of 200 bytes per data block.
+        let three_quarters = leaf_of(&device, 1 << 20, 0..20 * 50, 200);
+        assert_eq!(three_quarters.region().run_count(), 1);
+        assert_eq!(three_quarters.region().next_block(), 52);
+        assert!(three_quarters.should_compact());
+        let under = leaf_of(&device, 2 << 20, 0..20 * 46, 200);
+        assert_eq!(under.region().next_block(), 48);
+        assert!(!under.should_compact(), "exactly three quarters");
+    }
+
+    #[test]
+    fn compaction_merges_every_run_and_pending_entry_into_one_run_without_whiteouts() {
+        let dir = TempDir::new().unwrap();
+        let device = big_device(&dir);
+        let mut node = leaf_of(&device, 0, 0..100, 16);
+        node.remove(0, 200);
+        node.insert(50, vec![7; 16], 201);
+        node.flush(&device).unwrap();
+        node.remove(1, 202);
+        node.insert(1_000, vec![8; 16], 203);
+        assert_eq!(node.region().run_count(), 2);
+        assert_eq!(node.region().first_key::<u64>().unwrap(), Some(0), "the whiteout of 0 is still a key");
+
+        let mut next = 1 << 20;
+        let compacted = node.compact(&device, &mut consecutive_nodes(&mut next)).unwrap();
+        assert_eq!(compacted.len(), 1);
+        let leaf = &compacted[0];
+        assert_eq!(leaf.region.run_count(), 1, "one run");
+        assert_eq!(leaf.region.header().node_seq, 4, "the next node_seq");
+        assert_eq!(leaf.region.journal_seq(), 203, "the newest LSN merged");
+        assert_eq!(leaf.first_key, Some(2), "whiteouts dropped: 0 and 1 are no longer keys");
+        assert_eq!(leaf.region.first_key::<u64>().unwrap(), Some(2));
+        let reopened = Region::open(&device, leaf.region.offset(), BtreeKind::Forward).unwrap();
+        let entries: Vec<(u64, Vec<u8>)> =
+            reopened.entries::<_, u64>(&device).unwrap().into_iter().map(|(key, value)| (key, value.to_vec())).collect();
+        let mut expected: Vec<(u64, Vec<u8>)> = (2..100).map(|key| (key, value_of(key, 16))).collect();
+        expected[48].1 = vec![7; 16];
+        expected.push((1_000, vec![8; 16]));
+        assert_eq!(entries, expected);
+        assert_eq!(node.lookup(&device, &0).unwrap(), None, "the node itself is left as it was");
+        assert_eq!(Region::open(&device, 0, BtreeKind::Forward).unwrap().run_count(), 2);
+    }
+
+    #[test]
+    fn a_node_past_half_its_region_splits_into_even_leaves_at_most_half_full_under_a_new_root() {
+        let dir = TempDir::new().unwrap();
+        let device = big_device(&dir);
+        let keys = 0..19 * 46;
+        let node = leaf_of(&device, 0, keys.clone(), 200);
+        let mut next = 1 << 20;
+        let mut place = consecutive_nodes(&mut next);
+        let leaves = node.compact(&device, &mut place).unwrap();
+        assert_eq!(leaves.len(), 2, "the fewest leaves at most half full");
+        let counts: Vec<usize> = leaves.iter().map(|leaf| leaf.region.entries::<_, u64>(&device).unwrap().len()).collect();
+        assert!(counts[0].abs_diff(counts[1]) <= 1, "spread evenly: {counts:?}");
+        for leaf in &leaves {
+            assert!(leaf.region.next_block() <= 32, "{} of 64 blocks", leaf.region.next_block());
+            assert_eq!(leaf.region.run_count(), 1);
+            assert!(!leaf.region.should_compact());
+        }
+
+        let root = rewrite_path(&device, &[], leaves, &mut place).unwrap();
+        assert_eq!(root.region.header().level, 1, "a moved root that split gains an inner node");
+        for key in keys {
+            assert_eq!(lookup_in(&device, &root.pointer, BtreeKind::Forward, &key), Some(value_of(key, 200)), "{key}");
+        }
+        assert_eq!(lookup_in::<u64>(&device, &root.pointer, BtreeKind::Forward, &10_000), None);
+
+        // Every copy passes the dereference check against generation 1; a bucket reused since fails the read.
+        let mut generations = crate::alloc::BucketAllocTable::new();
+        for bucket_no in 0..64 {
+            let generation = if bucket_no == 1 { 2 } else { 1 };
+            generations.insert(bucket_no, crate::alloc::BucketAllocEntry::new(generation, crate::alloc::BucketKind::Node, 0, 0));
+        }
+        let checked = |copy: &BlockRef| generations.check(copy).map(|()| (&device, BUCKET_SIZE_LOG2));
+        assert!(matches!(
+            tree_lookup(checked, &root.pointer, BtreeKind::Forward, 1, &0u64),
+            Err(StorageError::StaleBlockRef { expected: 1, actual: 2 })
+        ));
+    }
+
+    #[test]
+    fn a_moved_child_rewrites_its_parent_and_the_old_root_still_reads_the_old_tree() {
+        let dir = TempDir::new().unwrap();
+        let device = big_device(&dir);
+        let entries: Vec<(u64, Vec<u8>)> = (0..19 * 200).map(|key| (key * 2, value_of(key * 2, 200))).collect();
+        let run: Vec<(u64, RunEntry<'_>)> = entries.iter().map(|(key, value)| (*key, RunEntry::Value(value))).collect();
+        let params = RegionParams { kind: BtreeKind::Forward, level: 0, region_size_log2: 18, node_seq: 0, created_lsn: 0 };
+        let mut next = 0;
+        let mut place = consecutive_nodes(&mut next);
+        let old_root = write_tree(&device, params, &run, &mut place).unwrap();
+        assert_eq!(old_root.region.header().level, 1);
+        let children = old_root.region.entries::<_, u64>(&device).unwrap();
+        assert_eq!(children.len(), 4, "full leaves of about 1 200 entries");
+
+        // The second leaf takes an insert, compacts, and splits.
+        let (separator, pointer) = &children[1];
+        let child_ref = NodePtr::decode(pointer, 1).unwrap().copies()[0];
+        let mut child = LoadedNode::<u64>::open(&device, child_ref.byte_offset(BUCKET_SIZE_LOG2), BtreeKind::Forward).unwrap();
+        child.insert(separator + 1, b"new".to_vec(), 500);
+        let moved = child.compact(&device, &mut place).unwrap();
+        assert_eq!(moved.len(), 3, "a full leaf of 1 241 entries splits into leaves of at most 600");
+        let new_root = rewrite_path(&device, &[(old_root.region.clone(), *separator)], moved, &mut place).unwrap();
+        assert_eq!(new_root.region.header().level, 1);
+        assert_eq!(new_root.region.entries::<_, u64>(&device).unwrap().len(), 3 + 3);
+
+        assert_eq!(lookup_in(&device, &new_root.pointer, BtreeKind::Forward, &(separator + 1)), Some(b"new".to_vec()));
+        assert_eq!(lookup_in::<u64>(&device, &old_root.pointer, BtreeKind::Forward, &(separator + 1)), None, "the old root is untouched");
+        for (key, value) in &entries {
+            assert_eq!(lookup_in(&device, &new_root.pointer, BtreeKind::Forward, key).as_ref(), Some(value), "{key}");
+            assert_eq!(lookup_in(&device, &old_root.pointer, BtreeKind::Forward, key).as_ref(), Some(value), "{key}");
+        }
+        let walked = tree_entries::<_, u64>(|_| Ok((&device, BUCKET_SIZE_LOG2)), &new_root.pointer, BtreeKind::Forward, 1).unwrap();
+        assert_eq!(walked.len(), entries.len() + 1);
+    }
+
+    #[test]
+    fn a_tree_whose_inner_entries_overflow_a_node_gains_a_level() {
+        let dir = TempDir::new().unwrap();
+        let device = big_device(&dir);
+        // 16 KiB regions: three blocks after block 0, so four 1 500-byte values per leaf and
+        // about 270 children per inner node.
+        let keys: Vec<DictionaryShapedKey> = {
+            let mut keys: Vec<DictionaryShapedKey> = (0..3_000).map(dictionary_key).collect();
+            keys.sort();
+            keys
+        };
+        let values: Vec<Vec<u8>> = (0..keys.len()).map(|index| vec![index as u8; 1_500]).collect();
+        let run: Vec<(DictionaryShapedKey, RunEntry<'_>)> =
+            keys.iter().zip(&values).map(|(key, value)| (*key, RunEntry::Value(value))).collect();
+        let params = RegionParams { kind: BtreeKind::TermDictionary, level: 0, region_size_log2: 14, node_seq: 0, created_lsn: 0 };
+        let count = tree_node_count(14, &run).unwrap();
+        let mut next = 0;
+        let root = write_tree(&device, params, &run, &mut consecutive_nodes(&mut next)).unwrap();
+        assert_eq!(root.region.header().level, 2, "leaves, inner nodes, one root");
+        assert_eq!(next, count as u64 * (1 << 14), "the count names every region written");
+        assert_eq!(root.region.offset(), 0, "the root is placed first");
+        for (key, value) in keys.iter().zip(&values) {
+            assert_eq!(lookup_in(&device, &root.pointer, BtreeKind::TermDictionary, key).as_ref(), Some(value));
+        }
+    }
+
+    #[test]
+    fn an_empty_tree_is_one_empty_leaf() {
+        let dir = TempDir::new().unwrap();
+        let device = big_device(&dir);
+        let params = RegionParams { kind: BtreeKind::Forward, level: 0, region_size_log2: 18, node_seq: 0, created_lsn: 0 };
+        assert_eq!(tree_node_count::<u64>(18, &[]).unwrap(), 1);
+        let mut next = 0;
+        let root = write_tree::<_, u64>(&device, params, &[], &mut consecutive_nodes(&mut next)).unwrap();
+        assert_eq!((root.first_key, root.region.header().level, root.region.run_count()), (None, 0, 0));
+        assert!(tree_entries::<_, u64>(|_| Ok((&device, BUCKET_SIZE_LOG2)), &root.pointer, BtreeKind::Forward, 1).unwrap().is_empty());
     }
 }

@@ -2536,7 +2536,7 @@ fn r1b4_bucket_alloc_table_persists_across_commit_drop_open() {
 
 #[test]
 fn a_committed_root_slot_whose_bucket_generation_moved_on_fails_the_mount_with_stale_block_ref() {
-    use mimisbrunnr_storage::{BtreeKind, BucketAllocTable, StorageError};
+    use mimisbrunnr_storage::{BtreeKind, BucketAllocTable, PlacedNode, StorageError};
     let (setup, device) = small_memory_pool();
     let mut de = create_on_memory(setup, &device);
     de.create_object(SYNC).unwrap();
@@ -2544,17 +2544,21 @@ fn a_committed_root_slot_whose_bucket_generation_moved_on_fails_the_mount_with_s
     let slot = de.committed_root().first_copy(BtreeKind::ObjectTable);
     assert!(!slot.is_null());
     let (_, descriptor) = de.pool.descriptors().iter().find(|(disk_id, _)| *disk_id == de.superblock.disk_id).unwrap();
-    let table_offset = descriptor.buckets_root.as_ref().unwrap().copies()[0].byte_offset(de.superblock.bucket_size_log2);
+    let table_root = descriptor.buckets_root.clone().unwrap();
+    let bucket_size_log2 = de.superblock.bucket_size_log2;
+    let table_offset = table_root.copies()[0].byte_offset(bucket_size_log2);
     let bucket_count = descriptor.bucket_count;
     drop(de);
     open_on_memory(&device); // the untampered pool mounts
 
     // The slot's bucket reused since: its generation one past the slot's.
-    let mut table = BucketAllocTable::load_from_region(&device, table_offset, bucket_count).unwrap();
+    let mut table = BucketAllocTable::load_from_tree(|_| Ok((&device, bucket_size_log2)), &table_root, bucket_count).unwrap();
+    assert_eq!(table.tree_regions().len(), 1, "a small pool's table is one leaf");
     let mut entry = *table.get(slot.bucket_no).unwrap();
     entry.generation += 1;
     table.insert(slot.bucket_no, entry);
-    table.write_to_region(&device, table_offset, 1).unwrap();
+    let mut over_the_root = |_: &_| Ok(PlacedNode { offset: table_offset, created_lsn: 1, block_ref: table_root.copies()[0] });
+    table.write_to_tree(&device, &mut over_the_root).unwrap();
     let mounted = DiskEngine::open_on(PoolManager::open_with(&[DeviceSpec::whole("memory0")], |_| Ok(device.clone())).unwrap());
     let expected = slot.generation;
     assert!(

@@ -156,8 +156,8 @@ other than the one listed for the `kind` are decode errors.
 descriptors, placement rules and cluster peers have no journal ops. An administrative command
 applies its change to those trees and forces a checkpoint (JOURNAL-DESIGN§1.5) before it
 returns; the change is durable exactly when that checkpoint is, and a crash before it leaves the
-pool as it was. The checkpoint writes each changed tree whole into a new region that only the new
-root list names, never appending to the committed region, which is freed once the new root
+pool as it was. The checkpoint writes each changed tree whole into new regions that only the new
+root list names, never appending to the committed ones, which are freed once the new root
 commits. A change whose checkpoint fails is undone in memory, so no later checkpoint commits it. These changes are rare, so a checkpoint each costs nothing that matters.
 Consequences that touch other state go through the ordinary paths: an `add-disk` or a new
 placement rule enqueues reconcile work in the same checkpoint, and the moves it causes are

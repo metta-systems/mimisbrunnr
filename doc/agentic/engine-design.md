@@ -213,7 +213,8 @@ replication: every node holds all metadata, and R still protects each node's own
 
 1. Flush every dirty tree up to the checkpoint LSN: append runs or page runs, compacting where
    BTREE-DESIGN§1.4 says, to all R copies (bucket opens journalled, ALLOCATION-DESIGN§1.5); a
-   tree with no journal ops is written whole into a new region instead (POOL-DESIGN§1.2).
+   tree with no journal ops is written whole into new regions instead (BTREE-DESIGN§1.2,
+   POOL-DESIGN§1.2).
 2. Commit a jset containing a `Checkpoint` entry with the new root list (JOURNAL-DESIGN§1.5),
    under the usual write barrier.
 3. Later jsets carry `last_seq` at or after this checkpoint (unless pins or retention hold it
