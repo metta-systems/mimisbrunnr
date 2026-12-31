@@ -196,17 +196,35 @@ fn a_full_region_compacts_into_a_fresh_one_with_the_newest_pages() {
             Err(other) => panic!("unexpected error {other:?}"),
         }
     }
-    let fresh = region.compact_into(&device, REGION_BYTES as u64, params(2)).unwrap();
+    let changed = page_filled_with(200);
+    let fresh = region.compact_into(&device, REGION_BYTES as u64, params(2), 300, &[(3, &changed)]).unwrap();
     assert_eq!(fresh.run_count(), 1);
     assert_eq!(fresh.kind_header(), &[7, 7]);
     assert!(fresh.is_head_of_chain());
-    for page_no in 0..4u16 {
+    assert_eq!(first_byte(&fresh.read_page(&device, 3).unwrap()), 200, "a changed page's new contents");
+    for page_no in 0..3u16 {
         assert_eq!(
             first_byte(&fresh.read_page(&device, page_no).unwrap()),
             first_byte(&region.read_page(&device, page_no).unwrap()),
         );
     }
     assert_eq!(fresh.next_block(), 1 + 1 + 4, "one run of the four live pages");
+}
+
+#[test]
+fn page_runs_newer_than_the_root_are_left_out_and_the_region_takes_no_more() {
+    let device = RecordingDevice::new(REGION_BYTES);
+    let mut region = PageRegion::create(&device, 0, params(1), 48, true, &[]).unwrap();
+    for lsn in [10, 21, 22] {
+        region.write_pages(&device, lsn, &[(0, &page_filled_with(lsn as u8))]).unwrap();
+    }
+    let mut committed = PageRegion::open_as_of(&device, 0, BtreeKind::ObjectTable, 20).unwrap();
+    assert!(committed.has_dropped_runs());
+    assert_eq!(first_byte(&committed.read_page(&device, 0).unwrap()), 10);
+    assert!(matches!(committed.write_pages(&device, 23, &[(0, &page_filled_with(23))]), Err(StorageError::RegionFull { .. })));
+    let whole = PageRegion::open_as_of(&device, 0, BtreeKind::ObjectTable, 22).unwrap();
+    assert!(!whole.has_dropped_runs());
+    assert_eq!(first_byte(&whole.read_page(&device, 0).unwrap()), 22);
 }
 
 #[test]

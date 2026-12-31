@@ -18,7 +18,7 @@ use std::{
 
 use {
     mimisbrunnr_storage::{
-        BlockDevice, BtreeKind, JournalPin, NodePtr, StorageError,
+        BlockDevice, BtreeKind, JournalPin, NodePtr, StorageError, TreeRegions,
         region::{FieldKind, Placer, RefCheck, RegionKey, RegionParams},
     },
     mimisbrunnr_types::ObjectId,
@@ -26,7 +26,7 @@ use {
 
 use crate::{
     error::IndexError,
-    live_tree::{LiveTree, TreeRegions},
+    live_tree::LiveTree,
 };
 
 /// Spacing between ordered positions after appending or renumbering.

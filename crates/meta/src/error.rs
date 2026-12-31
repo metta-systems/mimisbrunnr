@@ -1,10 +1,4 @@
 //! `MetaError` — public error type for the `mimisbrunnr-meta` crate.
-//!
-//! This phase only implements the on-disk struct definitions, address-translation
-//! helpers, and in-memory placeholder tables; consequently the error variants
-//! are limited to decoding / parsing failures. Storage- and journal-level
-//! variants will be added in a later rewrite phase along with the live radix
-//! tree / B+ tree integration.
 
 use {mimisbrunnr_storage::StorageError, thiserror::Error};
 
@@ -55,17 +49,5 @@ pub enum MetaError {
         needed: usize,
         /// Bytes actually supplied.
         got: usize,
-    },
-
-
-    /// An object id (or local sequence) overflowed the radix tree's
-    /// addressable range at the requested `root_level`. The caller should
-    /// grow the tree first (METADATA-DESIGN§1 "Tree growth").
-    #[error("oid_local {oid_local} exceeds radix tree range at root_level {root_level}")]
-    OidOutOfRange {
-        /// The local sequence (low 48 bits of `ObjectId`) that did not fit.
-        oid_local: u64,
-        /// The root-level depth for which the translation was attempted.
-        root_level: u8,
     },
 }

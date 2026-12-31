@@ -38,12 +38,11 @@ Independent of each other unless an order is given.
 
 ### 4. Copy-on-write allocation
 
-1. [METADATA1](metadata-implementation-plan.md) — multi-level radix per origin node.
-2. [ENGINE4](engine-implementation-plan.md) — retire zones and fixed areas.
-3. [SUBSCRIPTION1](subscriptions-implementation-plan.md) — membership containers.
-4. [ALLOCATION5](allocation-implementation-plan.md) — per-disk freespace LRU; then [ALLOCATION2](allocation-implementation-plan.md) — freelist seeding at format time, and [ENGINE15](engine-implementation-plan.md) — replicated nodes.
-5. [METADATA4](metadata-implementation-plan.md) — metadata wire-form cleanup.
-6. [INDEX6](index-implementation-plan.md) — footprint benchmark.
+1. [ENGINE4](engine-implementation-plan.md) — retire zones and fixed areas.
+2. [SUBSCRIPTION1](subscriptions-implementation-plan.md) — membership containers.
+3. [ALLOCATION5](allocation-implementation-plan.md) — per-disk freespace LRU; then [ALLOCATION2](allocation-implementation-plan.md) — freelist seeding at format time, and [ENGINE15](engine-implementation-plan.md) — replicated nodes.
+4. [METADATA4](metadata-implementation-plan.md) — metadata wire-form cleanup.
+5. [INDEX6](index-implementation-plan.md) — footprint benchmark.
 
 ### 5. Content paths and legacy blob retirement
 

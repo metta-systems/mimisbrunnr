@@ -39,7 +39,7 @@ pub struct PageRunHeader {
     pub page_count: u16,
     /// `[14..16]` zero.
     pub _reserved: u16,
-    /// `[16..24]` newest journal LSN merged into this run.
+    /// `[16..24]` LSN no change merged into this run is newer than.
     pub journal_seq: u64,
     /// `[24..28]` low 32 bits of block 0's checksum: the region this run
     /// belongs to.
@@ -95,6 +95,8 @@ pub struct PageRegion {
     run_count: u32,
     next_block: u32,
     newest: Vec<Option<PageLocation>>,
+    /// Whether [`Self::open_as_of`] left runs out: the region then takes no more.
+    dropped_runs: bool,
 }
 
 impl PageRegion {
@@ -129,6 +131,7 @@ impl PageRegion {
             run_count: 0,
             next_block: 1,
             newest: vec![None; logical_pages as usize],
+            dropped_runs: false,
         })
     }
 
@@ -155,6 +158,13 @@ impl PageRegion {
     /// of this region; the newest run is dropped if any of its pages fails
     /// its checksum, so a torn append loses only that run.
     pub fn open<D: BlockDevice>(device: &D, offset: u64, kind: BtreeKind) -> Result<Self, StorageError> {
+        Self::open_as_of(device, offset, kind, u64::MAX)
+    }
+
+    /// [`Self::open`] as the root committed at `committed_lsn` left the region: without its
+    /// first run newer than that and every run after it (BTREE-DESIGN§1.2). Such a region
+    /// takes no more runs ([`Self::has_dropped_runs`]).
+    pub fn open_as_of<D: BlockDevice>(device: &D, offset: u64, kind: BtreeKind, committed_lsn: u64) -> Result<Self, StorageError> {
         let (header, kind_header) = read_block_zero(device, offset, kind, LAYOUT_PAGES)?;
         let logical_pages = header.logical_pages as usize;
         let mut region = Self {
@@ -164,6 +174,7 @@ impl PageRegion {
             run_count: 0,
             next_block: 1,
             newest: vec![None; logical_pages],
+            dropped_runs: false,
         };
         if logical_pages == 0 || logical_pages as u32 >= region.total_blocks() {
             return Err(StorageError::RegionCorrupt("logical page count does not fit the region"));
@@ -174,6 +185,10 @@ impl PageRegion {
             let Some((run_header, entries)) = region.read_page_run_index(device, region.next_block)? else {
                 break;
             };
+            if run_header.journal_seq > committed_lsn {
+                region.dropped_runs = true;
+                break;
+            }
             let first_page_block = region.next_block + 1;
             let after = first_page_block + run_header.page_count as u32;
             if after > region.total_blocks() {
@@ -280,9 +295,16 @@ impl PageRegion {
         self.offset
     }
 
-    /// Whether the next run of `page_count` pages fits.
+    /// Whether runs newer than the committed root were left out: the node must move to a fresh
+    /// region before the next root is committed.
+    pub fn has_dropped_runs(&self) -> bool {
+        self.dropped_runs
+    }
+
+    /// Whether the next run of `page_count` pages may be appended.
     pub fn has_room_for(&self, page_count: usize) -> bool {
-        page_count <= MAX_PAGES_PER_RUN && self.next_block + 1 + page_count as u32 <= self.total_blocks()
+        !self.dropped_runs
+            && page_count <= MAX_PAGES_PER_RUN && self.next_block + 1 + page_count as u32 <= self.total_blocks()
     }
 
     /// The newest copy of page `page_no`; zeros if it was never written.
@@ -304,7 +326,8 @@ impl PageRegion {
 
     /// Append one page run holding `pages` — distinct page numbers, each
     /// with its new contents — after the last written block. Pages are
-    /// written before the index block. [`StorageError::RegionFull`] when the
+    /// written before the index block. No change to them was journaled after
+    /// `journal_seq`. [`StorageError::RegionFull`] when the
     /// run does not fit: the owner then compacts into a fresh region.
     pub fn write_pages<D: BlockDevice>(
         &mut self,
@@ -376,15 +399,17 @@ impl PageRegion {
         Ok(())
     }
 
-    /// Rewrite every page ever written as one run in a fresh region at
-    /// `new_offset` with the same record array, kind header and chain flag
-    /// (BTREE-DESIGN§1.7 compaction). This region is left as it is, for the
-    /// owner to free once the new one is committed.
+    /// Rewrite every page ever written, those of `changed` with their new contents, as one run
+    /// in a fresh region at `new_offset` with the same record array, kind header and chain flag
+    /// (BTREE-DESIGN§1.7 compaction). `journal_seq` as for [`Self::write_pages`]. This region
+    /// is left as it is, for the owner to free once the new one is committed.
     pub fn compact_into<D: BlockDevice>(
         &self,
         device: &D,
         new_offset: u64,
         params: RegionParams,
+        journal_seq: u64,
+        changed: &[(u16, &Page)],
     ) -> Result<Self, StorageError> {
         let mut fresh = Self::create(
             device,
@@ -396,12 +421,14 @@ impl PageRegion {
         )?;
         let mut live = Vec::new();
         for (page_no, location) in self.newest.iter().enumerate() {
-            if location.is_some() {
-                live.push((page_no as u16, self.read_page(device, page_no as u16)?));
+            let page_no = page_no as u16;
+            if location.is_some() && !changed.iter().any(|(changed_no, _)| *changed_no == page_no) {
+                live.push((page_no, self.read_page(device, page_no)?));
             }
         }
-        let refs: Vec<(u16, &Page)> = live.iter().map(|(page_no, page)| (*page_no, page)).collect();
-        fresh.write_pages(device, 0, &refs)?;
+        let mut refs: Vec<(u16, &Page)> = live.iter().map(|(page_no, page)| (*page_no, page)).chain(changed.iter().copied()).collect();
+        refs.sort_by_key(|(page_no, _)| *page_no);
+        fresh.write_pages(device, journal_seq, &refs)?;
         Ok(fresh)
     }
 }

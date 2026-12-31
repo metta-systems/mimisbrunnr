@@ -43,7 +43,7 @@ pub use {
     chunk_list::{CHUNK_LIST_ENTRY_SIZE, ChunkListEntry},
     error::IndexError,
     faceted::{FacetCount, FacetedExplorer},
-    live_tree::{LiveTree, TreeRegions},
+    live_tree::LiveTree,
     forward_index::{
         ANNOTATION_FLAG_OUT_OF_LINE, FORWARD_FLAG_OVERFLOW, FORWARD_FLAG_WHITEOUT, FORWARD_HEAD_SIZE,
         FORWARD_INLINE_MAX, FORWARD_OVERFLOW_HEADER_SIZE, ForwardEntry, ForwardHead, ForwardIndex,

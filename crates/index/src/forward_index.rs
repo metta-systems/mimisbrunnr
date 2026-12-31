@@ -16,7 +16,7 @@ use std::{
 use {
     bytemuck::{Pod, Zeroable},
     mimisbrunnr_storage::{
-        BlockDevice, BlockRef, BtreeKind, DiskAddressing, JournalPin, NodePtr, StorageError,
+        BlockDevice, BlockRef, BtreeKind, DiskAddressing, JournalPin, NodePtr, StorageError, TreeRegions,
         page_region::{PageRegion, zeroed_page},
         region::{FieldKind, Placer, RefCheck, RegionKey, RegionParams},
     },
@@ -26,7 +26,7 @@ use {
 
 use crate::{
     error::IndexError,
-    live_tree::{LiveTree, TreeRegions},
+    live_tree::LiveTree,
 };
 
 /// Size of [`ForwardHead`].

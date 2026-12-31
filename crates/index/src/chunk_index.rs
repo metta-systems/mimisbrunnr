@@ -26,7 +26,7 @@ use std::{collections::HashMap, sync::Arc};
 use {
     bytemuck::{Pod, Zeroable},
     mimisbrunnr_storage::{
-        BlobRef, BlockDevice, BtreeKind, JournalPin, NodePtr, StorageError,
+        BlobRef, BlockDevice, BtreeKind, JournalPin, NodePtr, StorageError, TreeRegions,
         region::{FieldKind, Placer, RefCheck, RegionKey, RegionParams},
     },
     static_assertions::const_assert_eq,
@@ -34,7 +34,7 @@ use {
 
 use crate::{
     error::IndexError,
-    live_tree::{LiveTree, TreeRegions},
+    live_tree::LiveTree,
 };
 
 /// 256 KiB region size in bytes (matches the spec's 18-bit

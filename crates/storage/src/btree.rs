@@ -426,18 +426,27 @@ fn collect_entries<'device, D: BlockDevice + 'device, K: RegionKey>(
     Ok(())
 }
 
-/// Open the first copy of `pointer` that resolves and whose region loads. When none does, the
-/// error is the only copy's own, a copy's failed dereference check, or that no copy loaded.
+/// [`open_first_copy`] of a keyed region of `kind`.
 pub(crate) fn open_node<'device, D: BlockDevice + 'device>(
     resolve: &impl Fn(&BlockRef) -> Result<(&'device D, u8), StorageError>,
     pointer: &NodePtr,
     kind: BtreeKind,
 ) -> Result<(&'device D, Region), StorageError> {
+    open_first_copy(resolve, pointer, |device, offset| Region::open(device, offset, kind))
+}
+
+/// The node `pointer` names, `open`ed at its byte offset on the first copy that resolves and
+/// opens, and that copy's device. When none does, the error is the only copy's own, a copy's
+/// failed dereference check, or that no copy loaded.
+pub fn open_first_copy<'device, D: BlockDevice + 'device, N>(
+    resolve: &impl Fn(&BlockRef) -> Result<(&'device D, u8), StorageError>,
+    pointer: &NodePtr,
+    open: impl Fn(&'device D, u64) -> Result<N, StorageError>,
+) -> Result<(&'device D, N), StorageError> {
     let mut reported = StorageError::NoReplicaVerified { replicas: pointer.replicas() };
     for copy in pointer.copies() {
-        let opened = resolve(copy).and_then(|(device, bucket_size_log2)| {
-            Ok((device, Region::open(device, copy.byte_offset(bucket_size_log2), kind)?))
-        });
+        let opened = resolve(copy)
+            .and_then(|(device, bucket_size_log2)| Ok((device, open(device, copy.byte_offset(bucket_size_log2))?)));
         match opened {
             Ok(opened) => return Ok(opened),
             Err(error) if pointer.replicas() == 1 || matches!(error, StorageError::StaleBlockRef { .. }) => reported = error,

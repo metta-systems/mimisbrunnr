@@ -7,7 +7,7 @@
 use std::{collections::BTreeSet, sync::Arc};
 
 use mimisbrunnr_storage::{
-    BlockDevice, BtreeKind, JournalPin, NodePtr, SplitTree, StorageError,
+    BlockDevice, BtreeKind, JournalPin, NodePtr, SplitTree, StorageError, TreeRegions,
     region::{Placer, RefCheck, RegionKey, RegionParams, RunEntry, Value},
 };
 
@@ -19,14 +19,6 @@ pub struct LiveTree<K> {
     pin: JournalPin,
     /// The device the tree was read from or written to, read through for its entries.
     device: Option<Arc<dyn BlockDevice>>,
-}
-
-/// Where a tree lies: what its root slot names and every region its nodes take.
-#[derive(Clone, Debug)]
-pub struct TreeRegions {
-    pub root: NodePtr,
-    /// Each node's pointer and `region_size_log2`.
-    pub nodes: Vec<(NodePtr, u8)>,
 }
 
 impl<K> Default for LiveTree<K> {

@@ -19,7 +19,7 @@ use std::{
 use {
     bytemuck::{Pod, Zeroable},
     mimisbrunnr_storage::{
-        BlockDevice, BtreeKind, JournalPin, NodePtr, StorageError,
+        BlockDevice, BtreeKind, JournalPin, NodePtr, StorageError, TreeRegions,
         region::{FieldKind, Placer, RefCheck, RegionKey, RegionParams},
     },
     mimisbrunnr_types::{
@@ -32,7 +32,7 @@ use {
 
 use crate::{
     error::IndexError,
-    live_tree::{LiveTree, TreeRegions},
+    live_tree::LiveTree,
     normalised_value::NormalisedValue,
     postings::{PostingsKey, containers_of, tree_members},
 };

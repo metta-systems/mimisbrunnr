@@ -254,7 +254,7 @@ pub fn build_snapshot(engine: &DiskEngine) -> Result<PoolSnapshot, EngineError> 
         .map(|(f, t)| (f.raw(), t.raw()))
         .collect();
 
-    let total_objects = engine.engine.object_count();
+    let total_objects = engine.engine.object_count()?;
     let total_tags = engine.engine.terms.tag_count()?;
 
     Ok(PoolSnapshot {
@@ -451,8 +451,10 @@ fn semantics_label(s: &TagSemantics) -> String {
 }
 
 fn collect_objects(engine: &DiskEngine) -> Result<Vec<ObjectSnapshot>, EngineError> {
-    let mut out = Vec::with_capacity(engine.engine.object_count());
-    for (raw, rec) in engine.engine.object_table.iter() {
+    let mut records = Vec::new();
+    engine.engine.object_table.for_each(|raw, record| records.push((raw, *record)))?;
+    let mut out = Vec::with_capacity(records.len());
+    for (raw, rec) in &records {
         let oid = ObjectId::from_u64(*raw);
         let mut direct_tags = Vec::new();
         let mut materialized_tags = Vec::new();
@@ -1412,7 +1414,7 @@ mod tests {
         }
         let snap = build_snapshot(&engine).unwrap();
         let names: Vec<&str> = snap.trees.iter().map(|tree| tree.name.as_str()).collect();
-        for expected in ["TermDictionary", "TermTable", "Forward", "ObjectTable", "Ontology"] {
+        for expected in ["TermDictionary", "TermTable", "Forward", "ObjectRoots", "Ontology"] {
             assert!(names.contains(&expected), "{expected} listed in {names:?}");
         }
         let index_zone_end_bucket =
@@ -1426,7 +1428,7 @@ mod tests {
             assert!(fill.run_count >= 1 && fill.used_blocks <= fill.total_blocks, "{}", tree.name);
         }
         let dump = render_dump(&snap);
-        assert!(dump.contains("--- Trees ---") && dump.contains("ObjectTable"));
+        assert!(dump.contains("--- Trees ---") && dump.contains("ObjectRoots"));
     }
 
     #[test]

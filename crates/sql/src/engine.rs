@@ -76,7 +76,7 @@ impl FieldFilter {
 }
 
 /// Reads an object's record fields; `None` for an object with no record.
-pub type RecordReader<'a> = &'a dyn Fn(ObjectId) -> Result<Option<RecordFields>, mimisbrunnr_index::IndexError>;
+pub type RecordReader<'a> = &'a dyn Fn(ObjectId) -> Result<Option<RecordFields>, SqlError>;
 
 /// Driver for parsing, planning and executing SQL against a borrowed
 /// [`QueryExecutor`].

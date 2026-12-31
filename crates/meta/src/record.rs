@@ -2,8 +2,7 @@
 //!
 //! `#[repr(C)]` (NOT `packed`): records are accessed field-at-a-time on the
 //! hot path per FORMAT-DESIGN§1.1. Field offsets are byte-for-byte aligned with the
-//! spec; see the inline `[a..b]` comments. The object's id is its slot (the region
-//! key until METADATA1), not a field.
+//! spec; see the inline `[a..b]` comments. The object's id is its slot, not a field.
 
 use {
     bytemuck::{Pod, Zeroable},
@@ -137,6 +136,16 @@ impl ObjectRecord {
     /// A record with no content: all zero but `record_version`.
     pub fn new() -> Self {
         Self { record_version: RECORD_VERSION, ..Self::zeroed() }
+    }
+
+    /// The record of an object long deleted (METADATA-DESIGN "Phases"): `Cleared`, the rest zero.
+    pub fn cleared() -> Self {
+        Self { state: ObjectState::Cleared as u8, ..Self::new() }
+    }
+
+    /// Whether the record is `Cleared`: its id names no object any more.
+    pub fn is_cleared(&self) -> bool {
+        self.state == ObjectState::Cleared as u8
     }
 
     /// Decode a stored record, refusing a `record_version` this build does not know.

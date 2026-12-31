@@ -609,6 +609,7 @@ impl DiskEngine {
         }
         let dev = self.primary_device.as_ref();
         let shared: Arc<dyn BlockDevice> = Arc::clone(&self.primary_device) as _;
+        let newest_lsn = self.newest_lsn();
         let mut place = node_placer(
             &mut self.engine.bucket_alloc,
             &mut self.write_points,
@@ -616,8 +617,8 @@ impl DiskEngine {
             self.wal.next_lsn(),
         );
         self.engine.subscriptions.flush_to_region(&shared, &mut place)?;
+        self.engine.object_table.flush(&shared, &mut place, newest_lsn)?;
         drop(place);
-        let newest_lsn = self.newest_lsn();
         let mut place = region_placer(
             &mut self.engine.bucket_alloc,
             &mut self.write_points,
@@ -625,10 +626,6 @@ impl DiskEngine {
             RegionGeometry::of(&self.superblock),
             self.wal.next_lsn(),
         );
-        // Records change only with creation, content and state; tagging leaves them clean.
-        if self.engine.object_table.is_dirty() {
-            self.engine.object_table.flush_to_region(dev, &mut place)?;
-        }
         self.engine.ontology.flush_to_region(dev, &mut place, newest_lsn)?;
         // TODO(ENGINE5): written only once backpointers change.
         if !self.engine.backpointer_table.is_empty() || self.root.get(BtreeKind::Backpointer).is_some() {
@@ -1052,7 +1049,7 @@ impl DiskEngine {
     pub fn status(&self) -> Result<EngineStatus, EngineError> {
         Ok(EngineStatus {
             pool: self.pool_status(),
-            object_count: self.engine.object_count(),
+            object_count: self.engine.object_count()?,
             tag_count: self.engine.terms.tag_count()?,
             term_count: self.engine.terms.term_count()?,
             chunk_count: self.engine.chunk_index.chunk_count(),
@@ -1281,7 +1278,8 @@ impl DiskEngine {
     /// TODO(BLOB2): read what the record's locator names and run the inverse
     /// transform pipeline.
     pub fn read_blob(&self, oid: ObjectId) -> Result<Option<Vec<u8>>, EngineError> {
-        if let Some(content) = self.engine.object_table.get(oid.to_u64()).and_then(|record| record.inline_content()) {
+        let record = self.engine.object_table.get(oid.to_u64())?;
+        if let Some(content) = record.as_ref().and_then(|record| record.inline_content()) {
             return Ok(Some(content.to_vec()));
         }
         Ok(self.blobs.get(&oid.local_seq()).cloned())
@@ -1544,10 +1542,11 @@ fn load_all_regions(
         Some(tree) => SequenceIndex::load_from_tree(&shared, &check, tree, root.lsn)?,
         None => SequenceIndex::default(),
     };
-    engine.object_table = match region(BtreeKind::ObjectTable)? {
-        Some(offset) => ObjectTable::load_from_region(device, offset)?,
+    engine.object_table = match root.get(BtreeKind::ObjectRoots) {
+        Some(tree) => ObjectTable::load(&shared, &check, tree, root.lsn)?,
         None => ObjectTable::default(),
     };
+    engine.raise_next_oid_local(engine.object_table.next_local(engine.node_id));
     engine.ontology = match region(BtreeKind::Ontology)? {
         Some(offset) => OntologyState::load_from_region(device, offset, root.lsn)?,
         None => OntologyState::default(),

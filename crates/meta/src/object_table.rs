@@ -1,91 +1,92 @@
-//! In-memory mirror of the object record table.
-//!
-//! ## Persistence
-//!
-//! On disk the table occupies one 256 KiB [`Region`] of
-//! [`BtreeKind::ObjectTable`] keyed by [`ObjectTableKey`] (`oid`, `snapshot`);
-//! values are 128-byte [`ObjectRecord`] byte images.
-//!
-//! The `snapshot` field on the on-disk key is always 0 for now —
-//! snapshot-aware bkey position per SNAPSHOTS-DESIGN§1.2 lands with SNAPSHOT2. The shape is
-//! present today so the migration to snapshot-keyed records is a value
-//! mutation rather than a key-shape mutation.
-//!
-//! TODO(METADATA1): the object table is a positional radix tree whose leaves
-//! are page regions (METADATA-DESIGN§1, BTREE-DESIGN§1.7); until then it is
-//! one keyed-run region.
+//! The object table (METADATA-DESIGN§1): the record of every object, in one radix tree per
+//! origin node (`radix.rs`), their roots and id high-waters in the `ObjectRoots` tree
+//! (METADATA-DESIGN§1.4). Records stay on the device and are read through it
+//! (ENGINE-DESIGN§2); memory holds those changed since the last flush.
 
-use std::collections::{BTreeMap, btree_map};
-
-use mimisbrunnr_storage::{
-    BlockDevice, BtreeKind, StorageError,
-    region::{FieldKind, Placer, Region, RegionKey, RegionParams, RunEntry},
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
 };
 
-use crate::{error::MetaError, record::ObjectRecord};
-#[cfg(test)]
-use crate::record::OBJECT_RECORD_SIZE;
+use bytemuck::{Pod, Zeroable};
+use mimisbrunnr_storage::{
+    BlockDevice, BtreeKind, NODE_PTR_COPY_SIZE, NodePtr, SplitTree, StorageError, TreeRegions,
+    region::{FieldKind, Placer, RefCheck, RegionKey, RegionParams, RunEntry},
+    write_tree,
+};
+use mimisbrunnr_types::ObjectId;
+use static_assertions::const_assert_eq;
 
-/// 256 KiB region size in bytes (matches the spec's 18-bit
-/// `region_size_log2`). Engine code sizes the on-disk slot from this.
-pub const OBJECT_TABLE_REGION_SIZE: u64 = 256 * 1024;
+use crate::{
+    error::MetaError,
+    radix::{LEAF_RECORDS, Radix},
+    record::ObjectRecord,
+};
+
 const REGION_SIZE_LOG2: u8 = 18;
 
-// ---------- ObjectTableKey (region key) ----------
+/// `ObjectRoots` key: the origin node's `NodeId`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct OriginNode(u16);
 
-/// Region key for the object record table.
-///
-/// `oid` is the raw `ObjectId.to_u64()`. `snapshot` mirrors the
-/// snapshot-aware bkey position (SNAPSHOTS-DESIGN§1.2) and is always 0 in the
-/// current revision — the field is plumbed so the key shape doesn't
-/// move when SNAPSHOT2 starts emitting non-zero snapshot ids.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ObjectTableKey {
-    /// Raw `ObjectId.to_u64()`.
-    pub oid: u64,
-    /// Snapshot id; always 0 until SNAPSHOT2.
-    pub snapshot: u32,
-}
-
-impl ObjectTableKey {
-    /// Construct a key for a given `oid` at `snapshot = 0`.
-    pub const fn current(oid: u64) -> Self {
-        Self { oid, snapshot: 0 }
-    }
-}
-
-impl RegionKey for ObjectTableKey {
-    const FIELDS: &'static [FieldKind] = &[FieldKind::Unsigned, FieldKind::Unsigned];
+impl RegionKey for OriginNode {
+    const FIELDS: &'static [FieldKind] = &[FieldKind::Unsigned];
 
     fn field_values(&self, out: &mut [u64]) {
-        out[0] = self.oid;
-        out[1] = self.snapshot as u64;
+        out[0] = u64::from(self.0);
     }
 
     fn from_field_values(fields: &[u64]) -> Result<Self, StorageError> {
-        let snapshot = u32::try_from(fields[1])
-            .map_err(|_| StorageError::RegionCorrupt("object table snapshot field out of range"))?;
-        Ok(Self {
-            oid: fields[0],
-            snapshot,
-        })
+        let node_id = u16::try_from(fields[0]).map_err(|_| StorageError::RegionCorrupt("object roots node id out of range"))?;
+        Ok(Self(node_id))
     }
 }
 
-// ---------- ObjectTable (in-memory mirror) ----------
+/// The fixed part of an `ObjectRootEntry` (METADATA-DESIGN§1.4); the root's `NodePtr` follows,
+/// all zero when the radix is empty.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct ObjectRootHead {
+    /// `[0..8]` one past the largest local id ever seen.
+    next_local: u64,
+    /// `[8..9]` inner levels above the leaves.
+    root_level: u8,
+    /// `[9..16]` zero.
+    _reserved: [u8; 7],
+}
 
-/// Placeholder object table keyed by raw `ObjectId.to_u64()`.
-///
-/// The in-memory map drops the `snapshot` axis — the engine only
-/// operates on the live (snapshot=0) view today. Persistence
-/// nonetheless threads the full `(oid, snapshot)` key, so the snapshot
-/// axis is a free upgrade once SNAPSHOT2 lands.
-#[derive(Debug, Default)]
+const ROOT_HEAD_SIZE: usize = core::mem::size_of::<ObjectRootHead>();
+const_assert_eq!(ROOT_HEAD_SIZE, 16);
+
+/// One origin node's records.
+struct Origin {
+    next_local: u64,
+    radix: Radix,
+}
+
+/// Every object's record, by raw `ObjectId`.
+#[derive(Default)]
 pub struct ObjectTable {
-    records: BTreeMap<u64, ObjectRecord>,
-    /// Whether a record changed since the last flush or load: only creation, content,
-    /// state and replica changes touch records (METADATA-DESIGN§1 "COW write path").
-    dirty: bool,
+    origins: BTreeMap<u16, Origin>,
+    /// Records changed since the last flush: only creation, content, state and replica
+    /// changes touch records (METADATA-DESIGN§1 "COW write path").
+    changed: BTreeMap<u64, ObjectRecord>,
+    /// The `ObjectRoots` entries as last written or loaded.
+    written_roots: Vec<(OriginNode, Vec<u8>)>,
+    /// Where the `ObjectRoots` tree lies, once written or loaded.
+    roots: Option<TreeRegions>,
+    /// The device the radixes were read from or written to.
+    device: Option<Arc<dyn BlockDevice>>,
+}
+
+impl std::fmt::Debug for ObjectTable {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ObjectTable")
+            .field("origins", &self.origins.keys())
+            .field("changed", &self.changed.len())
+            .finish()
+    }
 }
 
 impl ObjectTable {
@@ -94,337 +95,434 @@ impl ObjectTable {
         Self::default()
     }
 
-    /// Number of records currently held.
-    pub fn len(&self) -> usize {
-        self.records.len()
-    }
-
-    /// `true` if the table is empty.
-    pub fn is_empty(&self) -> bool {
-        self.records.is_empty()
+    /// Open the radixes the `ObjectRoots` tree at `roots` names on `device`, every copy a
+    /// pointer names passing `check` before it is read, as the root committed at
+    /// `committed_lsn` left them.
+    pub fn load(device: &Arc<dyn BlockDevice>, check: &RefCheck<'_>, roots: &NodePtr, committed_lsn: u64) -> Result<Self, MetaError> {
+        let resolve = |copy: &mimisbrunnr_storage::BlockRef| Ok((device, check(copy)?));
+        let roots_tree = SplitTree::<OriginNode>::open(resolve, roots, BtreeKind::ObjectRoots, committed_lsn)?;
+        let mut table = Self::new();
+        for (origin, entry) in roots_tree.entries(device)? {
+            let expected = ROOT_HEAD_SIZE + NODE_PTR_COPY_SIZE * roots.replicas();
+            if entry.len() != expected {
+                return Err(MetaError::BufferTooSmall { needed: expected, got: entry.len() });
+            }
+            let (head, pointer) = entry.split_at(ROOT_HEAD_SIZE);
+            let head: ObjectRootHead = bytemuck::pod_read_unaligned(head);
+            let radix = if pointer.iter().all(|byte| *byte == 0) {
+                Radix::new(origin.0)
+            } else {
+                Radix::open(&resolve, origin.0, &NodePtr::decode(pointer, roots.replicas())?, head.root_level, committed_lsn)?
+            };
+            table.origins.insert(origin.0, Origin { next_local: head.next_local, radix });
+            table.written_roots.push((origin, entry.to_vec()));
+        }
+        table.roots = Some(TreeRegions {
+            root: roots.clone(),
+            nodes: roots_tree.regions().map(|(pointer, region)| (pointer.clone(), region.header().region_size_log2)).collect(),
+        });
+        table.device = Some(Arc::clone(device));
+        Ok(table)
     }
 
     /// Insert (or overwrite) the record of raw object id `oid`.
     pub fn insert(&mut self, oid: u64, record: ObjectRecord) {
-        self.dirty = true;
-        self.records.insert(oid, record);
+        let (node_id, local) = parts(oid);
+        let origin = self.origins.entry(node_id).or_insert_with(|| Origin { next_local: 0, radix: Radix::new(node_id) });
+        origin.next_local = origin.next_local.max(local + 1);
+        self.changed.insert(oid, record);
     }
 
-    /// Look up by raw object id.
-    pub fn get(&self, oid: u64) -> Option<&ObjectRecord> {
-        self.records.get(&oid)
+    /// The record of raw object id `oid`; `None` when it was never allocated. Below its origin
+    /// node's id high-water, an id whose leaf was dropped reads as [`ObjectRecord::cleared`]
+    /// (METADATA-DESIGN§1 "Cleared leaves").
+    pub fn get(&self, oid: u64) -> Result<Option<ObjectRecord>, MetaError> {
+        if let Some(record) = self.changed.get(&oid) {
+            return Ok(Some(*record));
+        }
+        let (node_id, local) = parts(oid);
+        let Some(origin) = self.origins.get(&node_id).filter(|origin| local < origin.next_local) else {
+            return Ok(None);
+        };
+        let leaf = local / LEAF_RECORDS;
+        if origin.radix.has_leaf(leaf) {
+            return match &self.device {
+                Some(device) => origin.radix.record(device, local),
+                None => Ok(None),
+            };
+        }
+        let first = oid - local % LEAF_RECORDS;
+        let leaf_begun = self.changed.range(first..first + LEAF_RECORDS).next().is_some();
+        Ok((!leaf_begun).then(ObjectRecord::cleared))
     }
 
-    /// Mutable lookup; the table counts as changed.
-    pub fn get_mut(&mut self, oid: u64) -> Option<&mut ObjectRecord> {
-        let record = self.records.get_mut(&oid);
-        self.dirty |= record.is_some();
-        record
+    /// Whether `oid` names an object: one allocated and not yet cleared.
+    pub fn contains(&self, oid: u64) -> Result<bool, MetaError> {
+        Ok(self.get(oid)?.is_some_and(|record| !record.is_cleared()))
     }
 
-    /// Remove the record for `oid`. Returns the removed record.
-    pub fn remove(&mut self, oid: u64) -> Option<ObjectRecord> {
-        let record = self.records.remove(&oid);
-        self.dirty |= record.is_some();
-        record
+    /// The record of an object the table [contains](Self::contains), to change; it counts as
+    /// changed.
+    pub fn get_mut(&mut self, oid: u64) -> Result<Option<&mut ObjectRecord>, MetaError> {
+        match self.get(oid)?.filter(|record| !record.is_cleared()) {
+            Some(record) => Ok(Some(self.changed.entry(oid).or_insert(record))),
+            None => Ok(None),
+        }
     }
 
     /// Whether a record changed since the last flush or load.
     pub fn is_dirty(&self) -> bool {
-        self.dirty
+        !self.changed.is_empty()
     }
 
-    /// Iterator over `(oid, record)` pairs in ascending id order.
-    pub fn iter(&self) -> btree_map::Iter<'_, u64, ObjectRecord> {
-        self.records.iter()
+    /// One past the largest local id ever seen of `node_id`'s objects.
+    pub fn next_local(&self, node_id: u16) -> u64 {
+        self.origins.get(&node_id).map_or(0, |origin| origin.next_local)
     }
 
-    /// Write the table as a fresh 256 KiB region `place` allocates, keyed by
-    /// `(oid, snapshot = 0)`, each value a 128-byte [`ObjectRecord`].
-    // TODO(METADATA1): radix leaves updated in place of a whole-table rewrite.
-    pub fn flush_to_region<D: BlockDevice>(
-        &mut self,
-        device: &D,
-        place: &mut Placer<'_>,
-    ) -> Result<(), MetaError> {
-        let mut params = region_params();
-        let placed = place(&params)?;
-        params.created_lsn = placed.created_lsn;
-        let mut region = Region::create(device, placed.offset, params, &[])?;
-        let entries: Vec<(ObjectTableKey, RunEntry<'_>)> = self
-            .records
-            .iter()
-            .map(|(oid, record)| {
-                (
-                    ObjectTableKey::current(*oid),
-                    RunEntry::Value(record.as_bytes().as_slice()),
-                )
-            })
-            .collect();
-        region.append_entries(device, 0, &entries)?;
-        self.dirty = false;
+    /// Call `visit` with every record the table holds, in ascending id order, reading one leaf
+    /// at a time.
+    pub fn for_each(&self, mut visit: impl FnMut(u64, &ObjectRecord)) -> Result<(), MetaError> {
+        for (node_id, origin) in &self.origins {
+            let first = ObjectId::from_parts(*node_id, 0).to_u64();
+            let changed = self.changed.range(first..=ObjectId::from_parts(*node_id, u64::MAX).to_u64());
+            let mut leaves: BTreeSet<u64> = origin.radix.leaves().collect();
+            leaves.extend(changed.map(|(oid, _)| (oid - first) / LEAF_RECORDS));
+            for leaf in leaves {
+                let mut records = match &self.device {
+                    Some(device) => origin.radix.leaf_records(device, leaf)?,
+                    None => BTreeMap::new(),
+                };
+                let from = first + leaf * LEAF_RECORDS;
+                records.extend(self.changed.range(from..from + LEAF_RECORDS).map(|(oid, record)| (oid - first, *record)));
+                for (local, record) in &records {
+                    visit(first + local, record);
+                }
+            }
+        }
         Ok(())
     }
 
-    /// Read the table from the region at byte `offset`; a never-written
-    /// (all-zero) region is an empty table. Records whose `snapshot` is
-    /// non-zero are skipped — the engine only consumes the live view today.
-    pub fn load_from_region<D: BlockDevice>(
-        device: &D,
-        offset: u64,
-    ) -> Result<Self, MetaError> {
-        let mut probe = [0u8; 8];
-        device.read_at(offset, &mut probe)?;
-        if probe.iter().all(|&byte| byte == 0) {
-            return Ok(Self::default());
+    /// How many records the table holds; reads every leaf.
+    pub fn count(&self) -> Result<usize, MetaError> {
+        let mut count = 0;
+        self.for_each(|_, _| count += 1)?;
+        Ok(count)
+    }
+
+    /// Write the changed records, journaled at or before `lsn`, into their radixes on `device`,
+    /// always the same one ([`Radix::write`]), and, when a radix's root or high-water changed,
+    /// the `ObjectRoots` tree whole into fresh regions from `place`: its changes have no
+    /// journal ops (BTREE-DESIGN§1.2). On error the table is as before, and a later flush
+    /// writes the same records.
+    pub fn flush(&mut self, device: &Arc<dyn BlockDevice>, place: &mut Placer<'_>, lsn: u64) -> Result<(), MetaError> {
+        let mut written = BTreeMap::new();
+        let mut entries = Vec::with_capacity(self.origins.len());
+        for (node_id, origin) in &self.origins {
+            let first = ObjectId::from_parts(*node_id, 0).to_u64();
+            let changed = self.changed.range(first..=ObjectId::from_parts(*node_id, u64::MAX).to_u64());
+            let changes: Vec<(u64, ObjectRecord)> = changed.map(|(oid, record)| (oid - first, *record)).collect();
+            let radix = if changes.is_empty() && !origin.radix.has_dropped_runs() {
+                &origin.radix
+            } else {
+                let mut radix = origin.radix.clone();
+                radix.write(device, &changes, origin.next_local, lsn, place)?;
+                written.entry(*node_id).or_insert(radix)
+            };
+            entries.push((OriginNode(*node_id), root_entry(origin.next_local, radix)));
         }
-        let region = Region::open(device, offset, BtreeKind::ObjectTable)?;
-        let mut records = BTreeMap::new();
-        for (key, value) in region.entries::<D, ObjectTableKey>(device)? {
-            if key.snapshot != 0 {
-                // TODO(SNAPSHOT3): merge snapshot history into the
-                // sidecar `ObjectHistory` btree.
-                continue;
+        if entries != self.written_roots {
+            self.roots = Some(write_roots(device, &entries, place)?);
+            self.written_roots = entries;
+        }
+        for (node_id, radix) in written {
+            if let Some(origin) = self.origins.get_mut(&node_id) {
+                origin.radix = radix;
             }
-            records.insert(key.oid, ObjectRecord::decode(&value)?);
         }
-        Ok(Self { records, dirty: false })
+        self.changed.clear();
+        self.device = Some(Arc::clone(device));
+        Ok(())
+    }
+
+    /// Where the table lies, once written or loaded: the `ObjectRoots` root and every region of
+    /// that tree and of the radixes.
+    pub fn regions(&self) -> Option<TreeRegions> {
+        self.roots.as_ref().map(|roots| {
+            let mut nodes = roots.nodes.clone();
+            nodes.extend(self.origins.values().flat_map(|origin| origin.radix.regions()));
+            TreeRegions { root: roots.root.clone(), nodes }
+        })
     }
 }
 
-fn region_params() -> RegionParams {
-    RegionParams {
-        kind: BtreeKind::ObjectTable,
+/// The origin node and local id of raw object id `oid`.
+fn parts(oid: u64) -> (u16, u64) {
+    let oid = ObjectId::from_u64(oid);
+    (oid.node_id(), oid.local_seq())
+}
+
+fn root_entry(next_local: u64, radix: &Radix) -> Vec<u8> {
+    let (pointer, root_level) = match radix.root() {
+        Some((pointer, root_level)) => (pointer.to_bytes(), root_level),
+        // TODO(ENGINE15): as wide as R copies.
+        None => (vec![0; NODE_PTR_COPY_SIZE], 0),
+    };
+    let head = ObjectRootHead { next_local, root_level, _reserved: [0; 7] };
+    [bytemuck::bytes_of(&head), &pointer].concat()
+}
+
+fn write_roots(device: &Arc<dyn BlockDevice>, entries: &[(OriginNode, Vec<u8>)], place: &mut Placer<'_>) -> Result<TreeRegions, MetaError> {
+    let params = RegionParams {
+        kind: BtreeKind::ObjectRoots,
         level: 0,
         region_size_log2: REGION_SIZE_LOG2,
         node_seq: 0,
         created_lsn: 0,
-    }
+    };
+    let run: Vec<(OriginNode, RunEntry<'_>)> = entries.iter().map(|(origin, entry)| (*origin, RunEntry::Value(entry))).collect();
+    let mut nodes = Vec::new();
+    let mut record_placed = |params: &RegionParams| {
+        let placed = place(params)?;
+        nodes.push((NodePtr::new(&[placed.block_ref])?, params.region_size_log2));
+        Ok(placed)
+    };
+    let root = write_tree(device, params, &run, &mut record_placed)?.pointer;
+    Ok(TreeRegions { root, nodes })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
-    #[test]
-    fn insert_get_remove_and_dirty_tracking() {
-        let (_dir, dev) = fresh_device();
-        let mut t = ObjectTable::new();
-        assert!(t.is_empty() && !t.is_dirty());
-        let oid = 0xabcd_0000_0001_0000;
-        t.insert(oid, rec(oid));
-        assert_eq!((t.len(), t.is_dirty()), (1, true));
-        t.flush_to_region(&dev, &mut mimisbrunnr_storage::region::placer_at(0)).unwrap();
-        assert!(t.get(oid).is_some() && !t.is_dirty(), "reading does not dirty");
-        t.get_mut(oid).unwrap().modified_ns += 1;
-        assert!(t.is_dirty());
-        t.flush_to_region(&dev, &mut mimisbrunnr_storage::region::placer_at(0)).unwrap();
-        assert!(t.get_mut(oid + 1).is_none() && !t.is_dirty(), "a missing record dirties nothing");
-        assert_record_eq(&t.remove(oid).unwrap(), &{ let mut changed = rec(oid); changed.modified_ns += 1; changed });
-        assert!(t.is_empty() && t.is_dirty());
-    }
-
-    #[test]
-    fn iter_ascending() {
-        let mut t = ObjectTable::new();
-        for oid in [3, 1, 2] {
-            t.insert(oid, ObjectRecord::new());
-        }
-        let ids: Vec<u64> = t.iter().map(|(id, _)| *id).collect();
-        assert_eq!(ids, vec![1, 2, 3]);
-    }
-
-    #[test]
-    fn key_orders_by_oid_then_snapshot() {
-        let a = ObjectTableKey { oid: 1, snapshot: 0 };
-        let b = ObjectTableKey { oid: 1, snapshot: 1 };
-        let c = ObjectTableKey { oid: 2, snapshot: 0 };
-        assert!(a < b);
-        assert!(b < c);
-    }
-
-    #[test]
-    fn key_round_trips_through_its_fields() {
-        let key = ObjectTableKey { oid: 0xabcd_0000_0000_0042, snapshot: 7 };
-        let mut fields = [0u64; 2];
-        key.field_values(&mut fields);
-        assert_eq!(fields, [0xabcd_0000_0000_0042, 7]);
-        assert_eq!(ObjectTableKey::from_field_values(&fields).unwrap(), key);
-        assert!(ObjectTableKey::from_field_values(&[1, u64::MAX]).is_err());
-    }
-
-    // ----- B+ tree region round-trip -----
-
-    use mimisbrunnr_storage::FileBlockDevice;
+    use mimisbrunnr_storage::{
+        FileBlockDevice,
+        region::{bare_check, sequential_placer},
+    };
     use tempfile::TempDir;
 
-    fn fresh_device() -> (TempDir, FileBlockDevice) {
+    use super::*;
+
+    fn fresh_device() -> (TempDir, Arc<dyn BlockDevice>) {
         let dir = TempDir::new().unwrap();
-        let path = dir.path().join("object_table.bin");
-        let dev = FileBlockDevice::open(&path, 1 << 20).unwrap();
-        (dir, dev)
+        let device = FileBlockDevice::open(&dir.path().join("object_table.img"), 1 << 30).unwrap();
+        (dir, Arc::new(device))
     }
 
     fn rec(id: u64) -> ObjectRecord {
-        let mut r = ObjectRecord::new();
-        r.set_inline(&id.to_le_bytes(), [(id & 0xff) as u8; 32]);
-        r.created_ns = 1_700_000_000_000_000_000;
-        r.modified_ns = 1_700_001_000_000_000_000;
-        r.state_ns = r.created_ns;
-        r
+        let mut record = ObjectRecord::new();
+        assert!(record.set_inline(&id.to_le_bytes(), [(id & 0xff) as u8; 32]));
+        record.created_ns = 1_700_000_000_000_000_000;
+        record
     }
 
-    fn assert_record_eq(a: &ObjectRecord, b: &ObjectRecord) {
-        assert_eq!(a.as_bytes(), b.as_bytes());
+    fn oid(node_id: u16, local: u64) -> u64 {
+        ObjectId::from_parts(node_id, local).to_u64()
     }
 
-    #[test]
-    fn object_table_region_round_trip_empty() {
-        let (_dir, dev) = fresh_device();
-        let t = ObjectTable::load_from_region(&dev, 0).unwrap();
-        assert!(t.is_empty());
+    fn reload(device: &Arc<dyn BlockDevice>, table: &ObjectTable, committed_lsn: u64) -> ObjectTable {
+        ObjectTable::load(device, &bare_check, &table.regions().unwrap().root, committed_lsn).unwrap()
     }
 
-    #[test]
-    fn empty_table_flushes_to_a_region_without_runs() {
-        let (_dir, dev) = fresh_device();
-        ObjectTable::new().flush_to_region(&dev, &mut mimisbrunnr_storage::region::placer_at(0)).unwrap();
-        let region = Region::open(&dev, 0, BtreeKind::ObjectTable).unwrap();
-        assert_eq!(region.run_count(), 0);
-        let back = ObjectTable::load_from_region(&dev, 0).unwrap();
-        assert!(back.is_empty());
+    fn levels(table: &ObjectTable, node_id: u16) -> Option<u8> {
+        table.origins[&node_id].radix.root().map(|(_, root_level)| root_level)
     }
 
     #[test]
-    fn object_table_region_stores_record_images_under_oid_snapshot_keys() {
-        let (_dir, dev) = fresh_device();
-        let mut t = ObjectTable::new();
-        for i in 1u64..=10 {
-            t.insert(i, rec(i));
+    fn five_thousand_records_of_two_origin_nodes_with_equal_local_ids_round_trip() {
+        let (_dir, device) = fresh_device();
+        let mut place = sequential_placer(0);
+        let mut table = ObjectTable::new();
+        // Dense from 1, then spread over the id space, to its last id; leaves far apart cost a
+        // region each, so one node's only.
+        let mut locals: Vec<u64> = (1..=2_000).chain((1..500).map(|step| step * ((1 << 48) / 500))).collect();
+        locals.push((1 << 48) - 1);
+        for local in &locals {
+            table.insert(oid(1, *local), rec(oid(1, *local)));
         }
-        t.flush_to_region(&dev, &mut mimisbrunnr_storage::region::placer_at(0)).unwrap();
-        let region = Region::open(&dev, 0, BtreeKind::ObjectTable).unwrap();
-        assert_eq!(region.run_count(), 1);
-        let value = region.lookup(&dev, &ObjectTableKey::current(7)).unwrap().unwrap();
-        assert_eq!(value.as_bytes(), rec(7).as_bytes().as_slice());
-        assert!(region.lookup(&dev, &ObjectTableKey::current(11)).unwrap().is_none());
-    }
-
-    #[test]
-    fn object_table_region_round_trip_preserves_records() {
-        let (_dir, dev) = fresh_device();
-        let mut t = ObjectTable::new();
-        for i in 1u64..=50 {
-            t.insert(i, rec(i));
+        for local in 1..=2_500 {
+            table.insert(oid(7, local), rec(oid(7, local)));
         }
-        t.flush_to_region(&dev, &mut mimisbrunnr_storage::region::placer_at(0)).unwrap();
-        let back = ObjectTable::load_from_region(&dev, 0).unwrap();
-        assert_eq!(back.len(), 50);
-        for i in 1u64..=50 {
-            let original = rec(i);
-            let loaded = back.get(i).expect("oid missing");
-            assert_record_eq(loaded, &original);
+        assert_eq!(table.count().unwrap(), 5_000);
+        table.flush(&device, &mut place, 1).unwrap();
+        assert_eq!((levels(&table, 1), levels(&table, 7)), (Some(3), Some(1)));
+        for table in [&table, &reload(&device, &table, 1)] {
+            for id in locals.iter().map(|local| oid(1, *local)).chain((1..=2_500).map(|local| oid(7, local))) {
+                assert_eq!(table.get(id).unwrap(), Some(rec(id)));
+            }
+            assert_eq!(table.count().unwrap(), 5_000);
+            assert_eq!((table.next_local(1), table.next_local(7), table.next_local(2)), (1 << 48, 2_501, 0));
+            assert_eq!(table.get(oid(7, 2_501)).unwrap(), None);
+            assert_eq!(table.get(oid(2, 1)).unwrap(), None);
         }
     }
 
     #[test]
-    fn object_table_region_round_trip_spans_many_data_blocks() {
-        // Node id in the high 16 bits; 1 500 records fill most of the region.
-        let (_dir, dev) = fresh_device();
-        let node_high = 0x0003u64 << 48;
-        let mut t = ObjectTable::new();
-        for local in 0u64..1500 {
-            t.insert(node_high | local, rec(node_high | local));
+    fn a_far_id_grows_the_root_and_the_old_root_stays_its_first_child() {
+        let (_dir, device) = fresh_device();
+        let mut place = sequential_placer(0);
+        let mut table = ObjectTable::new();
+        for local in 0..LEAF_RECORDS {
+            table.insert(oid(1, local), rec(local));
         }
-        t.flush_to_region(&dev, &mut mimisbrunnr_storage::region::placer_at(0)).unwrap();
-        let back = ObjectTable::load_from_region(&dev, 0).unwrap();
-        assert_eq!(back.len(), 1500);
-        for local in [0u64, 1, 777, 1499] {
-            assert_record_eq(back.get(node_high | local).unwrap(), &rec(node_high | local));
+        table.flush(&device, &mut place, 1).unwrap();
+        assert_eq!(levels(&table, 1), Some(0));
+        let first_leaf = table.origins[&1].radix.root().unwrap().0.clone();
+        // Two levels at once.
+        let far = LEAF_RECORDS * 12_288 * 3 + 5;
+        table.insert(oid(1, far), rec(far));
+        table.flush(&device, &mut place, 2).unwrap();
+        assert_eq!(levels(&table, 1), Some(2));
+        assert!(table.regions().unwrap().nodes.iter().any(|(pointer, _)| *pointer == first_leaf), "not rewritten");
+        let back = reload(&device, &table, 2);
+        assert_eq!(back.count().unwrap(), 1_537);
+        assert_eq!(back.get(oid(1, 1_535)).unwrap(), Some(rec(1_535)));
+        assert_eq!(back.get(oid(1, far)).unwrap(), Some(rec(far)));
+    }
+
+    #[test]
+    fn slots_never_allocated_in_a_leaf_read_as_absent_before_and_after_a_reload() {
+        let (_dir, device) = fresh_device();
+        let mut table = ObjectTable::new();
+        for local in [5, 1_535, 1_536] {
+            table.insert(oid(1, local), rec(local));
         }
+        let check = |table: &ObjectTable| {
+            for (local, present) in [(4, false), (5, true), (6, false), (1_534, false), (1_535, true), (1_536, true)] {
+                assert_eq!(table.get(oid(1, local)).unwrap().is_some(), present, "{local}");
+            }
+        };
+        check(&table);
+        table.flush(&device, &mut sequential_placer(0), 1).unwrap();
+        check(&table);
+        check(&reload(&device, &table, 1));
     }
 
     #[test]
-    fn object_table_region_round_trip_single_record() {
-        let (_dir, dev) = fresh_device();
-        let mut t = ObjectTable::new();
-        t.insert(42, rec(42));
-        t.flush_to_region(&dev, &mut mimisbrunnr_storage::region::placer_at(0)).unwrap();
-        let back = ObjectTable::load_from_region(&dev, 0).unwrap();
-        assert_eq!(back.len(), 1);
-        assert_record_eq(back.get(42).unwrap(), &rec(42));
+    fn a_changed_record_appends_one_page_and_a_full_leaf_moves_with_its_parent_s_slot() {
+        let (_dir, device) = fresh_device();
+        let mut place = sequential_placer(0);
+        let mut table = ObjectTable::new();
+        for local in 0..LEAF_RECORDS * 2 {
+            table.insert(oid(1, local), rec(local));
+        }
+        table.flush(&device, &mut place, 1).unwrap();
+        let regions = |table: &ObjectTable| table.regions().unwrap().nodes.into_iter().map(|(pointer, _)| pointer).collect::<Vec<_>>();
+        let before = regions(&table);
+        // Block 0 and a run of 48 pages leave 14 blocks: seven runs of one page.
+        for round in 1..=7 {
+            table.get_mut(oid(1, 3)).unwrap().unwrap().modified_ns = round;
+            table.flush(&device, &mut place, 1 + round as u64).unwrap();
+            assert_eq!(regions(&table), before, "round {round} appends");
+        }
+        table.get_mut(oid(1, 3)).unwrap().unwrap().modified_ns = 8;
+        table.flush(&device, &mut place, 9).unwrap();
+        let after = regions(&table);
+        let kept = after.iter().filter(|pointer| before.contains(pointer)).count();
+        assert_eq!((after.len(), kept), (4, 3), "one leaf moved, its parent took the slot in a page run");
+        let back = reload(&device, &table, 9);
+        assert_eq!(back.get(oid(1, 3)).unwrap().unwrap().modified_ns, 8);
+        assert_eq!(back.get(oid(1, LEAF_RECORDS + 3)).unwrap(), Some(rec(LEAF_RECORDS + 3)));
+        assert_eq!(back.count().unwrap(), 3_072);
     }
 
     #[test]
-    fn object_table_region_overwrite_replaces_state() {
-        let (_dir, dev) = fresh_device();
-        let mut first = ObjectTable::new();
-        first.insert(1, rec(1));
-        first.insert(2, rec(2));
-        first.flush_to_region(&dev, &mut mimisbrunnr_storage::region::placer_at(0)).unwrap();
+    fn a_leaf_of_cleared_records_is_dropped_and_its_ids_read_as_cleared() {
+        let (_dir, device) = fresh_device();
+        let mut place = sequential_placer(0);
+        let mut table = ObjectTable::new();
+        let next = LEAF_RECORDS + 10;
+        for local in 0..next {
+            table.insert(oid(1, local), rec(local));
+        }
+        table.flush(&device, &mut place, 1).unwrap();
+        for local in 0..LEAF_RECORDS - 1 {
+            table.insert(oid(1, local), ObjectRecord::cleared());
+        }
+        table.flush(&device, &mut place, 2).unwrap();
+        assert_eq!(table.origins[&1].radix.leaves().collect::<Vec<_>>(), [0, 1], "one record is left");
+        table.insert(oid(1, LEAF_RECORDS - 1), ObjectRecord::cleared());
+        table.flush(&device, &mut place, 3).unwrap();
+        assert_eq!(table.origins[&1].radix.leaves().collect::<Vec<_>>(), [1]);
+        // The leaf the next id falls in stays, cleared or not.
+        for local in LEAF_RECORDS..next {
+            table.insert(oid(1, local), ObjectRecord::cleared());
+        }
+        table.flush(&device, &mut place, 4).unwrap();
+        let mut back = reload(&device, &table, 4);
+        assert_eq!(back.get(oid(1, 7)).unwrap(), Some(ObjectRecord::cleared()));
+        assert!(!back.contains(oid(1, 7)).unwrap() && back.get_mut(oid(1, 7)).unwrap().is_none());
+        assert_eq!((back.next_local(1), back.get(oid(1, next)).unwrap()), (next, None));
 
-        let mut second = ObjectTable::new();
-        second.insert(99, rec(99));
-        second.flush_to_region(&dev, &mut mimisbrunnr_storage::region::placer_at(0)).unwrap();
-
-        let back = ObjectTable::load_from_region(&dev, 0).unwrap();
-        assert_eq!(back.len(), 1);
-        assert_record_eq(back.get(99).unwrap(), &rec(99));
-        assert!(back.get(1).is_none());
+        // Every leaf dropped: an empty radix keeps the high-water, and grows again.
+        for local in next..LEAF_RECORDS * 2 {
+            back.insert(oid(1, local), ObjectRecord::cleared());
+        }
+        back.flush(&device, &mut place, 5).unwrap();
+        assert_eq!(levels(&back, 1), None);
+        assert_eq!(back.regions().unwrap().nodes.len(), 1, "the object roots alone");
+        let mut back = reload(&device, &back, 5);
+        assert_eq!(back.next_local(1), LEAF_RECORDS * 2);
+        assert_eq!(back.get(oid(1, LEAF_RECORDS)).unwrap(), Some(ObjectRecord::cleared()));
+        back.insert(oid(1, LEAF_RECORDS * 2), rec(1));
+        back.flush(&device, &mut place, 6).unwrap();
+        let back = reload(&device, &back, 6);
+        assert_eq!((back.count().unwrap(), levels(&back, 1)), (1, Some(1)));
     }
 
     #[test]
-    fn object_table_region_load_skips_snapshot_versions() {
-        let (_dir, dev) = fresh_device();
-        let mut region = Region::create_in_place(&dev, 0, region_params(), &[]).unwrap();
-        let live = rec(5);
-        let older = rec(6);
-        region
-            .append_entries(
-                &dev,
-                0,
-                &[
-                    (ObjectTableKey::current(5), RunEntry::Value(live.as_bytes().as_slice())),
-                    (ObjectTableKey { oid: 5, snapshot: 3 }, RunEntry::Value(older.as_bytes().as_slice())),
-                ],
-            )
-            .unwrap();
-        let back = ObjectTable::load_from_region(&dev, 0).unwrap();
-        assert_eq!(back.len(), 1);
-        assert_record_eq(back.get(5).unwrap(), &live);
+    fn page_runs_newer_than_the_root_are_left_out_at_every_level() {
+        let (_dir, device) = fresh_device();
+        let mut place = sequential_placer(0);
+        let mut table = ObjectTable::new();
+        for local in 0..LEAF_RECORDS * 2 {
+            table.insert(oid(1, local), rec(local));
+        }
+        table.flush(&device, &mut place, 10).unwrap();
+        let committed = table.regions().unwrap().root;
+        // Nothing commits again: the first leaf takes runs until it moves, its parent a new slot.
+        for lsn in 21..30 {
+            table.get_mut(oid(1, 3)).unwrap().unwrap().modified_ns = lsn;
+            table.flush(&device, &mut place, lsn as u64).unwrap();
+        }
+        let mut back = ObjectTable::load(&device, &bare_check, &committed, 20).unwrap();
+        assert_eq!(back.get(oid(1, 3)).unwrap(), Some(rec(3)));
+        assert!(back.origins[&1].radix.has_dropped_runs() && !back.is_dirty());
+        back.flush(&device, &mut place, 40).unwrap();
+        let back = reload(&device, &back, 40);
+        assert!(!back.origins[&1].radix.has_dropped_runs());
+        assert_eq!(back.get(oid(1, 3)).unwrap(), Some(rec(3)));
+        assert_eq!(back.count().unwrap(), 3_072);
     }
 
     #[test]
-    fn object_table_region_rejects_wrong_value_size() {
-        let (_dir, dev) = fresh_device();
-        let mut region = Region::create_in_place(&dev, 0, region_params(), &[]).unwrap();
-        let short_value = [0u8; 10];
-        region
-            .append_entries(&dev, 0, &[(ObjectTableKey::current(1), RunEntry::Value(&short_value))])
-            .unwrap();
-        assert!(matches!(
-            ObjectTable::load_from_region(&dev, 0),
-            Err(MetaError::BufferTooSmall {
-                needed: OBJECT_RECORD_SIZE,
-                got: 10
-            })
-        ));
+    fn a_flush_that_fails_leaves_the_records_changed_and_the_next_writes_them() {
+        let (_dir, device) = fresh_device();
+        let mut place = sequential_placer(0);
+        let mut table = ObjectTable::new();
+        for local in 0..LEAF_RECORDS * 2 {
+            table.insert(oid(1, local), rec(local));
+        }
+        // The leaves find regions, their parent does not.
+        let mut no_parent =
+            |params: &RegionParams| if params.level > 0 { Err(StorageError::RegionFull { used: 0, size: 0 }) } else { place(params) };
+        assert!(table.flush(&device, &mut no_parent, 1).is_err());
+        assert!(table.is_dirty() && table.regions().is_none());
+        assert_eq!(table.get(oid(1, 9)).unwrap(), Some(rec(9)));
+        table.flush(&device, &mut place, 1).unwrap();
+        assert_eq!(reload(&device, &table, 1).count().unwrap(), 3_072);
     }
 
     #[test]
-    fn object_table_region_load_kind_mismatch_fails() {
-        // Write a Backpointer-kind region into the slot and ensure
-        // `load_from_region` refuses it via the kind check.
-        let (_dir, dev) = fresh_device();
-        let mut backpointers = crate::BackpointerTable::new();
-        backpointers.insert(crate::BackpointerKey::chunk(1, 2, 3, 4, 0), crate::BackpointerValue::default());
-        backpointers.flush_to_region(&dev, &mut mimisbrunnr_storage::region::placer_at(0)).unwrap();
-
-        let err = ObjectTable::load_from_region(&dev, 0).unwrap_err();
-        assert!(matches!(
-            err,
-            MetaError::Storage(StorageError::RegionKindMismatch { expected, actual })
-                if expected == BtreeKind::ObjectTable as u16 && actual == BtreeKind::Backpointer as u16
-        ));
+    fn a_node_another_parent_or_origin_should_name_fails_the_load() {
+        let (_dir, device) = fresh_device();
+        let mut table = ObjectTable::new();
+        table.insert(oid(1, 1), rec(1));
+        table.flush(&device, &mut sequential_placer(0), 1).unwrap();
+        let root = table.origins[&1].radix.root().unwrap().0.clone();
+        let resolve = |copy: &mimisbrunnr_storage::BlockRef| Ok((&device, bare_check(copy)?));
+        assert!(Radix::open(&resolve, 1, &root, 0, 1).is_ok());
+        for (node_id, root_level) in [(2, 0), (1, 1), (1, 5)] {
+            let opened = Radix::open(&resolve, node_id, &root, root_level, 1);
+            assert!(matches!(opened, Err(MetaError::Storage(StorageError::RegionCorrupt(_)))), "{node_id} {root_level}");
+        }
     }
 }

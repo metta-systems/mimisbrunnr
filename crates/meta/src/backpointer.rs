@@ -506,13 +506,11 @@ mod tests {
         assert!(matches!(BackpointerTable::load_from_region(&dev, 0), Err(MetaError::InvalidOwnerKind(9))));
 
         let (_dir, dev) = fresh_device();
-        let mut objects = crate::ObjectTable::new();
-        objects.insert(1, crate::ObjectRecord::new());
-        objects.flush_to_region(&dev, &mut mimisbrunnr_storage::region::placer_at(0)).unwrap();
+        Region::create_in_place(&dev, 0, RegionParams { kind: BtreeKind::ObjectRoots, ..region_params() }, &[]).unwrap();
         assert!(matches!(
             BackpointerTable::load_from_region(&dev, 0),
             Err(MetaError::Storage(StorageError::RegionKindMismatch { expected, actual }))
-                if expected == BtreeKind::Backpointer as u16 && actual == BtreeKind::ObjectTable as u16
+                if expected == BtreeKind::Backpointer as u16 && actual == BtreeKind::ObjectRoots as u16
         ));
     }
 }

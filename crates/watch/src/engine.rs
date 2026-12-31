@@ -26,10 +26,10 @@ use std::{
     sync::Arc,
 };
 
-use mimisbrunnr_index::{LiveTree, RoaringTreemap, TreeRegions};
+use mimisbrunnr_index::{LiveTree, RoaringTreemap};
 use mimisbrunnr_ontology::OntologyState;
 use mimisbrunnr_storage::{
-    BlockDevice, BtreeKind, JournalPin, NodePtr, StorageError,
+    BlockDevice, BtreeKind, JournalPin, NodePtr, StorageError, TreeRegions,
     region::{FieldKind, Placer, RefCheck, RegionKey, RegionParams},
 };
 use mimisbrunnr_types::{

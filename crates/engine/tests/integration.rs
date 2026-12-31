@@ -65,11 +65,19 @@ impl ForwardReads for mimisbrunnr_index::ForwardIndex {
 
 trait EngineReads {
     fn assertions(&self, oid: ObjectId) -> Vec<(Assertion, TagOrigin)>;
+    fn record(&self, oid: ObjectId) -> Option<mimisbrunnr_meta::ObjectRecord>;
+    fn object_total(&self) -> usize;
 }
 
 impl EngineReads for Engine {
     fn assertions(&self, oid: ObjectId) -> Vec<(Assertion, TagOrigin)> {
         self.assertions_of(oid).unwrap()
+    }
+    fn record(&self, oid: ObjectId) -> Option<mimisbrunnr_meta::ObjectRecord> {
+        self.object_table.get(oid.to_u64()).unwrap()
+    }
+    fn object_total(&self) -> usize {
+        self.object_count().unwrap()
     }
 }
 
@@ -224,7 +232,7 @@ fn pool_contents(de: &DiskEngine, objects: &[ObjectId]) -> impl PartialEq + std:
     let chunking = de.engine.default_chunking;
     let chunking = (chunking.algo != mimisbrunnr_types::ChunkingAlgo::None).then_some(chunking);
     let engine_copies = (chunking, de.engine.default_chunking_threshold, de.engine.terms.rollup_threshold());
-    (de.engine.object_count(), tagged, rules, de.pool.status().disks, de.pool.state().record.clone(), engine_copies)
+    (de.engine.object_total(), tagged, rules, de.pool.status().disks, de.pool.state().record.clone(), engine_copies)
 }
 
 /// The primary disk's bucket alloc table.
@@ -269,11 +277,11 @@ fn ensure_oid_exists_is_idempotent_and_advances_counter() {
     let mut e = Engine::new(1);
     let pinned = ObjectId::from_parts(1, 100);
     e.ensure_oid_exists(pinned).unwrap();
-    assert!(e.object_table.get(pinned.to_u64()).is_some());
+    assert!(e.record(pinned).is_some());
 
     // Repeat call: still ok, no duplicate insert.
     e.ensure_oid_exists(pinned).unwrap();
-    assert_eq!(e.object_count(), 1);
+    assert_eq!(e.object_total(), 1);
 
     // The next freshly-created oid must skip past the pinned local seq.
     let fresh = e.create_object().unwrap();
@@ -291,7 +299,7 @@ fn create_object_increments_local_seq_and_yields_unique_oids() {
     assert_eq!(a.node_id(), 7);
     assert_eq!(b.local_seq(), a.local_seq() + 1);
     assert_eq!(c.local_seq(), b.local_seq() + 1);
-    assert_eq!(e.object_count(), 3);
+    assert_eq!(e.object_total(), 3);
 }
 
 #[test]
@@ -490,7 +498,7 @@ fn delete_object_tombstones_and_strips_indices() {
     assert!(!e.terms.has(tag, oid));
     let bm = e.query(&Query::has_tag(tag)).unwrap();
     assert!(bm.is_empty());
-    assert_eq!(e.object_count(), 1); // tombstone keeps the slot
+    assert_eq!(e.object_total(), 1); // tombstone keeps the slot
 }
 
 #[test]
@@ -574,7 +582,7 @@ fn write_blob_updates_object_record_metadata() {
     let oid = e.create_object().unwrap();
     let res = e.write_blob(oid, b"hello world").unwrap();
     assert_eq!(res.original_size, 11);
-    let rec = e.object_table.get(oid.to_u64()).unwrap();
+    let rec = e.record(oid).unwrap();
     assert_eq!((rec.length, rec.stored_length), (11, 11));
     assert_eq!(rec.content_hash, res.content_hash);
     assert_eq!(rec.content_kind().unwrap(), mimisbrunnr_meta::ContentKind::Extent);
@@ -696,12 +704,12 @@ fn wal_replay_idempotent_under_lsn() {
     let wal_op = project_op(&op, 0);
     let (kind, payload) = wal_op.encode().unwrap();
     replay_wal_op(&mut e, kind, &payload, 1, 0).unwrap();
-    let snapshot_count = e.object_count();
+    let snapshot_count = e.object_total();
 
     // Re-applying the same LSN must error and not change state.
     let err = replay_wal_op(&mut e, kind, &payload, 1, 0).unwrap_err();
     assert!(matches!(err, EngineError::LsnAlreadyApplied(1)));
-    assert_eq!(e.object_count(), snapshot_count);
+    assert_eq!(e.object_total(), snapshot_count);
 }
 
 // ----------------------------------------------------------------------
@@ -1102,7 +1110,7 @@ fn buffered_mutations_are_lost_without_a_seal_and_kept_by_a_later_sync() {
 
     let de = DiskEngine::open(&cfg_path).unwrap();
     assert_eq!(de.engine.query(&Query::has_tag(tag)).unwrap().len(), 100);
-    assert!(de.engine.object_table.get(last.to_u64()).is_some());
+    assert!(de.engine.record(last).is_some());
 }
 
 #[test]
@@ -1224,7 +1232,7 @@ fn the_driver_makes_buffered_mutations_durable_in_their_bound_and_checkpoints_id
     drop(engine);
 
     let de = DiskEngine::open(&cfg_path).unwrap();
-    assert!(de.engine.object_table.get(first.to_u64()).is_some());
+    assert!(de.engine.record(first).is_some());
     assert!(objects.iter().all(|oid| tags.iter().all(|tag| de.engine.terms.has(*tag, *oid))));
     assert_eq!(de.wal.bytes_since_checkpoint(), 0, "the trees hold everything: nothing to replay");
 }
@@ -2063,7 +2071,6 @@ fn fresh_pool_open_before_first_commit_sees_empty_r1b2_indices() {
 fn recovery_after_10_000_journal_commits_across_buckets_reproduces_the_state() {
     // Every mutation commits one jset; the 4-bucket journal holds 1 024 single-entry sets,
     // so 10 000 of them wrap it several times, reusing buckets freed by checkpoints.
-    // 100 objects: the interim object table holds about 1 920 records (METADATA1).
     // On the in-memory device: on a file, each commit's fsync costs about 46 s in all.
     let (setup, device) = small_memory_pool();
     let mut de = create_on_memory(setup, &device);
@@ -2086,11 +2093,11 @@ fn recovery_after_10_000_journal_commits_across_buckets_reproduces_the_state() {
     assert!(de.wal.live_bucket_count() >= 2, "the uncommitted tail spans buckets");
     let tagged: Vec<bool> = objects.iter().map(|&oid| de.engine.terms.has(seen, oid)).collect();
     assert_eq!(tagged.iter().filter(|&&is_tagged| is_tagged).count(), 50);
-    let object_count = de.engine.object_count();
+    let object_count = de.engine.object_total();
     drop(de); // no commit: the last 550 mutations exist only in the journal
 
     let de = open_on_memory(&device);
-    assert_eq!(de.engine.object_count(), object_count);
+    assert_eq!(de.engine.object_total(), object_count);
     let seen = de.engine.resolve_tag_name("seen").unwrap();
     for (&oid, &is_tagged) in objects.iter().zip(&tagged) {
         assert_eq!(de.engine.terms.has(seen, oid), is_tagged, "{oid:?}");
@@ -2239,7 +2246,7 @@ fn fresh_pool_open_before_first_commit_sees_empty_r1b3_tables() {
         // Drop without committing.
     }
     let de = DiskEngine::open(&cfg_path).unwrap();
-    assert_eq!(de.engine.object_table.len(), 0);
+    assert_eq!(de.engine.object_total(), 0);
     assert_eq!(de.engine.backpointer_table.len(), 0);
     // Create's own checkpoint allocated the trees' buckets, its alloc table's among them.
     assert!(primary_alloc(&de).iter().all(|(_, entry)| entry.kind().unwrap() == mimisbrunnr_storage::BucketKind::Node));
@@ -2259,16 +2266,16 @@ fn r1b3_object_table_persists_across_commit_drop_open() {
     de.add_tag(oid1, watched, SYNC).unwrap();
     de.add_tag(oid2, watched, SYNC).unwrap();
 
-    let pre_objects = de.engine.object_table.len();
+    let pre_objects = de.engine.object_total();
     assert_eq!(pre_objects, 2);
-    let records: Vec<_> = [oid1, oid2].map(|oid| *de.engine.object_table.get(oid.to_u64()).unwrap()).into();
+    let records: Vec<_> = [oid1, oid2].map(|oid| de.engine.record(oid).unwrap()).into();
     de.checkpoint().unwrap();
     drop(de);
 
     let de2 = DiskEngine::open(&cfg_path).unwrap();
-    assert_eq!(de2.engine.object_table.len(), pre_objects);
+    assert_eq!(de2.engine.object_total(), pre_objects);
     for (oid, record) in [oid1, oid2].into_iter().zip(records) {
-        assert_eq!(de2.engine.object_table.get(oid.to_u64()), Some(&record));
+        assert_eq!(de2.engine.record(oid), Some(record));
     }
 }
 
@@ -2279,7 +2286,7 @@ fn tagging_leaves_the_record_untouched_while_the_forward_entry_times_the_change(
     let mut de = DiskEngine::create(cfg).unwrap();
     let oid = de.create_object(SYNC).unwrap();
     de.checkpoint().unwrap();
-    let record = *de.engine.object_table.get(oid.to_u64()).unwrap();
+    let record = de.engine.record(oid).unwrap();
     assert!(!de.engine.object_table.is_dirty());
 
     for index in 0..20 {
@@ -2291,13 +2298,13 @@ fn tagging_leaves_the_record_untouched_while_the_forward_entry_times_the_change(
         de.set_attr(oid, key, Value::Int(index), SYNC).unwrap();
     }
     assert!(!de.engine.object_table.is_dirty(), "the record leaf is not dirtied by tagging");
-    assert_eq!(de.engine.object_table.get(oid.to_u64()), Some(&record));
+    assert_eq!(de.engine.record(oid), Some(record));
     assert!(de.engine.forward_index.entry_of(oid).unwrap().modified_ns > record.modified_ns);
     de.checkpoint().unwrap();
     drop(de);
 
     let de = DiskEngine::open(&cfg_path).unwrap();
-    assert_eq!(de.engine.object_table.get(oid.to_u64()), Some(&record));
+    assert_eq!(de.engine.record(oid), Some(record));
     assert_eq!(de.engine.assertions(oid).len(), 25);
 }
 
@@ -2310,7 +2317,7 @@ fn forty_bytes_are_stored_inline_and_forty_one_move_out_of_the_record() {
     let oid = de.create_object(SYNC).unwrap();
     let small = [0x42u8; 40];
     de.write_blob(oid, &small, SYNC).unwrap();
-    let kind = |de: &DiskEngine| de.engine.object_table.get(oid.to_u64()).unwrap().content_kind().unwrap();
+    let kind = |de: &DiskEngine| de.engine.record(oid).unwrap().content_kind().unwrap();
     assert_eq!(kind(&de), ContentKind::Inline);
     assert!(de.blobs.is_empty() && de.engine.backpointer_table.is_empty(), "no blob space, no backpointer");
     assert_eq!(de.read_blob(oid).unwrap().as_deref(), Some(&small[..]));
@@ -2352,7 +2359,7 @@ fn an_encrypting_policy_keeps_content_out_of_the_record_and_moves_inline_content
     e.add_tag(oid, secret).unwrap();
     assert!(e.policy_encrypts(oid).unwrap(), "the tag's policy sets an encryption mode");
     assert_eq!(e.move_out_if_encrypted(oid).unwrap().as_deref(), Some(&content[..]));
-    let record = e.object_table.get(oid.to_u64()).unwrap();
+    let record = e.record(oid).unwrap();
     assert_eq!((record.content_kind().unwrap(), record.length), (ContentKind::Extent, 30));
     assert_eq!(e.move_out_if_encrypted(oid).unwrap(), None, "moved once");
 }
@@ -2369,12 +2376,12 @@ fn an_extent_locator_persists_across_checkpoint_drop_open() {
     // Inject a locator directly (no blob allocation yet, BLOB1); the round-trip is what counts.
     let replica = ReplicaRef { disk_id: 0, sector_offset: 5, bucket_no: 42 };
     let extent = ExtentLocator { replicas: [replica, ReplicaRef::default(), ReplicaRef::default(), ReplicaRef::default()], generations: [3, 0, 0, 0] };
-    de.engine.object_table.get_mut(oid.to_u64()).unwrap().set_extent(&extent, 1, 0x4000, 0x4000, [9; 32]);
+    de.engine.object_table.get_mut(oid.to_u64()).unwrap().unwrap().set_extent(&extent, 1, 0x4000, 0x4000, [9; 32]);
     de.checkpoint().unwrap();
     drop(de);
 
     let de2 = DiskEngine::open(&cfg_path).unwrap();
-    let record = de2.engine.object_table.get(oid.to_u64()).expect("record missing after round-trip");
+    let record = de2.engine.record(oid).expect("record missing after round-trip");
     assert_eq!((record.replica_count, record.length), (1, 0x4000));
     assert_eq!(record.extent(), Some(extent));
 }
@@ -2464,7 +2471,7 @@ fn all_ten_migrated_structures_round_trip_together() {
     // ChunkIndex.
     assert_eq!(de2.engine.chunk_index.chunk_count(), 1);
     // ObjectTable.
-    assert!(de2.engine.object_table.get(oid.to_u64()).is_some());
+    assert!(de2.engine.record(oid).is_some());
     // ForwardIndex.
     let asserts = de2.engine.assertions(oid);
     assert!(asserts.iter().any(|(a, _)| matches!(a, Assertion::Tag(_))));
@@ -2541,7 +2548,7 @@ fn a_committed_root_slot_whose_bucket_generation_moved_on_fails_the_mount_with_s
     let mut de = create_on_memory(setup, &device);
     de.create_object(SYNC).unwrap();
     de.checkpoint().unwrap();
-    let slot = de.committed_root().first_copy(BtreeKind::ObjectTable);
+    let slot = de.committed_root().first_copy(BtreeKind::ObjectRoots);
     assert!(!slot.is_null());
     let (_, descriptor) = de.pool.descriptors().iter().find(|(disk_id, _)| *disk_id == de.superblock.disk_id).unwrap();
     let table_root = descriptor.buckets_root.clone().unwrap();
@@ -2561,10 +2568,17 @@ fn a_committed_root_slot_whose_bucket_generation_moved_on_fails_the_mount_with_s
     table.write_to_tree(&device, &mut over_the_root).unwrap();
     let mounted = DiskEngine::open_on(PoolManager::open_with(&[DeviceSpec::whole("memory0")], |_| Ok(device.clone())).unwrap());
     let expected = slot.generation;
+    let error = mounted.err().expect("the mount fails");
+    // Other trees' nodes share the bucket, and the first of them read fails the mount.
+    let storage_error = match &error {
+        EngineError::Storage(error)
+        | EngineError::Index(mimisbrunnr_index::IndexError::Storage(error))
+        | EngineError::Meta(mimisbrunnr_meta::MetaError::Storage(error)) => error,
+        _ => panic!("{error:?}"),
+    };
     assert!(
-        matches!(mounted, Err(EngineError::Storage(StorageError::StaleBlockRef { expected: e, actual: a })) if e == expected && a == expected + 1),
-        "{:?}",
-        mounted.err()
+        matches!(storage_error, StorageError::StaleBlockRef { expected: e, actual: a } if *e == expected && *a == expected + 1),
+        "{error:?}"
     );
 }
 
@@ -2602,6 +2616,7 @@ fn assert_many_texts(de: &DiskEngine, key: TagId, prefix: &str) {
 fn unreached_live_bytes(de: &DiskEngine) -> u64 {
     let engine = &de.engine;
     let journaled = [
+        engine.object_table.regions(),
         engine.terms.dictionary_regions(),
         engine.terms.table_regions(),
         engine.terms.postings_regions(),
@@ -2782,7 +2797,7 @@ fn a_kill_at_any_write_of_a_flush_or_checkpoint_loses_nothing_journaled() {
                 let tagged = |tag| de.engine.query_full(&Query::has_tag(tag)).unwrap();
                 let years: Vec<_> = (0..9).map(|number| de.engine.terms.lookup(year, &Value::Int(number)).unwrap()).collect();
                 let entries: Vec<_> = objects.iter().map(|oid| de.engine.forward_index.entry(*oid).unwrap().map(|entry| entry.into_owned())).collect();
-                let created: Vec<_> = objects.iter().map(|oid| de.engine.object_table.get(oid.to_u64()).unwrap().created_ns).collect();
+                let created: Vec<_> = objects.iter().map(|oid| de.engine.record(*oid).unwrap().created_ns).collect();
                 let late_name = de.engine.resolve_tag_name("late");
                 (tagged(seen), tagged(rare), tagged(late), years, entries, created, late_name, de.engine.terms.next_term_id())
             };
@@ -3081,11 +3096,11 @@ fn all_twelve_migrated_structures_round_trip_together() {
     use mimisbrunnr_storage::BtreeKind::*;
     let trees: Vec<_> = committed.entries().iter().map(|entry| entry.tree).collect();
     let mut every_tree =
-        [ObjectTable, Forward, TermDictionary, TermTable, Ontology, Subscriptions, Sequences, ChunkIndex, Backpointer, PoolState, DiskDescriptors, PlacementRules];
+        [ObjectRoots, Forward, TermDictionary, TermTable, Ontology, Subscriptions, Sequences, ChunkIndex, Backpointer, PoolState, DiskDescriptors, PlacementRules];
     every_tree.sort_by_key(|tree| *tree as u16);
     assert_eq!(trees, every_tree);
     assert_eq!(de2.engine.chunk_index.chunk_count(), 1);
-    assert!(de2.engine.object_table.get(oid.to_u64()).is_some());
+    assert!(de2.engine.record(oid).is_some());
     let asserts = de2.engine.assertions(oid);
     assert!(asserts.iter().any(|(a, _)| matches!(a, Assertion::Tag(_))));
     let red2 = de2.engine.resolve_tag_name("red").unwrap();
@@ -3116,7 +3131,7 @@ fn a_checkpoint_names_each_written_tree_at_a_live_node_bucket_past_the_fixed_are
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
     let mut de = DiskEngine::create(cfg).unwrap();
-    assert!(de.committed_root().get(BtreeKind::ObjectTable).is_none(), "no object yet: no object table region");
+    assert!(de.committed_root().get(BtreeKind::ObjectRoots).is_none(), "no object yet: no object roots");
     assert!(de.committed_root().get(BtreeKind::DiskDescriptors).is_some(), "create stores the descriptors");
 
     let tag = de.engine.register_tag("red");
@@ -3129,7 +3144,8 @@ fn a_checkpoint_names_each_written_tree_at_a_live_node_bucket_past_the_fixed_are
         ("term_dictionary", root.first_copy(BtreeKind::TermDictionary)),
         ("term_table", root.first_copy(BtreeKind::TermTable)),
         ("forward_index", root.first_copy(BtreeKind::Forward)),
-        ("object_table", root.first_copy(BtreeKind::ObjectTable)),
+        ("object_roots", root.first_copy(BtreeKind::ObjectRoots)),
+        ("object_table", de.engine.object_table.regions().unwrap().nodes[1].0.copies()[0]),
         ("ontology", root.first_copy(BtreeKind::Ontology)),
     ] {
         assert!(!slot.is_null(), "{name} has a region");
@@ -3153,28 +3169,32 @@ fn an_appended_tree_keeps_its_region_and_a_rewritten_one_moves_freeing_the_old_a
     let first = de.create_object(SYNC).unwrap();
     de.add_tag(first, tag, SYNC).unwrap();
     de.checkpoint().unwrap();
-    use mimisbrunnr_storage::BtreeKind::{ObjectTable, TermTable};
+    use mimisbrunnr_storage::BtreeKind::{ObjectRoots, TermTable};
     let before = de.committed_root().clone();
-    let left_bucket = before.first_copy(ObjectTable).bucket_no;
+    let record_leaf = |de: &DiskEngine| de.engine.object_table.regions().unwrap().nodes[1].clone();
+    let leaf_before = record_leaf(&de);
+    let left_bucket = before.first_copy(ObjectRoots).bucket_no;
     let live_before = primary_alloc(&de).get(left_bucket).unwrap().live_sectors();
 
-    // A new object rewrites the object table whole; its tag appends a run to the term table.
+    // A new object raises the id high-water, which rewrites the object roots whole; its
+    // record and its tag append a run to the record leaf and to the term table.
     let second = de.create_object(SYNC).unwrap();
     de.add_tag(second, tag, SYNC).unwrap();
     de.checkpoint().unwrap();
     let after = de.committed_root().clone();
     assert_eq!(after.first_copy(TermTable), before.first_copy(TermTable), "an append keeps the region");
-    assert_ne!(after.first_copy(ObjectTable), before.first_copy(ObjectTable), "a rewrite moves");
+    assert_eq!(record_leaf(&de), leaf_before, "a page run keeps the region");
+    assert_ne!(after.first_copy(ObjectRoots), before.first_copy(ObjectRoots), "a rewrite moves");
     let left = primary_alloc(&de).get(left_bucket).unwrap();
     let freed = left.kind().unwrap() == mimisbrunnr_storage::BucketKind::Free;
     assert!(
         freed || left.live_sectors() < live_before + 64,
-        "the region the object table left stops counting as live",
+        "the region the object roots left stops counting as live",
     );
     drop(de);
     let reopened = DiskEngine::open(&cfg_path).unwrap();
-    assert!(reopened.engine.object_table.get(first.to_u64()).is_some());
-    assert!(reopened.engine.object_table.get(second.to_u64()).is_some());
+    assert!(reopened.engine.record(first).is_some());
+    assert!(reopened.engine.record(second).is_some());
     assert!(reopened.engine.terms.has(tag, second));
 }
 
@@ -3191,50 +3211,86 @@ fn trees_written_without_a_committed_root_reopen_on_the_previous_root_intact() {
 
     let second = de.create_object(SYNC).unwrap();
     de.add_tag(second, tag, SYNC).unwrap();
-    // The crash: every tree is written, the object table to a fresh region, and no root commits.
+    // The crash: every tree is written, the object roots to a fresh region, and no root commits.
     de.save_index_state().unwrap();
     drop(de);
 
     let reopened = DiskEngine::open(&cfg_path).unwrap();
     assert_eq!(reopened.committed_root(), &committed);
-    assert!(reopened.engine.object_table.get(first.to_u64()).is_some());
-    assert!(reopened.engine.object_table.get(second.to_u64()).is_some(), "replayed from the journal");
+    assert!(reopened.engine.record(first).is_some());
+    assert!(reopened.engine.record(second).is_some(), "replayed from the journal");
     assert!(reopened.engine.terms.has(tag, first));
     assert!(reopened.engine.terms.has(tag, second));
 }
 
-// ----- the object table is a write-once region of keyed runs -----
+// ----- the object table is a radix of positional page regions per origin node -----
 
 #[test]
-fn object_table_on_disk_is_a_region_of_records() {
-    // Insert one record, commit, then open the region at the active
-    // object_table_root: a BREG region of kind ObjectTable whose run holds
-    // the record under its (oid, snapshot 0) key.
-    use mimisbrunnr_meta::{ObjectRecord, ObjectTableKey};
-    use mimisbrunnr_storage::{BtreeKind, region::Region};
+fn a_record_lies_on_disk_in_the_slot_of_its_local_id() {
+    use mimisbrunnr_meta::{OBJECT_RECORD_SIZE, ObjectRecord, RadixNodeHeader};
+    use mimisbrunnr_storage::{BtreeKind, page_region::PageRegion};
 
     let tmp = TempDir::new().unwrap();
     let (cfg, _) = small_pool(&tmp);
     let mut de = DiskEngine::create(cfg).unwrap();
     let oid = de.create_object(SYNC).unwrap();
     de.checkpoint().unwrap();
-    let written = *de.engine.object_table.get(oid.to_u64()).unwrap();
+    let written = de.engine.record(oid).unwrap();
 
-    let object_table_root = de.committed_root().first_copy(BtreeKind::ObjectTable);
-    let offset = object_table_root.byte_offset(de.superblock.bucket_size_log2);
+    let regions = de.engine.object_table.regions().unwrap();
+    assert_eq!(Some(&regions.root), de.committed_root().get(BtreeKind::ObjectRoots));
+    let (leaf, _) = &regions.nodes[1];
+    let offset = leaf.copies()[0].byte_offset(de.superblock.bucket_size_log2);
     drop(de);
 
     let dev = mimisbrunnr_storage::FileBlockDevice::open_read_only(
         small_pool_disk_path(&tmp),
     )
     .unwrap();
-    let region = Region::open(&dev, offset, BtreeKind::ObjectTable).unwrap();
-    assert_eq!(region.run_count(), 1);
-    let value = region
-        .lookup(&dev, &ObjectTableKey::current(oid.to_u64()))
-        .unwrap()
-        .expect("the record is stored under its oid");
-    assert_eq!(ObjectRecord::decode(value.as_bytes()).unwrap(), written);
+    let region = PageRegion::open(&dev, offset, BtreeKind::ObjectTable).unwrap();
+    let header = RadixNodeHeader { first_local: 0, node_id: oid.node_id(), _reserved: [0; 6] };
+    assert_eq!(region.kind_header(), bytemuck::bytes_of(&header));
+    let page = region.read_page(&dev, 0).unwrap();
+    let at = oid.local_seq() as usize * OBJECT_RECORD_SIZE;
+    let slot = &bytemuck::cast_slice::<u64, u8>(&page[..])[at..at + OBJECT_RECORD_SIZE];
+    assert_eq!(ObjectRecord::decode(slot).unwrap(), written);
+}
+
+#[test]
+fn objects_past_one_leaf_survive_a_crash_and_ids_of_cleared_leaves_are_never_reused() {
+    use mimisbrunnr_meta::{LEAF_RECORDS, ObjectRecord};
+    let (setup, device) = small_memory_pool();
+    let mut de = create_on_memory(setup, &device);
+    let mut objects: Vec<ObjectId> = (0..2_000).map(|_| de.create_object(SYNC).unwrap()).collect();
+    de.checkpoint().unwrap();
+    objects.extend((0..2_000).map(|_| de.create_object(SYNC).unwrap()));
+    let records: Vec<_> = objects.iter().map(|oid| de.engine.record(*oid)).collect();
+    drop(de); // the crash: the last objects are in the journal alone
+
+    let mut de = open_on_memory(&device);
+    assert_eq!(objects.iter().map(|oid| de.engine.record(*oid)).collect::<Vec<_>>(), records);
+    let unreached = unreached_live_bytes(&de);
+    de.checkpoint().unwrap();
+    let nodes = de.engine.object_table.regions().unwrap().nodes.len();
+    assert_eq!(nodes, 5, "object roots, one inner node and three leaves");
+
+    // The second leaf's objects long deleted.
+    for oid in objects.iter().filter(|oid| oid.local_seq() / LEAF_RECORDS == 1) {
+        de.engine.object_table.insert(oid.to_u64(), ObjectRecord::cleared());
+    }
+    let next_local = de.engine.object_table.next_local(1);
+    de.create_object(SYNC).unwrap();
+    de.checkpoint().unwrap();
+    assert_eq!(de.engine.object_table.regions().unwrap().nodes.len(), nodes - 1);
+    assert_eq!(unreached_live_bytes(&de), unreached, "the dropped leaf and every moved node are freed");
+    drop(de);
+
+    let mut de = open_on_memory(&device);
+    let cleared = ObjectId::from_parts(1, LEAF_RECORDS + 7);
+    assert_eq!(de.engine.record(cleared), Some(ObjectRecord::cleared()));
+    let tag = de.engine.register_tag("late");
+    assert!(de.add_tag(cleared, tag, SYNC).is_err(), "a cleared id names no object");
+    assert_eq!(de.create_object(SYNC).unwrap().local_seq(), next_local + 1);
 }
 
 fn small_pool_disk_path(tmp: &TempDir) -> std::path::PathBuf {
@@ -3289,7 +3345,7 @@ fn a_hundred_checkpoints_write_no_superblock_and_a_crash_after_one_mounts_at_it(
     let reopened = DiskEngine::open(&cfg_path).unwrap();
     assert_eq!(reopened.jsets_read_at_mount(), None, "no hint: the journal is recovered whole");
     assert_eq!(reopened.committed_root(), &last, "mounts at the newest checkpoint");
-    assert_eq!(reopened.engine.object_count(), 101, "and replays what followed it");
+    assert_eq!(reopened.engine.object_total(), 101, "and replays what followed it");
 }
 
 #[test]
@@ -3317,7 +3373,7 @@ fn a_clean_unmount_writes_the_hint_and_a_clean_mount_reads_one_jset() {
     let again = DiskEngine::open(&cfg_path).unwrap();
     assert_eq!(again.jsets_read_at_mount(), Some(3), "the hinted jset, the object's and the checkpoint's");
     assert_eq!(again.committed_root(), &newest);
-    assert!(again.engine.object_table.get(later.to_u64()).is_some());
+    assert!(again.engine.record(later).is_some());
 }
 
 #[test]
@@ -3980,7 +4036,7 @@ fn deleting_a_whole_deletes_its_parts_each_journaled_and_replay_repeats_them() {
     de.checkpoint().unwrap();
     de.delete_object(main_o, SYNC).unwrap();
     let alive = |engine: &Engine, oid: ObjectId| {
-        engine.object_table.get(oid.to_u64()).unwrap().state().unwrap() != mimisbrunnr_types::ObjectState::Tombstoned
+        engine.record(oid).unwrap().state().unwrap() != mimisbrunnr_types::ObjectState::Tombstoned
     };
     let expect = |engine: &Engine| {
         assert!(!alive(engine, main_o) && !alive(engine, text) && !alive(engine, debug_info));
@@ -4210,7 +4266,7 @@ fn a_monthly_bucket_on_modified_finds_the_month_and_a_content_rewrite_next_month
     engine.install_ontology_module(parse(module).unwrap()).unwrap();
     let month_key = engine.resolve_tag_name("modified-month").unwrap();
     let month = |engine: &Engine, oid: ObjectId| {
-        mimisbrunnr_ontology::bucket(&Value::Timestamp(engine.object_table.get(oid.to_u64()).unwrap().modified_ns), mimisbrunnr_ontology::GRANULARITY_MONTH).unwrap()
+        mimisbrunnr_ontology::bucket(&Value::Timestamp(engine.record(oid).unwrap().modified_ns), mimisbrunnr_ontology::GRANULARITY_MONTH).unwrap()
     };
     assert_eq!(text_values(&engine, month_key, early), [month(&engine, early)]);
 
@@ -4246,7 +4302,7 @@ fn replayed_content_and_tag_writes_keep_their_times_and_record_field_buckets() {
     let snapshot = |engine: &Engine| {
         let key = |name: &str| engine.resolve_tag_name(name).unwrap();
         [small, large, unpinned].map(|oid| {
-            let record = engine.object_table.get(oid.to_u64()).unwrap();
+            let record = engine.record(oid).unwrap();
             (record.modified_ns, text_values(engine, key("modified-day"), oid), text_values(engine, key("changed-day"), oid))
         })
     };
@@ -4284,7 +4340,7 @@ fn a_daily_bucket_on_changed_follows_a_retag_without_rewriting_the_record() {
     let (day_key, draft, finished) = (tag(&engine, "changed-day"), tag(&engine, "draft"), tag(&engine, "final"));
     let oid = engine.create_object().unwrap();
     engine.add_tag(oid, draft).unwrap();
-    let record_before = *engine.object_table.get(oid.to_u64()).unwrap();
+    let record_before = engine.record(oid).unwrap();
     let first_day = text_values(&engine, day_key, oid);
     assert_eq!(first_day.len(), 1);
     later(&mut engine, 2);
@@ -4292,7 +4348,7 @@ fn a_daily_bucket_on_changed_follows_a_retag_without_rewriting_the_record() {
     let second_day = text_values(&engine, day_key, oid);
     assert_eq!(second_day.len(), 1);
     assert_ne!(second_day, first_day, "the retag moved it to that day's bucket");
-    assert_eq!(engine.object_table.get(oid.to_u64()).unwrap().as_bytes(), record_before.as_bytes(), "the record is untouched");
+    assert_eq!(engine.record(oid).unwrap().as_bytes(), record_before.as_bytes(), "the record is untouched");
 }
 
 #[test]

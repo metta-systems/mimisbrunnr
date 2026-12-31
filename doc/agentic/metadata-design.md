@@ -90,9 +90,17 @@ populated id space; `ObjectRoots` (METADATA-DESIGN§1.4) holds the roots.
 
 Each node is a 256 KiB positional region (BTREE-DESIGN§1.7) of `BtreeKind::ObjectTable` with 48
 logical 4 KiB pages; positional updates are journalled via JOURNAL-DESIGN§1.4 and a flush
-appends only the changed pages. The kind header in block 0 holds the node's first local id
-(`u64`) and origin `NodeId` (`u16`), so a reader can check that a node belongs where the descent
-found it.
+appends only the changed pages. The kind header in block 0 says where the node belongs, so a
+reader can check it against where the descent found it:
+
+```rust
+#[repr(C)]
+struct RadixNodeHeader {                     // 16 bytes
+    first_local: u64,                        //  [0..8]    first local id under the node
+    node_id: u16,                            //  [8..10]   origin NodeId
+    _reserved: [u8; 6],                      // [10..16]
+}
+```
 
 - **Leaf node** (level 0): 32 `ObjectRecord`s (128 B) per page, **1 536** per leaf. A slot whose
   record is all zero (`record_version == 0`) was never allocated; every written record has

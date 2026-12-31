@@ -8,16 +8,16 @@
 
 use std::collections::BTreeMap;
 
-use mimisbrunnr_index::{ChunkIndex, ForwardEntry, ForwardIndex, SequenceIndex, TermIndex, TreeRegions};
+use mimisbrunnr_index::{ChunkIndex, ForwardEntry, ForwardIndex, SequenceIndex, TermIndex};
 use mimisbrunnr_meta::{
-    BackpointerTable, ExtentLocator, OBJECT_RECORD_SIZE, ObjectRecord, ObjectTable,
+    BackpointerTable, ExtentLocator, ObjectRecord, ObjectTable,
 };
 use mimisbrunnr_ontology::{
     ClosureTables, CompiledModule, ConstraintViolation, DEFAULT_INSTALLER, Derived, InstallResult, OntologyModule, OntologyState,
     ScrubPolicy, Term, ValueRule,
 };
 use mimisbrunnr_query::QueryExecutor;
-use mimisbrunnr_storage::{BtreeKind, BucketAllocEntry, BucketAllocTable, BucketKind, FreespaceLru, JournalPin};
+use mimisbrunnr_storage::{BtreeKind, BucketAllocEntry, BucketAllocTable, BucketKind, FreespaceLru, JournalPin, TreeRegions};
 use mimisbrunnr_transform::{TransformPipeline, TransformResult};
 use mimisbrunnr_types::{
     Assertion, ChangeInterest, ChunkParams, ChunkingAlgo, DiskId, NodeId, ObjectId, ObjectState, Query, RecordField, SubscriptionId, SystemLabel, TagId,
@@ -186,7 +186,7 @@ impl std::fmt::Debug for Engine {
             .field("node_id", &self.node_id)
             .field("next_oid_local", &self.next_oid_local)
             .field("last_applied_lsn", &self.last_applied_lsn)
-            .field("object_count", &self.object_table.len())
+            .field("object_table", &self.object_table)
             .field("oplog_len", &self.oplog.len())
             .finish_non_exhaustive()
     }
@@ -281,7 +281,7 @@ impl Engine {
     /// Delete `oid` and its parts through composite edges, transitively, parts first; each
     /// deletion is its own `DeleteObject`. Returns the deleted objects in order.
     pub fn delete_with_parts(&mut self, oid: ObjectId) -> Result<Vec<ObjectId>, EngineError> {
-        if self.object_table.get(oid.to_u64()).is_none() {
+        if !self.object_table.contains(oid.to_u64())? {
             return Err(EngineError::ObjectNotFound(oid));
         }
         let mut deleted = self.parts_of(oid)?;
@@ -294,14 +294,14 @@ impl Engine {
 
     fn delete_one(&mut self, oid: ObjectId) -> Result<(), EngineError> {
         let raw = oid.to_u64();
-        if self.object_table.get(raw).is_none() {
+        if !self.object_table.contains(raw)? {
             return Err(EngineError::ObjectNotFound(oid));
         }
         let ts = self.clock.now();
         // Drop from indices while the record still says what was posted (`_object`).
         self.remove_postings(oid)?;
         let _ = self.forward_index.remove_object(oid);
-        let rec = self.object_table.get_mut(raw).ok_or(EngineError::ObjectNotFound(oid))?;
+        let rec = self.object_table.get_mut(raw)?.ok_or(EngineError::ObjectNotFound(oid))?;
         rec.set_state(ObjectState::Tombstoned);
         rec.state_ns = ts.physical_ns;
 
@@ -327,7 +327,7 @@ impl Engine {
     /// the record fields a `Bucket` reads feed the rules, and the system labels follow the
     /// record (INDEX-DESIGN§2.4).
     fn derive_object(&self, closures: &ClosureTables, oid: ObjectId, entry: Option<&ForwardEntry>) -> Result<Derived, EngineError> {
-        let record = self.object_table.get(oid.to_u64());
+        let record = self.object_table.get(oid.to_u64())?;
         let tags = entry.into_iter().flat_map(|entry| entry.tags.iter().copied());
         let mut derived = if closures.has_value_rules() {
             let mut direct = Vec::new();
@@ -335,7 +335,7 @@ impl Engine {
                 direct.extend(self.terms.term(*term_id)?);
             }
             let mut inputs = direct.clone();
-            if let Some(record) = record {
+            if let Some(record) = &record {
                 for (tag, field) in &self.record_fields {
                     inputs.push((*tag, record_field_value(record, entry, *field)));
                 }
@@ -567,7 +567,7 @@ impl Engine {
     /// Place `oid` at `order` in collection `term_id`: a position for an
     /// ordered collection, an encoded score for a ranked one.
     pub fn set_order(&mut self, oid: ObjectId, term_id: u64, order: u64) -> Result<(), EngineError> {
-        if self.object_table.get(oid.to_u64()).is_none() {
+        if !self.object_table.contains(oid.to_u64())? {
             return Err(EngineError::ObjectNotFound(oid));
         }
         self.apply_set_order(oid, term_id, order)?;
@@ -1104,7 +1104,7 @@ impl Engine {
     /// Add direct tag `tag`; the tags it implies are posted with it.
     pub fn add_tag(&mut self, oid: ObjectId, tag: TagId) -> Result<(), EngineError> {
         let raw = oid.to_u64();
-        if self.object_table.get(raw).is_none() {
+        if !self.object_table.contains(raw)? {
             return Err(EngineError::ObjectNotFound(oid));
         }
         self.check_assertable(tag)?;
@@ -1126,7 +1126,7 @@ impl Engine {
     /// implies them; a tag the object has only by implication is not removed.
     pub fn remove_tag(&mut self, oid: ObjectId, tag: TagId) -> Result<(), EngineError> {
         let raw = oid.to_u64();
-        if self.object_table.get(raw).is_none() {
+        if !self.object_table.contains(raw)? {
             return Err(EngineError::ObjectNotFound(oid));
         }
         self.check_assertable(tag)?;
@@ -1152,7 +1152,7 @@ impl Engine {
         value: Value,
     ) -> Result<(), EngineError> {
         let raw = oid.to_u64();
-        if self.object_table.get(raw).is_none() {
+        if !self.object_table.contains(raw)? {
             return Err(EngineError::ObjectNotFound(oid));
         }
         self.check_assertable(key)?;
@@ -1185,7 +1185,7 @@ impl Engine {
     /// Remove the attribute whose term is `term_id` (INDEX-DESIGN§1.2).
     pub fn remove_attr(&mut self, oid: ObjectId, term_id: u64) -> Result<(), EngineError> {
         let raw = oid.to_u64();
-        if self.object_table.get(raw).is_none() {
+        if !self.object_table.contains(raw)? {
             return Err(EngineError::ObjectNotFound(oid));
         }
         let ts = self.clock.now();
@@ -1209,7 +1209,7 @@ impl Engine {
         target: ObjectId,
     ) -> Result<(), EngineError> {
         let raw = oid.to_u64();
-        if self.object_table.get(raw).is_none() {
+        if !self.object_table.contains(raw)? {
             return Err(EngineError::ObjectNotFound(oid));
         }
         self.check_relation(oid, predicate, target)?;
@@ -1236,7 +1236,7 @@ impl Engine {
         target: ObjectId,
     ) -> Result<(), EngineError> {
         let raw = oid.to_u64();
-        if self.object_table.get(raw).is_none() {
+        if !self.object_table.contains(raw)? {
             return Err(EngineError::ObjectNotFound(oid));
         }
         let ts = self.clock.now();
@@ -1263,13 +1263,13 @@ impl Engine {
         plaintext: &[u8],
     ) -> Result<BlobWriteResult, EngineError> {
         let raw = oid.to_u64();
-        if self.object_table.get(raw).is_none() {
+        if !self.object_table.contains(raw)? {
             return Err(EngineError::ObjectNotFound(oid));
         }
         let ts = self.clock.now();
         let result: TransformResult = self.transform.apply(plaintext)?;
         let before = self.derived_of(oid)?;
-        if let Some(rec) = self.object_table.get_mut(raw) {
+        if let Some(rec) = self.object_table.get_mut(raw)? {
             // TODO(BLOB1): the written extent's replicas; the bytes sit in the legacy
             // blob map until then.
             rec.set_extent(&ExtentLocator::default(), 0, result.original_size, result.stored_size, result.content_hash);
@@ -1311,7 +1311,7 @@ impl Engine {
 
     fn apply_write_inline(&mut self, oid: ObjectId, content: &[u8], content_hash: [u8; 32], modified_ns: i64) -> Result<(), EngineError> {
         let before = self.derived_of(oid)?;
-        let record = self.object_table.get_mut(oid.to_u64()).ok_or(EngineError::ObjectNotFound(oid))?;
+        let record = self.object_table.get_mut(oid.to_u64())?.ok_or(EngineError::ObjectNotFound(oid))?;
         if !record.set_inline(content, content_hash) {
             return Err(EngineError::InlineTooLarge(content.len()));
         }
@@ -1335,10 +1335,10 @@ impl Engine {
         if !self.policy_encrypts(oid)? {
             return Ok(None);
         }
-        let Some(record) = self.object_table.get(oid.to_u64()) else { return Ok(None) };
+        let Some(record) = self.object_table.get(oid.to_u64())? else { return Ok(None) };
         let Some(content) = record.inline_content().map(<[u8]>::to_vec) else { return Ok(None) };
         let (length, content_hash) = (record.length, record.content_hash);
-        let Some(record) = self.object_table.get_mut(oid.to_u64()) else { return Ok(None) };
+        let Some(record) = self.object_table.get_mut(oid.to_u64())? else { return Ok(None) };
         // TODO(BLOB1): a real extent or packed slot, encrypted as the policy says (ENCRYPTION5).
         record.set_extent(&ExtentLocator::default(), 0, length, length, content_hash);
         Ok(Some(content))
@@ -1385,6 +1385,8 @@ impl Engine {
     /// Where each journaled tree lies, those ever written.
     pub(crate) fn journaled_trees(&self) -> Vec<(BtreeKind, TreeRegions)> {
         [
+            // Its radixes' regions, which their roots' tree names, are listed with it.
+            (BtreeKind::ObjectRoots, self.object_table.regions()),
             (BtreeKind::TermDictionary, self.terms.dictionary_regions()),
             (BtreeKind::TermTable, self.terms.table_regions()),
             (BtreeKind::Postings, self.terms.postings_regions()),
@@ -1772,7 +1774,7 @@ impl Engine {
 
     pub(crate) fn replay_create_object(&mut self, oid: ObjectId, created_ns: i64) -> Result<(), EngineError> {
         let raw = oid.to_u64();
-        if self.object_table.get(raw).is_none() {
+        if !self.object_table.contains(raw)? {
             self.object_table.insert(raw, live_record(created_ns));
             self.repost(oid, Derived::default())?;
         }
@@ -1802,7 +1804,7 @@ impl Engine {
     pub(crate) fn replay_delete_object(&mut self, oid: ObjectId, at_ns: i64) -> Result<(), EngineError> {
         self.remove_postings(oid)?;
         self.forward_index.remove_object(oid)?;
-        if let Some(rec) = self.object_table.get_mut(oid.to_u64()) {
+        if let Some(rec) = self.object_table.get_mut(oid.to_u64())? {
             rec.set_state(ObjectState::Tombstoned);
             rec.state_ns = at_ns;
         }
@@ -1811,7 +1813,7 @@ impl Engine {
 
     /// A record for `oid` when replay names an object its checkpoint does not hold.
     fn ensure_record(&mut self, oid: ObjectId) -> Result<(), EngineError> {
-        if self.object_table.get(oid.to_u64()).is_none() {
+        if !self.object_table.contains(oid.to_u64())? {
             self.object_table.insert(oid.to_u64(), live_record(0));
             self.repost(oid, Derived::default())?;
         }
@@ -1825,7 +1827,7 @@ impl Engine {
     }
 
     pub(crate) fn replay_remove_tag(&mut self, oid: ObjectId, tag: TagId, at_ns: i64) -> Result<(), EngineError> {
-        if self.object_table.get(oid.to_u64()).is_none() {
+        if !self.object_table.contains(oid.to_u64())? {
             return Ok(());
         }
         self.apply_remove_tag(oid, tag, at_ns)?;
@@ -1867,7 +1869,7 @@ impl Engine {
     pub(crate) fn replay_write_blob(&mut self, oid: ObjectId, content_hash: [u8; 32], size: u64, at_ns: i64) -> Result<(), EngineError> {
         self.ensure_record(oid)?;
         let before = self.derived_of(oid)?;
-        if let Some(rec) = self.object_table.get_mut(oid.to_u64()) {
+        if let Some(rec) = self.object_table.get_mut(oid.to_u64())? {
             // TODO(BLOB1): the journaled extent's replicas.
             rec.set_extent(&ExtentLocator::default(), 0, size, size, content_hash);
             rec.modified_ns = at_ns;
@@ -1894,19 +1896,13 @@ impl Engine {
         self.next_oid_local = self.next_oid_local.max(next);
     }
 
-    /// Number of objects currently in the table (active + tombstoned).
-    pub fn object_count(&self) -> usize {
-        self.object_table.len()
+    /// Number of objects currently in the table (active + tombstoned); reads every record.
+    pub fn object_count(&self) -> Result<usize, EngineError> {
+        Ok(self.object_table.count()?)
     }
 
     /// Quickly probe whether a tag has at least one member object.
     pub fn tag_has_members(&self, tag: TagId) -> Result<bool, EngineError> {
         Ok(self.terms.tag_cardinality(tag)? > 0)
-    }
-
-    /// Diagnostic — total bytes the object table would occupy if flushed
-    /// without overflow records.
-    pub fn object_table_bytes(&self) -> usize {
-        self.object_table.len() * OBJECT_RECORD_SIZE
     }
 }

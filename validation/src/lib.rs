@@ -527,6 +527,32 @@ const _: () = assert!(std::mem::offset_of!(ObjectRecord, snapshot) == 80);
 const _: () = assert!(std::mem::offset_of!(ObjectRecord, locator) == 88);
 
 // =====================================================================
+// METADATA-DESIGN§1 radix nodes: 48 pages of records or child pointers
+// =====================================================================
+/// Kind header of a radix node.
+#[repr(C)]
+pub struct RadixNodeHeader {
+    pub first_local: u64,               //   [0..8]
+    pub node_id: u16,                   //   [8..10]
+    pub _reserved: [u8; 6],             //  [10..16]
+}
+const _: () = assert!(size_of::<RadixNodeHeader>() == 16);
+const _: () = assert!(std::mem::offset_of!(RadixNodeHeader, node_id) == 8);
+const _: () = assert!(48 * 4096 / size_of::<ObjectRecord>() == 1536);
+const _: () = assert!(48 * 4096 / node_ptr_size(1) == 12_288);
+const _: () = assert!(48 * 4096 / node_ptr_size(MAX_METADATA_REPLICAS) == 3_072);
+
+// METADATA-DESIGN§1.4 ObjectRootEntry — 16 B, then the root's NodePtr
+#[repr(C)]
+pub struct ObjectRootHead {
+    pub next_local: u64,                //   [0..8]
+    pub root_level: u8,                 //   [8..9]
+    pub _reserved: [u8; 7],             //   [9..16]
+}
+const _: () = assert!(size_of::<ObjectRootHead>() == 16);
+const _: () = assert!(std::mem::offset_of!(ObjectRootHead, root_level) == 8);
+
+// =====================================================================
 // METADATA-DESIGN§1.2 content locators — 40 B each, read in place from ObjectRecord.locator
 // =====================================================================
 #[repr(C)]

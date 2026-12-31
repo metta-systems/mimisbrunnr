@@ -24,6 +24,14 @@ struct TreeNode<K, N> {
     children: usize,
 }
 
+/// Where a tree lies: what its root slot names and every region its nodes take.
+#[derive(Clone, Debug)]
+pub struct TreeRegions {
+    pub root: NodePtr,
+    /// Each node's pointer and `region_size_log2`.
+    pub nodes: Vec<(NodePtr, u8)>,
+}
+
 /// A tree of leaves under inner nodes, or of one leaf.
 ///
 /// shortcut: every node's block 0 and run indexes are read when the tree is opened and stay in

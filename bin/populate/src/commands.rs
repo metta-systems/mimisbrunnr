@@ -567,6 +567,6 @@ to = "vehicle"
         assert_eq!(report.blob_bytes, 4 * 1024);
 
         let de = DiskEngine::open(&pool).unwrap();
-        assert_eq!(de.engine.object_count(), 4);
+        assert_eq!(de.engine.object_count().unwrap(), 4);
     }
 }

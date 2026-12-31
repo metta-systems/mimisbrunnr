@@ -165,6 +165,7 @@ pub fn run_info<W: Write>(
         .engine
         .object_table
         .get(raw)
+        .map_err(EngineError::from)?
         .ok_or_else(|| CommandError::NotFound(format!("{oid}")))?;
     writeln!(out, "object={oid}")?;
     writeln!(
@@ -279,8 +280,9 @@ pub fn run_query_sql<W: Write>(
 pub fn record_fields(
     engine: &mimisbrunnr::engine::Engine,
     oid: mimisbrunnr::types::ObjectId,
-) -> Result<Option<RecordFields>, mimisbrunnr::index::IndexError> {
-    let Some(record) = engine.object_table.get(oid.to_u64()) else { return Ok(None) };
+) -> Result<Option<RecordFields>, SqlError> {
+    let record = engine.object_table.get(oid.to_u64()).map_err(|error| SqlError::Record(error.into()))?;
+    let Some(record) = record else { return Ok(None) };
     let described_ns = engine.forward_index.entry(oid)?.map_or(i64::MIN, |entry| entry.modified_ns);
     Ok(Some(RecordFields {
         size: record.length,
@@ -879,7 +881,7 @@ fn resolve_existing_tag(engine: &DiskEngine, name: &str) -> Result<TagId, Comman
 }
 
 fn ensure_object(engine: &DiskEngine, oid: ObjectId) -> CommandResult {
-    if engine.engine.object_table.get(oid.to_u64()).is_none() {
+    if !engine.engine.object_table.contains(oid.to_u64()).map_err(EngineError::from)? {
         return Err(CommandError::NotFound(format!(
             "object {oid} (use `mimir create` first)"
         )));

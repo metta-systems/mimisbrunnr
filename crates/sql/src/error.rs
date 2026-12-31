@@ -34,6 +34,10 @@ pub enum SqlError {
     /// Reading the index failed.
     #[error("index: {0}")]
     Index(#[from] mimisbrunnr_index::IndexError),
+
+    /// Reading an object's record failed.
+    #[error("object record: {0}")]
+    Record(Box<dyn std::error::Error + Send + Sync>),
 }
 
 impl From<sqlparser::parser::ParserError> for SqlError {
