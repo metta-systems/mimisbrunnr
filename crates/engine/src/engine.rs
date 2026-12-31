@@ -1,7 +1,7 @@
 //! [`Engine`] — central in-memory state holder (SPECIFICATION-DESIGN§15).
 //!
 //! Owns every in-memory mirror (object table, all five
-//! indices, ontology state, subscriptions, path contexts, oplog) plus the
+//! indices, ontology state, subscriptions, path contexts) plus the
 //! HLC clock and the transform pipeline configuration. Mutations land in the
 //! mirrors first; the durable WAL append happens at the [`crate::DiskEngine`]
 //! layer.
@@ -94,7 +94,7 @@ use mimisbrunnr_unix::PathProjection;
 use mimisbrunnr_watch::{Retention, SubscriptionEngine};
 use roaring::RoaringTreemap;
 
-use crate::{BlockedReport, EngineError, IndexNode, OpKind, OpLog, clock::HybridClock, oplog::DEFAULT_OPLOG_CAPACITY};
+use crate::{BlockedReport, EngineError, IndexNode, OpKind, clock::HybridClock};
 
 /// Result of [`Engine::write_blob`]: the post-transform metadata. The engine
 /// itself does not own the blob bytes — those land in
@@ -157,7 +157,6 @@ pub struct Engine {
     applied_key_options: Option<std::collections::BTreeMap<TagId, mimisbrunnr_types::KeyOptions>>,
     pub subscriptions: SubscriptionEngine,
     pub unix_paths: PathProjection,
-    pub oplog: OpLog,
     pub clock: HybridClock,
     pub node_id: NodeId,
     pub transform: TransformPipeline,
@@ -179,7 +178,6 @@ impl std::fmt::Debug for Engine {
             .field("next_oid_local", &self.next_oid_local())
             .field("last_applied_lsn", &self.last_applied_lsn)
             .field("object_table", &self.object_table)
-            .field("oplog_len", &self.oplog.len())
             .finish_non_exhaustive()
     }
 }
@@ -205,7 +203,6 @@ impl Engine {
             applied_key_options: None,
             subscriptions: SubscriptionEngine::new(),
             unix_paths: PathProjection::new(),
-            oplog: OpLog::new(DEFAULT_OPLOG_CAPACITY),
             clock: HybridClock::new(node_id),
             node_id,
             transform: TransformPipeline::passthrough(),
@@ -236,8 +233,8 @@ impl Engine {
     }
 
     // ----------------------------------------------------------------------
-    // Mutation API. Each call updates the mirrors *and* the in-memory oplog;
-    // WAL append is the DiskEngine's job.
+    // Mutation API. Each call updates the mirrors; WAL append is the
+    // DiskEngine's job.
     // ----------------------------------------------------------------------
 
     /// Allocate a fresh `ObjectId` and insert an Active `ObjectRecord`.
@@ -248,11 +245,6 @@ impl Engine {
         self.object_table.insert(oid.to_u64(), live_record(ts.physical_ns));
         // The record's labels: `_object` from birth.
         self.repost(oid, Derived::default())?;
-
-        // Engine-level oplog. LSN 0 — DiskEngine overwrites with the WAL LSN
-        // when persisted.
-        self.oplog
-            .record(OpKind::CreateObject { oid }, 0, ts);
 
         // Subscription hook: object birth.
         self.subscriptions
@@ -293,8 +285,6 @@ impl Engine {
         rec.set_state(ObjectState::Tombstoned);
         rec.state_ns = ts.physical_ns;
 
-        self.oplog
-            .record(OpKind::DeleteObject { oid }, 0, ts);
         self.subscriptions
             .on_object_deleted(oid, 0, ts.physical_ns);
         Ok(())
@@ -558,18 +548,12 @@ impl Engine {
         if !self.object_table.contains(oid.to_u64())? {
             return Err(EngineError::ObjectNotFound(oid));
         }
-        self.apply_set_order(oid, term_id, order)?;
-        let ts = self.clock.now();
-        self.oplog.record(OpKind::SetOrder { oid, term_id, order }, 0, ts);
-        Ok(())
+        self.apply_set_order(oid, term_id, order)
     }
 
     /// Respace collection `term_id`.
     pub fn renumber_sequence(&mut self, term_id: u64) -> Result<(), EngineError> {
-        self.apply_renumber(term_id)?;
-        let ts = self.clock.now();
-        self.oplog.record(OpKind::RenumberSequence { term_id }, 0, ts);
-        Ok(())
+        self.apply_renumber(term_id)
     }
 
     /// The position after the last member of ordered collection `term_id`.
@@ -1004,9 +988,6 @@ impl Engine {
         let previous = self.rules_in_force();
         self.ontology = next;
         self.follow_rules(previous)?;
-        for op in &ops {
-            self.oplog.record(op.clone(), 0, ts);
-        }
         Ok((dropped, ops))
     }
 
@@ -1105,8 +1086,6 @@ impl Engine {
         // Watch hook only for the direct tag: implied tags follow from it.
         self.subscriptions
             .on_tag_added(oid, tag, 0, ts.physical_ns);
-
-        self.oplog.record(OpKind::AddTag { oid, tag }, 0, ts);
         Ok(())
     }
 
@@ -1126,7 +1105,6 @@ impl Engine {
 
         self.subscriptions
             .on_tag_removed(oid, tag, 0, ts.physical_ns);
-        self.oplog.record(OpKind::RemoveTag { oid, tag }, 0, ts);
         Ok(())
     }
 
@@ -1165,8 +1143,6 @@ impl Engine {
 
         self.subscriptions
             .on_content_changed(oid, 0, ts.physical_ns);
-        self.oplog
-            .record(OpKind::SetAttr { oid, key, value }, 0, ts);
         Ok(())
     }
 
@@ -1185,7 +1161,6 @@ impl Engine {
 
         self.subscriptions
             .on_content_changed(oid, 0, ts.physical_ns);
-        self.oplog.record(OpKind::RemoveAttr { oid, term_id }, 0, ts);
         Ok(())
     }
 
@@ -1204,15 +1179,6 @@ impl Engine {
         let ts = self.clock.now();
         let term_id = self.terms.intern_relation(predicate, target)?;
         self.apply_add_term(oid, term_id, ts.physical_ns)?;
-        self.oplog.record(
-            OpKind::AddRelation {
-                oid,
-                predicate,
-                target,
-            },
-            0,
-            ts,
-        );
         Ok(())
     }
 
@@ -1231,15 +1197,6 @@ impl Engine {
         if let Some(term_id) = self.terms.relation_term_id(predicate, target)? {
             self.apply_remove_term(oid, term_id, ts.physical_ns)?;
         }
-        self.oplog.record(
-            OpKind::RemoveRelation {
-                oid,
-                predicate,
-                target,
-            },
-            0,
-            ts,
-        );
         Ok(())
     }
 
@@ -1267,15 +1224,6 @@ impl Engine {
         self.repost(oid, before)?;
         self.subscriptions
             .on_content_changed(oid, 0, ts.physical_ns);
-        self.oplog.record(
-            OpKind::WriteBlob {
-                oid,
-                content_hash: result.content_hash,
-                size: result.original_size,
-            },
-            0,
-            ts,
-        );
         Ok(BlobWriteResult {
             content_hash: result.content_hash,
             original_size: result.original_size,
@@ -1293,7 +1241,6 @@ impl Engine {
         let content_hash = mimisbrunnr_transform::ContentHasher::new().hash(content);
         self.apply_write_inline(oid, content, content_hash, ts.physical_ns)?;
         self.subscriptions.on_content_changed(oid, 0, ts.physical_ns);
-        self.oplog.record(OpKind::WriteInline { oid, content_hash, data: content.to_vec() }, 0, ts);
         Ok(content_hash)
     }
 
@@ -1534,9 +1481,6 @@ impl Engine {
                 ops.push(OpKind::SetAttr { oid, key, value });
             }
         }
-        for op in &ops {
-            self.oplog.record(op.clone(), 0, ts);
-        }
         res.violations = self.new_constraint_violations(&previous_rules)?;
         Ok((res, ops))
     }
@@ -1661,9 +1605,6 @@ impl Engine {
                 }
             }
             _ => return Err(mismatch()),
-        }
-        for op in &ops {
-            self.oplog.record(op.clone(), 0, ts);
         }
         Ok(ops)
     }

@@ -6,7 +6,7 @@
 use std::{ops::Bound, sync::Arc};
 
 use mimisbrunnr_engine::{
-    DiskEngine, Durability, Engine, EngineError, HybridClock, OpKind, OpLog, project_op, replay_wal_op,
+    DiskEngine, Durability, Engine, EngineError, HybridClock, OpKind, project_op, replay_wal_op,
 };
 
 const SYNC: Durability = Durability::Sync;
@@ -619,39 +619,8 @@ fn install_ontology_module_advances_tag_id() {
 }
 
 // ----------------------------------------------------------------------
-// OpLog / clock
+// Clock
 // ----------------------------------------------------------------------
-
-#[test]
-fn oplog_since_returns_every_entry() {
-    let mut log = OpLog::new(0);
-    let oid = ObjectId::from_parts(0, 1);
-    for i in 1..=5u64 {
-        log.record(
-            OpKind::CreateObject { oid },
-            i,
-            mimisbrunnr_types::HybridTimestamp::new(i as i64, 0, 0),
-        );
-    }
-    let collected: Vec<_> = log.since(0).collect();
-    assert_eq!(collected.len(), 5);
-}
-
-#[test]
-fn oplog_evicts_oldest_when_full() {
-    let mut log = OpLog::new(2);
-    let oid = ObjectId::from_parts(0, 1);
-    for i in 1..=5u64 {
-        log.record(
-            OpKind::CreateObject { oid },
-            i,
-            mimisbrunnr_types::HybridTimestamp::new(i as i64, 0, 0),
-        );
-    }
-    assert_eq!(log.len(), 2);
-    let lsns: Vec<_> = log.since(0).map(|e| e.lsn).collect();
-    assert_eq!(lsns, vec![4, 5]);
-}
 
 #[test]
 fn hybrid_clock_now_is_monotonic() {
@@ -1444,7 +1413,9 @@ fn a_1000_member_playlist_keeps_its_order_through_inserts_a_renumber_and_reopen(
         de.insert_into_collection(oid, term, Some(expected[10]), Some(expected[11]), BUFFERED).unwrap();
         expected.insert(11, oid);
     }
-    let renumbered = de.engine.oplog.since(0).any(|entry| matches!(entry.op, OpKind::RenumberSequence { .. }));
+    de.commit().unwrap();
+    let journaled = de.wal.entries_from(de.primary_device.as_ref(), 0).unwrap();
+    let renumbered = journaled.iter().any(|entry| entry.op_kind == mimisbrunnr_journal::WalOpKind::RenumberSequence as u8);
     assert!(renumbered, "25 inserts into one 2²⁰ gap renumber");
     assert_eq!(ordered_members(&mut de.engine, term), expected);
     de.checkpoint().unwrap();
@@ -2646,8 +2617,6 @@ fn set_many_texts(de: &mut DiskEngine, objects: &[ObjectId], key: TagId, prefix:
             de.set_attr(*oid, key, Value::Text(many_text(prefix, object, index)), buffered).unwrap();
         }
     }
-    // Thousands of operations with their texts outgrow the legacy blob (TODO(ENGINE8)).
-    de.engine.oplog = mimisbrunnr_engine::OpLog::new(16);
 }
 
 fn many_text(prefix: &str, object: usize, index: usize) -> String {
@@ -2952,8 +2921,7 @@ fn a_legacy_blob_past_its_room_fails_the_checkpoint_and_the_pool_reopens() {
     }
     de.checkpoint().unwrap();
     // Five MiB lie between the blob's start and the first region.
-    let large = mimisbrunnr_engine::OpKind::SetAttr { oid: ObjectId::from_parts(1, 1), key: tag, value: Value::Text("x".repeat(5 << 20)) };
-    de.engine.oplog.record(large, 0, mimisbrunnr_types::HybridTimestamp::zero());
+    de.blobs.insert(1, vec![0; 5 << 20]);
     assert!(matches!(de.checkpoint(), Err(EngineError::NotImplemented(_))));
     drop(de);
     assert_eq!(open_on_memory(&device).engine.query(&Query::has_tag(tag)).unwrap().len(), 10);

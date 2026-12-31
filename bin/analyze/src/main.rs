@@ -17,7 +17,7 @@ use clap::Parser;
 use eframe::egui;
 
 use mimisbrunnr::{
-    engine::{DiskEngine, EngineError, OpKind, OpLogEntry},
+    engine::{DiskEngine, EngineError},
     meta::ObjectRecord,
     ontology::TagSemantics,
     pool::{DeviceSpec, PoolStatus},
@@ -78,8 +78,6 @@ pub struct PoolSnapshot {
     pub total_objects: usize,
     /// Total tag count.
     pub total_tags: usize,
-    /// Engine-level oplog tail (most-recent first).
-    pub oplog: Vec<OpLogEntryView>,
     /// Recent WAL entries, newest first; lifted from the primary disk's WAL.
     pub wal_entries: Vec<WalEntryView>,
     /// State of the primary disk's journal.
@@ -218,14 +216,6 @@ pub struct ModuleSnapshot {
     pub installed_implications: usize,
 }
 
-/// View of one `OpLogEntry`.
-#[derive(Debug, Clone)]
-pub struct OpLogEntryView {
-    pub lsn: u64,
-    pub timestamp_ns: i64,
-    pub op_summary: String,
-}
-
 // -----------------------------------------------------------------------
 // build_snapshot — pure logic, no GUI deps. Tested separately.
 // -----------------------------------------------------------------------
@@ -242,7 +232,6 @@ pub fn build_snapshot(engine: &DiskEngine) -> Result<PoolSnapshot, EngineError> 
     let disks = collect_disks(engine);
     let tags = collect_tags(engine)?;
     let objects = collect_objects(engine)?;
-    let oplog = collect_oplog(&engine.engine.oplog);
     let wal_entries = collect_wal_entries(&engine.wal, engine.primary_device.as_ref());
     let wal_header = wal_header_view(&engine.wal);
     let modules = collect_modules(engine);
@@ -266,7 +255,6 @@ pub fn build_snapshot(engine: &DiskEngine) -> Result<PoolSnapshot, EngineError> 
         objects,
         total_objects,
         total_tags,
-        oplog,
         wal_entries,
         wal_header,
         modules,
@@ -507,71 +495,6 @@ fn format_value(v: &Value) -> String {
     }
 }
 
-fn collect_oplog(log: &mimisbrunnr::engine::OpLog) -> Vec<OpLogEntryView> {
-    let mut out: Vec<OpLogEntryView> = log
-        .since(0)
-        .map(|e: &OpLogEntry| OpLogEntryView {
-            lsn: e.lsn,
-            timestamp_ns: e.timestamp.physical_ns,
-            op_summary: opkind_summary(&e.op),
-        })
-        .collect();
-    out.reverse(); // most-recent first
-    out
-}
-
-fn opkind_summary(op: &OpKind) -> String {
-    match op {
-        OpKind::CreateObject { oid } => format!("CreateObject(#{})", oid.local_seq()),
-        OpKind::DeleteObject { oid } => format!("DeleteObject(#{})", oid.local_seq()),
-        OpKind::AddTag { oid, tag } => {
-            format!("AddTag(#{}, t={})", oid.local_seq(), tag.raw())
-        }
-        OpKind::RemoveTag { oid, tag } => {
-            format!("RemoveTag(#{}, t={})", oid.local_seq(), tag.raw())
-        }
-        OpKind::SetAttr { oid, key, value } => format!(
-            "SetAttr(#{}, k={}, v={})",
-            oid.local_seq(),
-            key.raw(),
-            format_value(value)
-        ),
-        OpKind::RemoveAttr { oid, term_id } => {
-            format!("RemoveAttr(#{}, term={term_id:#x})", oid.local_seq())
-        }
-        OpKind::AddRelation {
-            oid,
-            predicate,
-            target,
-        } => format!(
-            "AddRelation(#{}, p={}, →#{})",
-            oid.local_seq(),
-            predicate.raw(),
-            target.local_seq()
-        ),
-        OpKind::RemoveRelation {
-            oid,
-            predicate,
-            target,
-        } => format!(
-            "RemoveRelation(#{}, p={}, →#{})",
-            oid.local_seq(),
-            predicate.raw(),
-            target.local_seq()
-        ),
-        OpKind::WriteBlob { oid, size, .. } => {
-            format!("WriteBlob(#{}, {} B)", oid.local_seq(), size)
-        }
-        OpKind::WriteInline { oid, data, .. } => {
-            format!("WriteInline(#{}, {} B)", oid.local_seq(), data.len())
-        }
-        OpKind::SetOrder { oid, term_id, order } => {
-            format!("SetOrder(#{}, term={term_id:#x}, order={order})", oid.local_seq())
-        }
-        OpKind::RenumberSequence { term_id } => format!("RenumberSequence(term={term_id:#x})"),
-    }
-}
-
 fn wal_header_view(wal: &Wal) -> WalHeaderView {
     WalHeaderView {
         next_lsn: wal.next_lsn(),
@@ -649,7 +572,6 @@ pub fn render_dump(snap: &PoolSnapshot) -> String {
     ));
     out.push_str(&format!("total_objects:  {}\n", snap.total_objects));
     out.push_str(&format!("total_tags:     {}\n", snap.total_tags));
-    out.push_str(&format!("oplog_entries:  {}\n", snap.oplog.len()));
     out.push_str(&format!("wal_next_lsn:   {}\n", snap.wal_header.next_lsn));
     out.push_str(&format!(
         "wal_used:       {} / {} buckets ({}%)\n",
@@ -686,11 +608,6 @@ pub fn render_dump(snap: &PoolSnapshot) -> String {
     out.push_str("\n--- Trees ---\n");
     for tree in &snap.trees {
         out.push_str(&format!("  {}\n", tree_line(tree)));
-    }
-
-    out.push_str("\n--- Recent oplog ---\n");
-    for e in snap.oplog.iter().take(16) {
-        out.push_str(&format!("  lsn={:>5}  {}\n", e.lsn, e.op_summary));
     }
 
     out.push_str("\n--- Top tags ---\n");
@@ -897,10 +814,8 @@ impl AnalyzerApp {
                 format_bytes(self.snap.pool_status.total_capacity)
             ));
             ui.label(format!(
-                "Objects: {} | Tags: {} | Oplog: {} entries",
-                self.snap.total_objects,
-                self.snap.total_tags,
-                self.snap.oplog.len(),
+                "Objects: {} | Tags: {}",
+                self.snap.total_objects, self.snap.total_tags,
             ));
 
             ui.add_space(8.0);
@@ -928,16 +843,6 @@ impl AnalyzerApp {
                     format_bytes(b.capacity_bytes),
                     format_bytes(b.used_bytes),
                 ));
-            }
-
-            ui.add_space(8.0);
-            ui.strong("Recent oplog (newest first)");
-            for e in self.snap.oplog.iter().take(32) {
-                ui.label(
-                    egui::RichText::new(format!("lsn={:>5} {}", e.lsn, e.op_summary))
-                        .monospace()
-                        .small(),
-                );
             }
         });
     }
@@ -1356,9 +1261,6 @@ mod tests {
         assert_eq!(demo.object_count, 2);
         assert_eq!(snap.tags.iter().find(|tag| tag.name == "_object").unwrap().object_count, 2);
         assert_eq!(snap.objects.len(), 2);
-        // Oplog should record both creations + both tag adds (some entries
-        // may be evicted but for two ops this is fine).
-        assert!(snap.oplog.len() >= 4);
         // WAL has at least one entry.
         assert!(snap.wal_header.next_lsn > 1);
         assert!(!snap.wal_entries.is_empty());

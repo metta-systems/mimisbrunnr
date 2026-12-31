@@ -9,8 +9,7 @@ Design: [engine-design.md](engine-design.md) · Decisions: [engine-decisions.md]
 
 ## Retire the legacy blob
 
-- [ ] **ENGINE6 — Oplog out of the legacy blob.** The in-memory `OpLog` and its CBOR copy in the legacy blob go, with the operation list `bin/analyze` shows and the entry count in `brunnr status`; mutation history, where a pool keeps any, comes from the retained journal ([JOURNAL13](journal-implementation-plan.md); none by default), and subscriptions use their pending events.
-- [ ] **ENGINE8 — Delete the legacy blob.** Remove `IndexBlob`, `INDEX_BLOB_MAGIC`, `read_index_blob`, `apply_index_blob`, `build_index_blob` and the blob's fixed area, buckets 5–9 of the journal disk, whose buckets the allocator then hands out like any other. Prerequisites: ENGINE6, [UNIX1](unix-implementation-plan.md), [BLOB6](blob-implementation-plan.md). Acceptance: format, insert tags, objects and `unix-path` values, commit, reopen: all state survives with no `MIXI` blob on disk.
+- [ ] **ENGINE8 — Delete the legacy blob.** Remove `IndexBlob`, `INDEX_BLOB_MAGIC`, `read_index_blob`, `apply_index_blob`, `build_index_blob` and the blob's fixed area, buckets 5–9 of the journal disk, whose buckets the allocator then hands out like any other. Prerequisites: [UNIX1](unix-implementation-plan.md), [BLOB6](blob-implementation-plan.md). Acceptance: format, insert tags, objects and `unix-path` values, commit, reopen: all state survives with no `MIXI` blob on disk.
 
 ## Embedding
 

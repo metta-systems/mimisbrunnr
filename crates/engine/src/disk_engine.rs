@@ -13,7 +13,7 @@
 //! object table, ontology, subscriptions, backpointers, placement rules) and the forward
 //! index's overflow chains live in 256 KiB BTREE-DESIGN§1 regions allocated from the primary
 //! disk's buckets, the trees named by the root's slots (ENGINE-DESIGN§1.2). The remaining
-//! state (oplog, path contexts, blob contents) is a length-prefixed CBOR blob (`MIXI`
+//! state (path contexts, blob contents) is a length-prefixed CBOR blob (`MIXI`
 //! magic, `u32` length, CBOR) in the one fixed area, `LEGACY_BLOB_OFFSET`.
 //!
 //! Each disk's bucket alloc table is a tree its disk descriptor's `buckets_root` names
@@ -23,7 +23,6 @@
 //!
 //! The legacy blob now carries only:
 //!
-//! - `oplog` (not yet migrated; ENGINE6),
 //! - `unix_paths` (the in-memory Unix view, `mimisbrunnr-unix::PathProjection`;
 //!   replaced by the hierarchical `unix-path` key in UNIX1),
 //! - the transient `blobs: HashMap<u64, Vec<u8>>` (replaced by the real
@@ -31,8 +30,6 @@
 //!
 //! Pools formatted before the region layout above (when every index
 //! lived in the CBOR blob) are **not** supported; recreate them.
-//!
-//! TODO(ENGINE6): `oplog` goes, with no replacement on disk.
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -235,7 +232,7 @@ use mimisbrunnr_watch::{Retention, SubscriptionEngine};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Engine, EngineError, IndexNode, OpKind, OpLog,
+    Engine, EngineError, IndexNode, OpKind,
     engine::BlobWriteResult,
     wal_proj::{project_op, replay_wal_op},
 };
@@ -266,7 +263,6 @@ pub struct EngineStatus {
     pub term_count: usize,
     pub chunk_count: usize,
     pub forward_objects: usize,
-    pub oplog_len: usize,
     pub wal_next_lsn: u64,
     pub last_checkpoint_lsn: u64,
 }
@@ -320,7 +316,6 @@ struct IndexBlob {
     // subscriptions modules live in dedicated 256 KiB BTREE-DESIGN§1
     // B+ tree regions; their bytes are not carried here.
     unix_paths_bytes: Vec<u8>,
-    oplog_bytes: Vec<u8>,
     blobs: HashMap<u64, Vec<u8>>,
 }
 
@@ -682,7 +677,7 @@ impl DiskEngine {
         self.committed_table_regions = table_tree_regions(&self.engine.bucket_alloc);
         self.committed_tree_regions = journaled_tree_regions(&self.engine);
 
-        // Legacy CBOR blob (oplog + unix_paths + transient
+        // Legacy CBOR blob (unix_paths + transient
         // blob map). Object/location/ontology/subscriptions/backpointer
         // fields already loaded from their dedicated regions; the
         // legacy-blob applier no longer touches them.
@@ -1002,7 +997,6 @@ impl DiskEngine {
             term_count: self.engine.terms.term_count()?,
             chunk_count: self.engine.chunk_index.chunk_count(),
             forward_objects: self.engine.forward_index.object_count()?,
-            oplog_len: self.engine.oplog.len(),
             wal_next_lsn: self.wal.next_lsn(),
             last_checkpoint_lsn: self.wal.last_checkpoint_lsn(),
         })
@@ -1524,7 +1518,6 @@ fn build_index_blob(
     // tree regions; they are not carried in the legacy blob.
     Ok(IndexBlob {
         unix_paths_bytes: engine.unix_paths.serialise()?,
-        oplog_bytes: engine.oplog.serialise()?,
         blobs: blobs.clone(),
     })
 }
@@ -1558,12 +1551,9 @@ fn apply_index_blob(engine: &mut Engine, blob: IndexBlob) {
     // object_table / ontology / subscriptions, all live
     // in dedicated B+ tree regions; the engine fields are populated by
     // the per-region loaders in `load_index_state` before this function
-    // runs. The legacy blob carries only unix_paths, oplog and blob contents.
+    // runs. The legacy blob carries only unix_paths and blob contents.
     if let Ok(p) = PathProjection::deserialise(&blob.unix_paths_bytes) {
         engine.unix_paths = p;
-    }
-    if let Ok(ol) = OpLog::deserialise(&blob.oplog_bytes) {
-        engine.oplog = ol;
     }
 }
 

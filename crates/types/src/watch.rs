@@ -1,6 +1,6 @@
 //! Subscription / watch types (SPECIFICATION-DESIGN§11.2).
 //!
-//! Only the data shapes — the engine, oplog cursor management, and inverted
+//! Only the data shapes — the engine, cursor management, and inverted
 //! tag→subscription index live in `mimisbrunnr-watch`.
 
 use core::fmt;

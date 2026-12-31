@@ -4,12 +4,12 @@
 //! Public API (re-exports):
 //!
 //! - [`Engine`] — in-memory state holder (object table, every index,
-//!   ontology, subscriptions, path contexts, oplog, HLC clock, transform
+//!   ontology, subscriptions, path contexts, HLC clock, transform
 //!   pipeline).
 //! - [`DiskEngine`] — persistent wrapper: pool manager + primary
 //!   superblock + WAL; thin mutation methods that project to `WalOp` and
 //!   append.
-//! - [`OpLog`] / [`OpKind`] / [`OpLogEntry`] — engine-level operation log
+//! - [`OpKind`] — engine-level mutations
 //!   (SPECIFICATION-DESIGN§15). Distinct from `mimisbrunnr_journal::WalOpKind`; mapping is in
 //!   [`wal_proj`].
 //! - [`HybridClock`] — HLC clock source.
@@ -18,7 +18,7 @@
 //! ## Current limitations
 //!
 //! - **Index persistence**: indices and tables live in BTREE-DESIGN§1 B+ tree
-//!   regions in allocated buckets; oplog, path contexts, scalar counters and the
+//!   regions in allocated buckets; path contexts and the
 //!   in-memory blob map still ride in a legacy CBOR blob at a fixed offset.
 //!   `TODO(ENGINE8)`: retire the legacy blob.
 //! - **Snapshots** are stubbed (`snapshot_create` returns
@@ -37,7 +37,7 @@ mod disk_engine;
 mod driver;
 mod engine;
 mod error;
-mod oplog;
+mod op_kind;
 mod wal_proj;
 
 pub use cadence::{CHECKPOINT_AFTER, CHECKPOINT_FLUSHED_BYTES, CheckpointReason, Due, IndexNode, ReclaimBand, Work};
@@ -48,5 +48,5 @@ pub use disk_engine::{DiskEngine, EngineStatus};
 pub use engine::{BlobWriteResult, Engine};
 pub use error::{BlockedReport, EngineError};
 pub use mimisbrunnr_journal::Durability;
-pub use oplog::{DEFAULT_OPLOG_CAPACITY, OpKind, OpLog, OpLogEntry};
+pub use op_kind::OpKind;
 pub use wal_proj::{project_op, replay_wal_op};

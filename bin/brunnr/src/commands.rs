@@ -313,7 +313,6 @@ fn print_status(s: &EngineStatus) {
     }
     println!("  objects:           {}", s.object_count);
     println!("  tags:              {}", s.tag_count);
-    println!("  oplog entries:     {}", s.oplog_len);
     println!("  WAL next LSN:      {}", s.wal_next_lsn);
     println!(
         "  last checkpoint:   LSN {}",
