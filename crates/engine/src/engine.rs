@@ -161,8 +161,6 @@ pub struct Engine {
     pub clock: HybridClock,
     pub node_id: NodeId,
     pub transform: TransformPipeline,
-    /// Monotonic local sequence counter for newly minted ObjectIds.
-    next_oid_local: u64,
     /// LSN of the most recently *replayed* WAL entry — used to make replay
     /// idempotent. Live mutations don't bump this (they go through the
     /// `record_*` helpers in `DiskEngine` instead).
@@ -178,7 +176,7 @@ impl std::fmt::Debug for Engine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Engine")
             .field("node_id", &self.node_id)
-            .field("next_oid_local", &self.next_oid_local)
+            .field("next_oid_local", &self.next_oid_local())
             .field("last_applied_lsn", &self.last_applied_lsn)
             .field("object_table", &self.object_table)
             .field("oplog_len", &self.oplog.len())
@@ -211,7 +209,6 @@ impl Engine {
             clock: HybridClock::new(node_id),
             node_id,
             transform: TransformPipeline::passthrough(),
-            next_oid_local: 1,
             last_applied_lsn: 0,
             default_chunking: ChunkParams { algo: ChunkingAlgo::None, ..ChunkParams::default() },
             default_chunking_threshold: 0,
@@ -245,9 +242,7 @@ impl Engine {
 
     /// Allocate a fresh `ObjectId` and insert an Active `ObjectRecord`.
     pub fn create_object(&mut self) -> Result<ObjectId, EngineError> {
-        let local = self.next_oid_local;
-        self.next_oid_local = self.next_oid_local.saturating_add(1);
-        let oid = ObjectId::from_parts(self.node_id, local);
+        let oid = ObjectId::from_parts(self.node_id, self.next_oid_local());
 
         let ts = self.clock.now();
         self.object_table.insert(oid.to_u64(), live_record(ts.physical_ns));
@@ -1771,10 +1766,6 @@ impl Engine {
             self.object_table.insert(raw, live_record(created_ns));
             self.repost(oid, Derived::default())?;
         }
-        let local = oid.local_seq();
-        if local >= self.next_oid_local {
-            self.next_oid_local = local.saturating_add(1);
-        }
         Ok(())
     }
 
@@ -1785,9 +1776,9 @@ impl Engine {
     ///
     /// This call **does not** allocate a new LSN, **does not** emit a WAL
     /// op, and is safe to call repeatedly — if `oid` already exists, it is
-    /// a no-op (the existing `created_ns` is preserved). The internal
-    /// `next_oid_local` watermark advances if `oid.local_seq()` exceeds it,
-    /// so subsequent `create_object()` calls don't collide.
+    /// a no-op (the existing `created_ns` is preserved). The id counter of
+    /// `oid`'s origin node advances past it, so subsequent `create_object()`
+    /// calls don't collide.
     pub fn ensure_oid_exists(&mut self, oid: ObjectId) -> Result<(), EngineError> {
         // Use 0 as the placeholder timestamp — no real "creation" happened
         // here, this is just a materialisation of a known oid.
@@ -1879,14 +1870,10 @@ impl Engine {
     // Helpers for tests / external callers (not part of the durable surface).
     // ----------------------------------------------------------------------
 
-    /// Borrow the highest local sequence number issued so far.
+    /// The local sequence number of the next object created here: this node's
+    /// `ObjectRoots.next_local` (METADATA-DESIGN§1.4), from 1.
     pub fn next_oid_local(&self) -> u64 {
-        self.next_oid_local
-    }
-
-    /// Raise the object counter to `next`; never lowers it.
-    pub(crate) fn raise_next_oid_local(&mut self, next: u64) {
-        self.next_oid_local = self.next_oid_local.max(next);
+        self.object_table.next_local(self.node_id).max(1)
     }
 
     /// Number of objects currently in the table (active + tombstoned); reads every record.

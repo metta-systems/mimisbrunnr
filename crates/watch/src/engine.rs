@@ -12,8 +12,8 @@
 //! subscription, keyed by
 //! [`SubscriptionsKey`] `(SubscriptionId, snapshot)` (BTREE-DESIGN§1.6) with
 //! the value bytes being the CBOR-serialised [`PersistedSub`] (the spec's
-//! `SubscriptionRecord`). `next_id` is not persisted — it's
-//! re-derived at load time from `max(loaded_ids) + 1`.
+//! `SubscriptionRecord`). `next_id`, the last id given, loads as the
+//! largest loaded id; the engine raises it to the root list's counter.
 //!
 //! `cached_result`, the full-id membership as a serialised roaring treemap,
 //! rides inline in the record's CBOR.

@@ -34,11 +34,11 @@ Steps 1–6 replace the prototype's shortcuts with the specified binary formats 
 
 Independent of each other unless an order is given.
 
-- **Encodings** (FORMAT-DESIGN§1.6): [SUBSCRIPTION7](subscriptions-implementation-plan.md) (after ENGINE7).
+- **Encodings** (FORMAT-DESIGN§1.6): [SUBSCRIPTION7](subscriptions-implementation-plan.md).
 
 ### 4. Copy-on-write allocation
 
-1. No legacy blob: [ENGINE7](engine-implementation-plan.md) — counters from the checkpoint; [ENGINE6](engine-implementation-plan.md) — no oplog; [UNIX1](unix-implementation-plan.md) — paths from the index; [BLOB1](blob-implementation-plan.md), [BLOB2](blob-implementation-plan.md), [BLOB6](blob-implementation-plan.md) — content in data buckets; then [ENGINE8](engine-implementation-plan.md).
+1. No legacy blob: [ENGINE6](engine-implementation-plan.md) — no oplog; [UNIX1](unix-implementation-plan.md) — paths from the index; [BLOB1](blob-implementation-plan.md), [BLOB2](blob-implementation-plan.md), [BLOB6](blob-implementation-plan.md) — content in data buckets; then [ENGINE8](engine-implementation-plan.md).
 2. [JOURNAL16](journal-implementation-plan.md) — each entry's own time in a batched set; [INDEX21](index-implementation-plan.md) — generation check on overflow chains; [BLOB10](blob-implementation-plan.md) — long values out of line.
 3. [SUBSCRIPTION1](subscriptions-implementation-plan.md) — membership containers.
 4. [ALLOCATION5](allocation-implementation-plan.md) — per-disk freespace LRU; then [ALLOCATION2](allocation-implementation-plan.md) — freelist seeding at format time, and [ENGINE15](engine-implementation-plan.md) — replicated nodes.

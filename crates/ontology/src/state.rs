@@ -120,9 +120,11 @@ pub struct OntologyState {
     pub inverse_names: BTreeSet<String>,
     /// Alias name → the tag it names; stored in that tag's record.
     pub aliases: BTreeMap<String, TagId>,
-    /// The next `TagId` to allocate; ids are never reused. TODO(ENGINE7):
-    /// the `Tag` counter of the root list head (ENGINE-DESIGN§1.2).
+    /// The next `TagId` to allocate; ids are never reused: the `Tag` counter of the root list
+    /// head (ENGINE-DESIGN§1.2), 0 standing for the first id, 1.
     pub next_tag_id: u32,
+    /// The next rule id to allocate, as [`Self::next_tag_id`]: the `Rule` counter.
+    pub next_rule_id: u64,
     /// Rule id of every rule record.
     rule_ids: BTreeMap<RuleIdentity, u64>,
     /// Region offset and record images as last flushed or loaded.
@@ -1114,7 +1116,14 @@ impl OntologyState {
         Ok(())
     }
 
+    /// Raise the counters to those of a committed root list; never lowers them.
+    pub fn raise_counters(&mut self, next_tag_id: u32, next_rule_id: u64) {
+        self.next_tag_id = self.next_tag_id.max(next_tag_id);
+        self.next_rule_id = self.next_rule_id.max(next_rule_id);
+    }
+
     /// The next `TagId`, from 1 upward, never reused.
+    // shortcut: no defined error past 2³² − 1 tags; needs `register_ad_hoc` to be fallible.
     fn allocate_tag_id(&mut self) -> TagId {
         let id = self.next_tag_id.max(1);
         self.next_tag_id = id + 1;
@@ -1246,8 +1255,14 @@ impl OntologyState {
         Ok(changes)
     }
 
-    /// Replay: `OntologyPut`. The state is rebuilt by [`Self::settle`].
+    /// Replay: `OntologyPut`. The state is rebuilt by [`Self::settle`]; the counters pass the
+    /// record's id at once, as a later entry may delete it.
     pub fn replay_put(&mut self, record_kind: u8, a: u64, b: u64, record: Vec<u8>) {
+        match record_kind {
+            RECORD_KIND_TAG => self.raise_counters(u32::try_from(a).unwrap_or(u32::MAX).saturating_add(1), 0),
+            RECORD_KIND_RULE => self.raise_counters(0, a.saturating_add(1)),
+            _ => {}
+        }
         self.journaled.insert((record_kind, a, b), record);
         self.replay_pending = true;
     }
@@ -1259,7 +1274,7 @@ impl OntologyState {
     }
 
     /// Rebuild the state from the replayed records, if any were applied;
-    /// the tag counter only rises past the records' ids.
+    /// the id counters only rise past the records' ids.
     pub fn settle(&mut self) -> Result<(), OntologyError> {
         if !self.replay_pending {
             return Ok(());
@@ -1267,7 +1282,7 @@ impl OntologyState {
         let records: BTreeMap<(u8, u64, u64), &[u8]> =
             self.journaled.iter().map(|(identity, bytes)| (*identity, bytes.as_slice())).collect();
         let mut rebuilt = Self::from_records(&records)?;
-        rebuilt.next_tag_id = rebuilt.next_tag_id.max(self.next_tag_id);
+        rebuilt.raise_counters(self.next_tag_id, self.next_rule_id);
         rebuilt.rules_epoch = self.rules_epoch + 1;
         rebuilt.persisted = self.persisted.take();
         rebuilt.journaled = std::mem::take(&mut self.journaled);
@@ -1340,12 +1355,12 @@ impl OntologyState {
             rules.insert(identity, (params, provenance));
         }
         self.rule_ids.retain(|identity, _| rules.contains_key(identity));
-        // TODO(ENGINE7): rule ids from the `Rule` id counter, never reused.
-        let mut next_rule_id = self.rule_ids.values().max().map_or(1, |highest| highest + 1);
         for (identity, (params, provenance)) in rules {
+            let next_rule_id = &mut self.next_rule_id;
             let rule_id = *self.rule_ids.entry(identity).or_insert_with(|| {
-                next_rule_id += 1;
-                next_rule_id - 1
+                let rule_id = (*next_rule_id).max(1);
+                *next_rule_id = rule_id + 1;
+                rule_id
             });
             let record = RuleRecord { params, provenance, state: 0 };
             records.insert(key(RECORD_KIND_RULE, rule_id, 0), record.encode()?);
@@ -1434,9 +1449,10 @@ impl OntologyState {
             }
             state.rule_ids.insert(identity, rule_id);
         }
-        // A floor only: the persisted counter (TODO(ENGINE7)) can be higher
-        // when the newest tags were removed.
+        // Floors only: the root list's counters are higher when the newest tags or rules were
+        // removed.
         state.next_tag_id = state.tags.keys().map(|tag| tag.raw()).max().map_or(1, |highest| highest + 1);
+        state.next_rule_id = state.rule_ids.values().max().map_or(1, |highest| highest + 1);
         state.rebuild_names();
         Ok(state)
     }

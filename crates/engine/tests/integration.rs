@@ -809,6 +809,59 @@ fn tag_ids_never_reused_after_reopen() {
 }
 
 #[test]
+fn ids_of_removed_tags_rules_subscriptions_and_placement_rules_are_never_reused_after_reopen_or_crash() {
+    use {mimisbrunnr_ontology::ScrubPolicy, mimisbrunnr_storage::IdKind};
+    let module =|id: &str| OntologyModule {
+        id: id.into(),
+        version: "0.1".into(),
+        name: id.into(),
+        tags: vec![label(&format!("{id}-a")), label(&format!("{id}-b"))],
+        implications: vec![(format!("{id}-a"), format!("{id}-b").into())],
+        relations: vec![],
+        value_rules: vec![],
+    };
+    let (setup, device) = small_memory_pool();
+    let mut de = create_on_memory(setup, &device);
+    let red = de.engine.register_tag("red");
+    let watch = |de: &mut DiskEngine| {
+        de.subscribe("red".into(), Query::has_tag(red), ChangeInterest::ALL, Retention::default()).unwrap()
+    };
+    let pin = || mimisbrunnr_types::PlacementRule::Pin { query: Query::has_tag(red), tier: mimisbrunnr_types::StorageTier::Cold };
+    let next_rule = |de: &DiskEngine| de.engine.ontology.next_rule_id;
+
+    // Allocated, removed and checkpointed: the trees hold none of them.
+    de.install_ontology_module(module("first"), SYNC).unwrap();
+    let (tag, rule) = (de.engine.resolve_tag_name("first-b").unwrap(), next_rule(&de) - 1);
+    let subscription = watch(&mut de);
+    let placement = de.add_placement_rule(pin()).unwrap();
+    de.remove_ontology_module("first", ScrubPolicy::RemoveUnique, SYNC).unwrap();
+    de.engine.subscriptions.unregister(subscription).unwrap();
+    de.remove_placement_rule(placement).unwrap();
+    drop(de);
+
+    let mut de = open_on_memory(&device);
+    assert_eq!(de.committed_root().id_counter(IdKind::Tag), u64::from(tag.raw()) + 1);
+    assert!(next_rule(&de) > rule);
+    assert!(watch(&mut de) > subscription);
+    assert!(de.add_placement_rule(pin()).unwrap() > placement);
+
+    // Allocated and removed after the checkpoint, then a crash: replay passes their ids.
+    de.install_ontology_module(module("second"), SYNC).unwrap();
+    let (tag, rule) = (de.engine.resolve_tag_name("second-b").unwrap(), next_rule(&de) - 1);
+    de.remove_ontology_module("second", ScrubPolicy::RemoveUnique, SYNC).unwrap();
+    drop(de);
+    let mut de = open_on_memory(&device);
+    assert!(de.committed_root().id_counter(IdKind::Tag) <= u64::from(tag.raw()), "the crash lost no checkpoint");
+    assert!(next_rule(&de) > rule);
+    assert!(de.engine.register_tag("later") > tag);
+
+    // Another node's objects leave this node's object ids alone.
+    let next = de.engine.next_oid_local();
+    de.engine.ensure_oid_exists(ObjectId::from_parts(de.engine.node_id + 1, 500)).unwrap();
+    assert_eq!(de.create_object(SYNC).unwrap(), ObjectId::from_parts(de.engine.node_id, next));
+}
+
+#[test]
 fn a_crash_after_an_install_and_before_the_checkpoint_replays_records_and_postings() {
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);

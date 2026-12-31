@@ -168,7 +168,7 @@ type RecordImages = BTreeMap<(u64, u32), Vec<u8>>;
 #[derive(Debug, Clone, Default)]
 pub struct PlacementRuleSet {
     rules: BTreeMap<u64, PlacementRule>,
-    /// TODO(ENGINE7): the `PlacementRule` id counter of the root list head.
+    /// The `PlacementRule` id counter of the root list head, 0 standing for the first id, 1.
     next_rule_id: u64,
     /// Region offset and the images it holds, as last flushed or loaded.
     persisted: Option<(u64, RecordImages)>,
@@ -184,10 +184,20 @@ impl PlacementRuleSet {
 impl PlacementRuleSet {
     /// Add `rule` under the next rule id and return the id.
     pub fn add(&mut self, rule: PlacementRule) -> u64 {
-        let id = self.next_rule_id.max(1);
+        let id = self.next_rule_id();
         self.next_rule_id = id + 1;
         self.rules.insert(id, rule);
         id
+    }
+
+    /// The next rule id.
+    pub fn next_rule_id(&self) -> u64 {
+        self.next_rule_id.max(1)
+    }
+
+    /// Raise the next rule id to a committed root list's counter; never lowers it.
+    pub fn raise_next_rule_id(&mut self, next: u64) {
+        self.next_rule_id = self.next_rule_id.max(next);
     }
 
     /// Remove the rule with `id`.

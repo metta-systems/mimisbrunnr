@@ -13,7 +13,7 @@
 //! object table, ontology, subscriptions, backpointers, placement rules) and the forward
 //! index's overflow chains live in 256 KiB BTREE-DESIGN§1 regions allocated from the primary
 //! disk's buckets, the trees named by the root's slots (ENGINE-DESIGN§1.2). The remaining
-//! state (oplog, path contexts, scalar bookkeeping) is a length-prefixed CBOR blob (`MIXI`
+//! state (oplog, path contexts, blob contents) is a length-prefixed CBOR blob (`MIXI`
 //! magic, `u32` length, CBOR) in the one fixed area, `LEGACY_BLOB_OFFSET`.
 //!
 //! Each disk's bucket alloc table is a tree its disk descriptor's `buckets_root` names
@@ -26,17 +26,13 @@
 //! - `oplog` (not yet migrated; ENGINE6),
 //! - `unix_paths` (the in-memory Unix view, `mimisbrunnr-unix::PathProjection`;
 //!   replaced by the hierarchical `unix-path` key in UNIX1),
-//! - scalar bookkeeping (`next_oid_local`, `next_tag_id`),
 //! - the transient `blobs: HashMap<u64, Vec<u8>>` (replaced by the real
 //!   data buckets in BLOB1, BLOB2 and BLOB6).
 //!
 //! Pools formatted before the region layout above (when every index
 //! lived in the CBOR blob) are **not** supported; recreate them.
 //!
-//! TODO(ENGINE6): migrate `oplog` to its own region (or fold
-//! its content into a new `BtreeKind` slot once one is allocated). After
-//! that the legacy blob can be retired entirely modulo the few scalars,
-//! which can move to the superblock.
+//! TODO(ENGINE6): `oplog` goes, with no replacement on disk.
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -325,8 +321,6 @@ struct IndexBlob {
     // B+ tree regions; their bytes are not carried here.
     unix_paths_bytes: Vec<u8>,
     oplog_bytes: Vec<u8>,
-    next_oid_local: u64,
-    next_tag_id: u32,
     blobs: HashMap<u64, Vec<u8>>,
 }
 
@@ -688,7 +682,7 @@ impl DiskEngine {
         self.committed_table_regions = table_tree_regions(&self.engine.bucket_alloc);
         self.committed_tree_regions = journaled_tree_regions(&self.engine);
 
-        // Legacy CBOR blob (oplog + unix_paths + scalars + transient
+        // Legacy CBOR blob (oplog + unix_paths + transient
         // blob map). Object/location/ontology/subscriptions/backpointer
         // fields already loaded from their dedicated regions; the
         // legacy-blob applier no longer touches them.
@@ -789,16 +783,16 @@ impl DiskEngine {
             self.pool.adopt_next_disk_id(self.root.id_counter(IdKind::Disk));
         }
         let root = self.root.first_copy(BtreeKind::PlacementRules);
-        if root.is_null() {
-            return Ok(());
+        if !root.is_null() {
+            let offset = block_ref_offset(root, primary_addressing(&self.superblock), &self.engine.bucket_alloc)?;
+            let ontology = &self.engine.ontology;
+            *self.pool.placement_rules_mut() = PlacementRuleSet::load_from_region(
+                self.primary_device.as_ref(),
+                offset,
+                &|uid| ontology.tags_by_uid.get(&uid).copied(),
+            )?;
         }
-        let offset = block_ref_offset(root, primary_addressing(&self.superblock), &self.engine.bucket_alloc)?;
-        let ontology = &self.engine.ontology;
-        *self.pool.placement_rules_mut() = PlacementRuleSet::load_from_region(
-            self.primary_device.as_ref(),
-            offset,
-            &|uid| ontology.tags_by_uid.get(&uid).copied(),
-        )?;
+        self.pool.placement_rules_mut().raise_next_rule_id(self.root.id_counter(IdKind::PlacementRule));
         Ok(())
     }
 
@@ -911,7 +905,10 @@ impl DiskEngine {
         }
         new_root.set_id_counter(IdKind::Term, self.engine.terms.next_term_id());
         new_root.set_id_counter(IdKind::Disk, self.pool.next_disk_id());
-        // TODO(ENGINE7): every other id counter.
+        new_root.set_id_counter(IdKind::Tag, u64::from(self.engine.ontology.next_tag_id.max(1)));
+        new_root.set_id_counter(IdKind::Rule, self.engine.ontology.next_rule_id.max(1));
+        new_root.set_id_counter(IdKind::Subscription, self.engine.subscriptions.next_id + 1);
+        new_root.set_id_counter(IdKind::PlacementRule, self.pool.placement_rules().next_rule_id());
 
         // 3. Commit: the root is committed once the jset holding its `Checkpoint` entry is
         //    durable (JOURNAL-DESIGN§1.5); the superblock is not written.
@@ -1496,16 +1493,20 @@ fn load_all_regions(
         Some(tree) => ObjectTable::load(&shared, &check, tree, root.lsn)?,
         None => ObjectTable::default(),
     };
-    engine.raise_next_oid_local(engine.object_table.next_local(engine.node_id));
     engine.ontology = match region(BtreeKind::Ontology)? {
         Some(offset) => OntologyState::load_from_region(device, offset, root.lsn)?,
         None => OntologyState::default(),
     };
+    let next_tag_id = u32::try_from(root.id_counter(IdKind::Tag)).unwrap_or(u32::MAX);
+    engine.ontology.raise_counters(next_tag_id, root.id_counter(IdKind::Rule));
     engine.refresh_closures()?;
     engine.subscriptions = match root.get(BtreeKind::Subscriptions) {
         Some(tree) => SubscriptionEngine::load_from_tree(&shared, &check, tree, root.lsn)?,
         None => SubscriptionEngine::default(),
     };
+    // `next_id` is the last id given, the counter the next one.
+    let last_subscription = root.id_counter(IdKind::Subscription).saturating_sub(1);
+    engine.subscriptions.next_id = engine.subscriptions.next_id.max(last_subscription);
     engine.backpointer_table = match region(BtreeKind::Backpointer)? {
         Some(offset) => BackpointerTable::load_from_region(device, offset)?,
         None => BackpointerTable::default(),
@@ -1524,8 +1525,6 @@ fn build_index_blob(
     Ok(IndexBlob {
         unix_paths_bytes: engine.unix_paths.serialise()?,
         oplog_bytes: engine.oplog.serialise()?,
-        next_oid_local: engine.next_oid_local(),
-        next_tag_id: engine.ontology.next_tag_id,
         blobs: blobs.clone(),
     })
 }
@@ -1559,20 +1558,12 @@ fn apply_index_blob(engine: &mut Engine, blob: IndexBlob) {
     // object_table / ontology / subscriptions, all live
     // in dedicated B+ tree regions; the engine fields are populated by
     // the per-region loaders in `load_index_state` before this function
-    // runs. The legacy blob carries only unix_paths, oplog, and a
-    // few scalars.
+    // runs. The legacy blob carries only unix_paths, oplog and blob contents.
     if let Ok(p) = PathProjection::deserialise(&blob.unix_paths_bytes) {
         engine.unix_paths = p;
     }
     if let Ok(ol) = OpLog::deserialise(&blob.oplog_bytes) {
         engine.oplog = ol;
     }
-    // Counters. The blob is written in place, so after a crash it can be ahead of the trees:
-    // an object it counts may be one replay is about to create.
-    engine.raise_next_oid_local(blob.next_oid_local);
-    // TODO(ENGINE7): the `Tag` counter of the root list head. The ontology
-    // load set a floor above every live tag; the blob restores a higher
-    // counter when the newest tags were removed.
-    engine.ontology.next_tag_id = engine.ontology.next_tag_id.max(blob.next_tag_id);
 }
 
