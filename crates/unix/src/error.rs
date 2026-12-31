@@ -31,8 +31,4 @@ pub enum UnixError {
     /// I/O error during import scan.
     #[error("io: {0}")]
     Io(#[from] io::Error),
-
-    /// CBOR encode / decode error during persistence.
-    #[error("cbor: {0}")]
-    Cbor(String),
 }

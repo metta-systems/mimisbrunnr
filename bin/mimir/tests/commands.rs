@@ -702,6 +702,63 @@ fn project_import_records_paths_without_a_context() {
     assert!(tree.contains("README.md"), "{tree}");
 }
 
+/// Every file under `/paths` of a mount over `engine`, with its object, walked as FUSE would.
+fn mounted_paths(engine: &DiskEngine) -> Vec<(String, ObjectId)> {
+    use mimisbrunnr_fuse::{INODE_PATHS_ROOT, TagVfs, VfsEntryKind};
+    let vfs = TagVfs::new(&engine.engine.terms, &engine.engine.forward_index, &engine.engine.ontology);
+    let mut files = Vec::new();
+    let mut directories = vec![(String::new(), INODE_PATHS_ROOT)];
+    while let Some((prefix, inode)) = directories.pop() {
+        for (name, entry) in vfs.readdir(inode).unwrap() {
+            match entry.kind {
+                VfsEntryKind::PathObject { oid } => files.push((format!("{prefix}{name}"), oid)),
+                _ => directories.push((format!("{prefix}{name}/"), entry.inode)),
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+#[test]
+fn an_imported_tree_is_listed_the_same_after_a_reopen_and_after_a_replay() {
+    let f = Fixture::new();
+    let mut engine = f.open();
+    let host_tree = f._tmp.path().join("host-tree");
+    let mut expected = vec!["README.md".to_owned()];
+    std::fs::create_dir_all(&host_tree).unwrap();
+    std::fs::write(host_tree.join("README.md"), "# hi").unwrap();
+    for directory in 0..4 {
+        let relative = format!("crates/part{directory}/src");
+        std::fs::create_dir_all(host_tree.join(&relative)).unwrap();
+        for file in 0..30 {
+            std::fs::write(host_tree.join(&relative).join(format!("module{file:02}.rs")), "").unwrap();
+            expected.push(format!("{relative}/module{file:02}.rs"));
+        }
+    }
+    expected.sort();
+    capture(|w| commands::run_project_import(&mut engine, w, &host_tree).unwrap());
+    let imported = mounted_paths(&engine);
+    assert_eq!(imported.iter().map(|(path, _)| path.clone()).collect::<Vec<_>>(), expected);
+
+    // Dropped without a checkpoint: the paths come back from the journal alone.
+    drop(engine);
+    let mut engine = f.open();
+    assert_eq!(mounted_paths(&engine), imported);
+    // After a checkpoint they come from the trees.
+    engine.checkpoint().unwrap();
+    drop(engine);
+    let mut engine = f.open();
+    assert_eq!(mounted_paths(&engine), imported);
+
+    let tree = capture(|w| commands::run_project_tree(&mut engine, w, Some("crates/part2/")).unwrap());
+    assert!(tree.contains("entries=30"), "{tree}");
+    // A name search is a `Contains` on the key's n-grams.
+    let key = engine.engine.resolve_tag_name("unix-path").unwrap();
+    let found = engine.engine.terms.contains_postings(key, "module07").unwrap();
+    assert_eq!(found.iter().map(|objects| objects.len()).sum::<u64>(), 4);
+}
+
 // =========================================================================
 // Miscellaneous.
 // =========================================================================

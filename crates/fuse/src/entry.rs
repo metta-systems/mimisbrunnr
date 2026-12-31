@@ -29,11 +29,11 @@ pub enum VfsEntryKind {
     TagDir { current_tags: BTreeSet<TagId> },
     /// `/tags/<…>/<oid>` — a specific matched object.
     TagObject { oid: ObjectId },
-    /// `/paths/<sub_path>` — a directory of the Unix view.
+    /// `/paths/<…>` — a directory of the Unix view.
     ///
-    /// `sub_path` is the `unix-path` prefix the inode points at, using `/`
-    /// separators. The empty string is `/paths` itself.
-    PathDir { sub_path: String },
+    /// `node` is the term of the `unix-path` prefix the inode points at
+    /// (INDEX-DESIGN§4.2); 0, the root of the key's tree, is `/paths` itself.
+    PathDir { node: u64 },
     /// `/paths/…/<file>` — an object at one of its `unix-path` values.
     PathObject { oid: ObjectId },
 }

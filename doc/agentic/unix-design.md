@@ -1,6 +1,6 @@
 # Unix interoperability and FUSE — design
 
-Scope: `crates/unix` (`PathProjection`, `Importer`), `crates/fuse` (`VfsTree`, `TagVfs`, `MimisbrunnrFs`), `brunnr mount-unix`, `mimir import`.
+Scope: `crates/unix` (`Importer`, the `systems.metta.unix-interop` module), `crates/fuse` (`VfsTree`, `TagVfs`, `MimisbrunnrFs`), `brunnr mount-unix`, `mimir import`.
 Governing spec: SPECIFICATION-DESIGN§12, UNIX-DESIGN§1.
 
 Plan: [unix-implementation-plan.md](unix-implementation-plan.md) · Open decisions: [unix-decisions.md](unix-decisions.md) · Completed: [unix-completed.md](unix-completed.md) · Order: [operations-plan.md](operations-plan.md)

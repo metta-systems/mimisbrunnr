@@ -2070,6 +2070,7 @@ dependencies = [
  "env_logger",
  "log",
  "mimisbrunnr",
+ "mimisbrunnr-fuse",
  "mimisbrunnr-ontology-compiler",
  "tempfile",
 ]
@@ -2118,7 +2119,6 @@ dependencies = [
  "mimisbrunnr-storage",
  "mimisbrunnr-transform",
  "mimisbrunnr-types",
- "mimisbrunnr-unix",
  "mimisbrunnr-watch",
  "roaring",
  "serde",
@@ -2292,10 +2292,8 @@ dependencies = [
 name = "mimisbrunnr-unix"
 version = "0.1.0"
 dependencies = [
- "ciborium",
  "log",
  "mimisbrunnr-types",
- "serde",
  "tempfile",
  "thiserror 2.0.18",
 ]

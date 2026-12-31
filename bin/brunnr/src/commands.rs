@@ -445,7 +445,6 @@ pub fn cmd_mount(
         &leaked.engine.terms,
         &leaked.engine.forward_index,
         &leaked.engine.ontology,
-        &leaked.engine.unix_paths,
     );
 
     let mount_root = if unix_view_only {
@@ -865,7 +864,6 @@ mod tests {
             &de.engine.terms,
             &de.engine.forward_index,
             &de.engine.ontology,
-            &de.engine.unix_paths,
         );
         let provider: ContentProvider<'_> = Box::new(|_| None);
         let _fs = MimisbrunnrFs::new(tag_vfs, provider);

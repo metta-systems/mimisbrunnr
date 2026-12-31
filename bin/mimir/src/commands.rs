@@ -13,13 +13,13 @@ use std::path::Path;
 
 use mimisbrunnr::{
     engine::{DiskEngine, Durability::Sync as SYNC, EngineError},
-    ontology::OntologyError,
+    ontology::{DEFAULT_INSTALLER, OntologyError},
     query::{QueryParser, explain as explain_query, to_sexpr},
     sql::{Cell, RecordFields, SqlEngine, SqlError, SqlOutput, explain as explain_sql},
     types::{
-        Assertion, ChangeInterest, ObjectId, Query, TagId, TagSemantics,
+        Assertion, ChangeInterest, ObjectId, Query, TagId, TagSemantics, Value,
     },
-    unix::{Importer, build_path_attr},
+    unix::{Importer, UNIX_INTEROP_MODULE, UNIX_PATH_TAG_NAME, build_path_attr},
     watch::Retention,
 };
 
@@ -769,16 +769,14 @@ pub fn run_watch_stream<W: Write>(
 // Path projections.
 // =========================================================================
 
-/// The `unix-path` key's id, registered if the pool has none yet.
-fn unix_path_tag(engine: &mut DiskEngine) -> TagId {
-    engine
-        .engine
-        .resolve_tag_name(mimisbrunnr::unix::UNIX_PATH_TAG_NAME)
-        .unwrap_or_else(|| {
-            engine
-                .engine
-                .register_tag(mimisbrunnr::unix::UNIX_PATH_TAG_NAME)
-        })
+/// The `unix-path` key's id; a pool without the module declaring it gets the module.
+fn unix_path_tag(engine: &mut DiskEngine) -> Result<TagId, CommandError> {
+    if let Some(key) = engine.engine.resolve_tag_name(UNIX_PATH_TAG_NAME) {
+        return Ok(key);
+    }
+    let compiled = mimisbrunnr_ontology_compiler::compile(UNIX_INTEROP_MODULE)?;
+    engine.install_compiled_module(compiled, DEFAULT_INSTALLER, SYNC)?;
+    Ok(engine.engine.ontology.resolve(UNIX_PATH_TAG_NAME)?)
 }
 
 /// `mimir project set-path obj:<oid> <path>`
@@ -791,11 +789,7 @@ pub fn run_project_set_path<W: Write>(
     let oid = parse_oid(oid_arg).map_err(CommandError::BadArg)?;
     ensure_object(engine, oid)?;
 
-    // 1. Update the in-memory Unix view.
-    engine.engine.unix_paths.add(oid, path.to_string())?;
-
-    // 2. Persist as `Attr(unix-path, Text(path))`.
-    let unix_path_id = unix_path_tag(engine);
+    let unix_path_id = unix_path_tag(engine)?;
     let assertion = build_path_attr(unix_path_id, path)?;
     if let Assertion::Attr { key, value } = assertion {
         engine.set_attr(oid, key, value, SYNC)?;
@@ -811,15 +805,26 @@ pub fn run_project_tree<W: Write>(
     out: &mut W,
     subtree: Option<&str>,
 ) -> CommandResult {
-    let prefix = subtree.map(|path| format!("{}/", path.trim_end_matches('/')));
-    let mut rows: Vec<(String, ObjectId)> = engine
-        .engine
-        .unix_paths
-        .iter()
-        .filter(|(_, path)| prefix.as_deref().is_none_or(|prefix| path.starts_with(prefix)))
-        .map(|(oid, path)| (path.to_string(), oid))
-        .collect();
-    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut rows: Vec<(String, ObjectId)> = Vec::new();
+    if let Some(key) = engine.engine.resolve_tag_name(UNIX_PATH_TAG_NAME) {
+        let terms = &engine.engine.terms;
+        let start = match subtree {
+            Some(path) => terms.term_id_of(key, &Value::Text(path.trim_end_matches('/').to_owned())).map_err(EngineError::from)?,
+            None => Some(0),
+        };
+        let mut pending: Vec<u64> = start.into_iter().collect();
+        while let Some(directory) = pending.pop() {
+            for (node, _) in terms.children(key, directory).map_err(EngineError::from)? {
+                if let Some(objects) = terms.term_objects(node).map_err(EngineError::from)?
+                    && let Some((_, Value::Text(path))) = terms.term(node).map_err(EngineError::from)?
+                {
+                    rows.extend(objects.iter().map(|raw| (path.clone(), ObjectId::from_u64(raw))));
+                }
+                pending.push(node);
+            }
+        }
+    }
+    rows.sort();
     writeln!(out, "entries={}", rows.len())?;
     for (path, oid) in &rows {
         writeln!(out, "{path}\t{oid}")?;
@@ -837,7 +842,7 @@ pub fn run_project_import<W: Write>(
     out: &mut W,
     dir: &Path,
 ) -> CommandResult {
-    let unix_path_id = unix_path_tag(engine);
+    let unix_path_id = unix_path_tag(engine)?;
 
     let importer = Importer::new(dir);
     let entries = importer.scan()?;
@@ -854,10 +859,6 @@ pub fn run_project_import<W: Write>(
         if let Assertion::Attr { key, value } = assertion {
             engine.set_attr(oid, key, value, SYNC)?;
         }
-        engine
-            .engine
-            .unix_paths
-            .add(oid, entry.relative_path.clone())?;
         created += 1;
     }
     writeln!(

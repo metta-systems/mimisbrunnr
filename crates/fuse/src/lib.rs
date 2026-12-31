@@ -1,7 +1,7 @@
 //! `mimisbrunnr-fuse` — FUSE bridge for Mímisbrunnr (SPECIFICATION-DESIGN§12.6, SPECIFICATION-DESIGN§12.7).
 //!
 //! This crate is a *thin reader* over the in-memory mirrors that the engine
-//! holds (tag / kv / forward indices, ontology state, Unix view).
+//! holds (tag / kv / forward indices, ontology state).
 //! It does **not** depend on the engine — the engine is expected to
 //! own a [`TagVfs`] and pass references into [`MimisbrunnrFs`] when mounting.
 //!
@@ -18,7 +18,7 @@
 //! │   └── archive/
 //! └── paths/                      # the Unix view: objects' unix-path values
 //!     ├── boot/
-//!     │   └── vesper              # → ObjectId via PathProjection
+//!     │   └── vesper              # → ObjectId via the unix-path key
 //!     └── …
 //! ```
 //!
@@ -28,8 +28,8 @@
 //! bitmap are shown. Files in a tags-directory are the matched objects, named
 //! by `ObjectId` in decimal.
 //!
-//! Under `/paths/`, the [`mimisbrunnr_unix::PathProjection`]'s `paths` map
-//! drives the directory hierarchy.
+//! Under `/paths/`, directories are the inner nodes of the hierarchical
+//! `unix-path` key and files the objects at its values, read from the index.
 //!
 //! # Inode identity
 //!

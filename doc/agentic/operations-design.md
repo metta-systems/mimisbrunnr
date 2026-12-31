@@ -133,7 +133,7 @@ Logical types live in `mimisbrunnr-types`; each on-disk wire struct lives in the
 | `Engine`, `DiskEngine` | engine |
 | `SubscriptionEngine`, runtime `Subscription`, `MatchIndex` (subscriptions and placement and hydration rules) | watch |
 | `PoolManager`, pool state record, disk descriptors | pool |
-| `PathProjection`, `Importer` | unix |
+| `Importer` | unix |
 | `VfsTree`, `TagVfs`, `MimisbrunnrFs` | fuse |
 | SQL parser, planner, executor | sql |
 

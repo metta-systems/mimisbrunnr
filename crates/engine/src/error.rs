@@ -11,7 +11,6 @@ use mimisbrunnr_query::QueryError;
 use mimisbrunnr_storage::StorageError;
 use mimisbrunnr_transform::TransformError;
 use mimisbrunnr_types::{ObjectId, TagId, ValueType};
-use mimisbrunnr_unix::UnixError;
 use mimisbrunnr_journal::WalError;
 use mimisbrunnr_watch::WatchError;
 use thiserror::Error;
@@ -59,9 +58,6 @@ pub enum EngineError {
 
     #[error("watch: {0}")]
     Watch(#[from] WatchError),
-
-    #[error("unix: {0}")]
-    Unix(#[from] UnixError),
 
     #[error("cbor: {0}")]
     Cbor(String),

@@ -6,17 +6,19 @@ name = "Unix Path Ontology"
 [requires]
 "systems.metta.core" = ">=0.1"
 
+# Where this object appears in the pool's Unix view.
 [[tags]]
 name = "unix-path"
 kind = "attribute"
 value_type = "text"
-description = "Where this object appears in the pool's Unix view"
+hierarchy = "/"
+ngram = 3
 
+# Unix permission bits for this object.
 [[tags]]
 name = "unix-mode"
 kind = "attribute"
 value_type = "int"
-description = "Unix permission bits for this object"
 
 [[tags]]
 name = "unix-uid"
@@ -27,9 +29,3 @@ value_type = "int"
 name = "unix-gid"
 kind = "attribute"
 value_type = "int"
-
-[[tags]]
-name = "symlink-target"
-kind = "attribute"
-value_type = "text"
-description = "If this entry is a symlink in the projection, what it points to"

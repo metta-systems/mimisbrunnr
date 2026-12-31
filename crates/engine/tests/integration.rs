@@ -4378,6 +4378,38 @@ fn a_daily_bucket_on_changed_follows_a_retag_without_rewriting_the_record() {
     assert_eq!(engine.record(oid).unwrap().as_bytes(), record_before.as_bytes(), "the record is untouched");
 }
 
+/// The 4 KiB blocks a reopened pool of `path_count` paths reads to resolve one of them.
+fn blocks_read_resolving_a_path(path_count: usize) -> u64 {
+    const PATHS: &str = "[module]\nid = \"paths\"\nversion = \"1.0.0\"\nname = \"Paths\"\n\n[[tags]]\nname = \"unix-path\"\nkind = \"attribute\"\nvalue_type = \"text\"\nhierarchy = \"/\"\nngram = 3\n";
+    let (setup, memory) = small_memory_pool();
+    let mut de = create_on_memory(setup, &memory);
+    de.install_ontology_module(parse(PATHS).unwrap(), SYNC).unwrap();
+    let key = de.engine.resolve_tag_name("unix-path").unwrap();
+    let mut objects = Vec::new();
+    for index in 0..path_count {
+        let oid = de.create_object(BUFFERED).unwrap();
+        de.set_attr(oid, key, Value::Text(format!("tree/dir{:03}/file{index:05}", index % 50)), BUFFERED).unwrap();
+        objects.push(oid);
+    }
+    de.checkpoint().unwrap();
+    drop(de);
+
+    let de = open_on_memory(&memory);
+    de.primary_device.clear();
+    let misses_before = de.primary_device.stats().misses;
+    let node = de.engine.terms.term_id_of(key, &Value::Text("tree/dir017/file00117".into())).unwrap().unwrap();
+    assert_eq!(de.engine.terms.term_objects(node).unwrap().unwrap().min(), Some(objects[117].to_u64()));
+    de.primary_device.stats().misses - misses_before
+}
+
+#[test]
+fn resolving_a_path_reads_no_more_blocks_in_a_pool_of_many_paths() {
+    let few = blocks_read_resolving_a_path(200);
+    let many = blocks_read_resolving_a_path(4_000);
+    assert!(few > 0, "the cache was cleared");
+    assert_eq!(many, few, "blocks read with 4000 paths, with 200");
+}
+
 #[test]
 fn record_fields_and_system_labels_are_the_core_s_alone_and_never_asserted() {
     let mut engine = core_engine("[module]\nid = \"plain\"\nversion = \"1.0.0\"\nname = \"Plain\"\n");

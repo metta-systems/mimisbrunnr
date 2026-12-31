@@ -12,7 +12,7 @@ Times, size, mode, uid and gid come from the pool (UNIX-DESIGN "Selected design"
 
 ## UNIX-D3 — Host symlinks on import and export
 
-UNIX-DESIGN§1 and SPECIFICATION-DESIGN§12.2 have no symlink kind: several paths are several `unix-path` values. The code disagrees: `Importer` records host symlinks as `ImportKind::Symlink(target)`, [UNIX4](unix-implementation-plan.md) plans symlinks under `/paths/`, and `demo-data/systems.metta.unix-interop.toml` declares a `symlink-target` attribute. Options for an imported symlink: (a) if it resolves to a file inside the imported tree, add its path as another `unix-path` of the target's object, otherwise follow it as a regular file; (b) always follow it; (c) skip it and report it. Then remove `ImportKind::Symlink`, UNIX4 and the demo attribute, or amend the design. Blocks [UNIX4](unix-implementation-plan.md).
+UNIX-DESIGN§1 and SPECIFICATION-DESIGN§12.2 have no symlink kind: several paths are several `unix-path` values. The code disagrees: `Importer` records host symlinks as `ImportKind::Symlink(target)`, and [UNIX4](unix-implementation-plan.md) plans symlinks under `/paths/`. Options for an imported symlink: (a) if it resolves to a file inside the imported tree, add its path as another `unix-path` of the target's object, otherwise follow it as a regular file; (b) always follow it; (c) skip it and report it. Then remove `ImportKind::Symlink` and UNIX4, or amend the design. Blocks [UNIX4](unix-implementation-plan.md).
 
 ## UNIX-D4 — `mimir project` command surface
 

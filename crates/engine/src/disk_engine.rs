@@ -13,7 +13,7 @@
 //! object table, ontology, subscriptions, backpointers, placement rules) and the forward
 //! index's overflow chains live in 256 KiB BTREE-DESIGN§1 regions allocated from the primary
 //! disk's buckets, the trees named by the root's slots (ENGINE-DESIGN§1.2). The remaining
-//! state (path contexts, blob contents) is a length-prefixed CBOR blob (`MIXI`
+//! state (blob contents) is a length-prefixed CBOR blob (`MIXI`
 //! magic, `u32` length, CBOR) in the one fixed area, `LEGACY_BLOB_OFFSET`.
 //!
 //! Each disk's bucket alloc table is a tree its disk descriptor's `buckets_root` names
@@ -21,12 +21,8 @@
 //! new regions after allocating every other region it writes. TODO(ALLOCATION5): each disk's
 //! freespace LRU, rooted in `DiskDescriptor.freespace_root`.
 //!
-//! The legacy blob now carries only:
-//!
-//! - `unix_paths` (the in-memory Unix view, `mimisbrunnr-unix::PathProjection`;
-//!   replaced by the hierarchical `unix-path` key in UNIX1),
-//! - the transient `blobs: HashMap<u64, Vec<u8>>` (replaced by the real
-//!   data buckets in BLOB1, BLOB2 and BLOB6).
+//! The legacy blob now carries only the transient `blobs: HashMap<u64, Vec<u8>>`
+//! (replaced by the real data buckets in BLOB1, BLOB2 and BLOB6).
 //!
 //! Pools formatted before the region layout above (when every index
 //! lived in the CBOR blob) are **not** supported; recreate them.
@@ -226,7 +222,6 @@ use std::collections::BTreeMap;
 use mimisbrunnr_types::{
     ChangeInterest, DiskId, ObjectId, Query, SubscriptionId, TagId, Value,
 };
-use mimisbrunnr_unix::PathProjection;
 use mimisbrunnr_journal::{Checkpoint, Durability, OntologyDelete, OntologyPut, Wal, WalEntry, WalOp, WalOpKind};
 use mimisbrunnr_watch::{Retention, SubscriptionEngine};
 use serde::{Deserialize, Serialize};
@@ -315,7 +310,6 @@ struct IndexBlob {
     // object table, and the ontology /
     // subscriptions modules live in dedicated 256 KiB BTREE-DESIGN§1
     // B+ tree regions; their bytes are not carried here.
-    unix_paths_bytes: Vec<u8>,
     blobs: HashMap<u64, Vec<u8>>,
 }
 
@@ -424,12 +418,7 @@ impl DiskEngine {
         load_all_regions(&mut engine, &primary_dev, primary_addressing(&superblock), &root)?;
 
         // 1b. Restore everything else from the legacy CBOR blob (if any).
-        let index_blob = read_index_blob(primary_dev.as_ref())?;
-        let mut blobs: HashMap<u64, Vec<u8>> = HashMap::new();
-        if let Some(blob) = index_blob {
-            blobs = blob.blobs.clone();
-            apply_index_blob(&mut engine, blob);
-        }
+        let blobs = read_index_blob(primary_dev.as_ref())?.map_or_else(HashMap::new, |blob| blob.blobs);
         let committed_table_regions = table_tree_regions(&engine.bucket_alloc);
         let committed_tree_regions = journaled_tree_regions(&engine);
 
@@ -649,7 +638,7 @@ impl DiskEngine {
         }
 
         // 2. Build + write the legacy CBOR blob (everything else).
-        let blob = build_index_blob(&self.engine, &self.blobs)?;
+        let blob = IndexBlob { blobs: self.blobs.clone() };
         let mut payload = Vec::new();
         into_writer(&blob, &mut payload)?;
 
@@ -677,13 +666,9 @@ impl DiskEngine {
         self.committed_table_regions = table_tree_regions(&self.engine.bucket_alloc);
         self.committed_tree_regions = journaled_tree_regions(&self.engine);
 
-        // Legacy CBOR blob (unix_paths + transient
-        // blob map). Object/location/ontology/subscriptions/backpointer
-        // fields already loaded from their dedicated regions; the
-        // legacy-blob applier no longer touches them.
+        // Legacy CBOR blob: the transient blob map alone.
         if let Some(blob) = read_index_blob(self.primary_device.as_ref())? {
-            self.blobs = blob.blobs.clone();
-            apply_index_blob(&mut self.engine, blob);
+            self.blobs = blob.blobs;
         }
         self.load_placement_rules()
     }
@@ -1509,19 +1494,6 @@ fn load_all_regions(
     Ok(())
 }
 
-fn build_index_blob(
-    engine: &Engine,
-    blobs: &HashMap<u64, Vec<u8>>,
-) -> Result<IndexBlob, EngineError> {
-    // object_table, ontology, subscriptions, and
-    // every index live in dedicated 256 KiB BTREE-DESIGN§1 B+
-    // tree regions; they are not carried in the legacy blob.
-    Ok(IndexBlob {
-        unix_paths_bytes: engine.unix_paths.serialise()?,
-        blobs: blobs.clone(),
-    })
-}
-
 fn read_index_blob(device: &dyn BlockDevice) -> Result<Option<IndexBlob>, EngineError> {
     let mut header = [0u8; 8];
     device.read_at(LEGACY_BLOB_OFFSET, &mut header)?;
@@ -1546,14 +1518,4 @@ fn read_index_blob(device: &dyn BlockDevice) -> Result<Option<IndexBlob>, Engine
     Ok(Some(blob))
 }
 
-fn apply_index_blob(engine: &mut Engine, blob: IndexBlob) {
-    // Forward / tag / range / chunk / kv indices, plus
-    // object_table / ontology / subscriptions, all live
-    // in dedicated B+ tree regions; the engine fields are populated by
-    // the per-region loaders in `load_index_state` before this function
-    // runs. The legacy blob carries only unix_paths and blob contents.
-    if let Ok(p) = PathProjection::deserialise(&blob.unix_paths_bytes) {
-        engine.unix_paths = p;
-    }
-}
 

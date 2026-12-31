@@ -625,8 +625,8 @@ impl TermIndex {
         Ok(None)
     }
 
-    /// The node of `key` holding `component` under `parent`.
-    fn node_id(&self, key: TagId, parent: u64, component: &str) -> Result<Option<u64>, IndexError> {
+    /// The node of hierarchical key `key` holding `component` under `parent` (0: the root).
+    pub fn node_id(&self, key: TagId, parent: u64, component: &str) -> Result<Option<u64>, IndexError> {
         self.entry_id(key, parent, &Value::Text(component.to_owned()))
     }
 
@@ -666,6 +666,24 @@ impl TermIndex {
             }
         }
         Ok(children)
+    }
+
+    /// Whether an object holds a value at or below hierarchy node `node`, from the entries'
+    /// cardinalities: no posting is read, and a node with a roll-up answers for its subtree.
+    pub fn subtree_has_objects(&self, node: u64) -> Result<bool, IndexError> {
+        let mut pending = vec![node];
+        while let Some(node) = pending.pop() {
+            let rollup = self.rollup_of(node)?;
+            let answers_for_subtree = rollup.is_some();
+            let Some(dict_key) = rollup.map(|rollup| rollup.dict_key).or(self.dict_key_of(node)?) else { continue };
+            if self.entry(&dict_key)?.is_some_and(|entry| entry.cardinality > 0) {
+                return Ok(true);
+            }
+            if !answers_for_subtree && let Some(term) = self.attr(node)? {
+                pending.extend(self.children(term.key, node)?.into_iter().map(|(child, _)| child));
+            }
+        }
+        Ok(false)
     }
 
     /// The postings that together hold every object in node `node`'s subtree: a

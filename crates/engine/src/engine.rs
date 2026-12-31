@@ -1,7 +1,7 @@
 //! [`Engine`] — central in-memory state holder (SPECIFICATION-DESIGN§15).
 //!
 //! Owns every in-memory mirror (object table, all five
-//! indices, ontology state, subscriptions, path contexts) plus the
+//! indices, ontology state, subscriptions) plus the
 //! HLC clock and the transform pipeline configuration. Mutations land in the
 //! mirrors first; the durable WAL append happens at the [`crate::DiskEngine`]
 //! layer.
@@ -90,7 +90,6 @@ fn value_type_of(value: &Value) -> ValueType {
         Value::Blob(_) => ValueType::Blob,
     }
 }
-use mimisbrunnr_unix::PathProjection;
 use mimisbrunnr_watch::{Retention, SubscriptionEngine};
 use roaring::RoaringTreemap;
 
@@ -156,7 +155,6 @@ pub struct Engine {
     /// The key options last given to the term index; `None` before the first, at mount.
     applied_key_options: Option<std::collections::BTreeMap<TagId, mimisbrunnr_types::KeyOptions>>,
     pub subscriptions: SubscriptionEngine,
-    pub unix_paths: PathProjection,
     pub clock: HybridClock,
     pub node_id: NodeId,
     pub transform: TransformPipeline,
@@ -202,7 +200,6 @@ impl Engine {
             record_fields: Vec::new(),
             applied_key_options: None,
             subscriptions: SubscriptionEngine::new(),
-            unix_paths: PathProjection::new(),
             clock: HybridClock::new(node_id),
             node_id,
             transform: TransformPipeline::passthrough(),
