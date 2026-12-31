@@ -38,18 +38,19 @@ Independent of each other unless an order is given.
 
 ### 4. Copy-on-write allocation
 
-1. [JOURNAL16](journal-implementation-plan.md) — each entry's own time in a batched set; [INDEX21](index-implementation-plan.md) — generation check on overflow chains.
-2. [SUBSCRIPTION1](subscriptions-implementation-plan.md) — membership containers.
-3. [ALLOCATION5](allocation-implementation-plan.md) — per-disk freespace LRU; then [ALLOCATION2](allocation-implementation-plan.md) — freelist seeding at format time, and [ENGINE15](engine-implementation-plan.md) — replicated nodes.
-4. [METADATA4](metadata-implementation-plan.md) — metadata wire-form cleanup.
-5. [INDEX6](index-implementation-plan.md) — footprint benchmark.
+1. No legacy blob: [ENGINE7](engine-implementation-plan.md) — counters from the checkpoint; [ENGINE6](engine-implementation-plan.md) — no oplog; [UNIX1](unix-implementation-plan.md) — paths from the index; [BLOB1](blob-implementation-plan.md), [BLOB2](blob-implementation-plan.md), [BLOB6](blob-implementation-plan.md) — content in data buckets; then [ENGINE8](engine-implementation-plan.md).
+2. [JOURNAL16](journal-implementation-plan.md) — each entry's own time in a batched set; [INDEX21](index-implementation-plan.md) — generation check on overflow chains; [BLOB10](blob-implementation-plan.md) — long values out of line.
+3. [SUBSCRIPTION1](subscriptions-implementation-plan.md) — membership containers.
+4. [ALLOCATION5](allocation-implementation-plan.md) — per-disk freespace LRU; then [ALLOCATION2](allocation-implementation-plan.md) — freelist seeding at format time, and [ENGINE15](engine-implementation-plan.md) — replicated nodes.
+5. [METADATA4](metadata-implementation-plan.md) — metadata wire-form cleanup.
+6. [INDEX6](index-implementation-plan.md) — footprint benchmark.
 
-### 5. Content paths and legacy blob retirement
+### 5. Content paths
 
-1. [BLOB1](blob-implementation-plan.md), [BLOB2](blob-implementation-plan.md), [BLOB5](blob-implementation-plan.md); then [JOURNAL11](journal-implementation-plan.md) — one barrier per commit with extent verification.
+1. [BLOB5](blob-implementation-plan.md); then [JOURNAL11](journal-implementation-plan.md) — one barrier per commit with extent verification.
 2. [ENGINE5](engine-implementation-plan.md) — backpointers in the engine, then [ALLOCATION10](allocation-implementation-plan.md) — derived live sectors; [METADATA8](metadata-implementation-plan.md) — content map; then [METADATA6](metadata-implementation-plan.md) — blob reclaim and tombstone expiry (after METADATA-D3).
 3. [BLOB3](blob-implementation-plan.md), [BLOB4](blob-implementation-plan.md) — chunk writes with deduplication, chunk boundaries; then [BLOB8](blob-implementation-plan.md) — tiny objects, [JOURNAL14](journal-implementation-plan.md) — object lifecycle ops, and [BLOB9](blob-implementation-plan.md) — streaming objects.
-4. [JOURNAL13](journal-implementation-plan.md) — optional retained history; then [BLOB6](blob-implementation-plan.md), [UNIX1](unix-implementation-plan.md), [ENGINE6](engine-implementation-plan.md), [ENGINE7](engine-implementation-plan.md), then [ENGINE8](engine-implementation-plan.md) — no legacy blob.
+4. [JOURNAL13](journal-implementation-plan.md) — optional retained history.
 
 ### 6. Device target
 

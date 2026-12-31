@@ -1449,7 +1449,7 @@ fn encode_term_record(term: &AttrTerm) -> Result<Vec<u8>, IndexError> {
     let head = TermRecordHead { kind: TERM_KIND_ATTR, flags, _pad: 0, key: term.key.raw() };
     let mut writer = CborWriter::new();
     term.dictionary_value().encode(&mut writer)?;
-    // TODO(BLOB1): values over 96 bytes go out of line (TERM_FLAG_OUT_OF_LINE).
+    // TODO(BLOB10): values over 96 bytes go out of line (TERM_FLAG_OUT_OF_LINE).
     let mut bytes = bytemuck::bytes_of(&head).to_vec();
     if let Some(node) = &term.node {
         bytes.extend_from_slice(&node.parent.to_le_bytes());
