@@ -1319,10 +1319,9 @@ mod tests {
         for expected in ["TermDictionary", "TermTable", "Forward", "ObjectRoots", "Ontology"] {
             assert!(names.contains(&expected), "{expected} listed in {names:?}");
         }
-        let first_region_bucket =
-            (mimisbrunnr::pool::LEGACY_BLOB_OFFSET + mimisbrunnr::pool::LEGACY_BLOB_ROOM) >> engine.superblock.bucket_size_log2;
         for tree in &snap.trees {
-            assert!(u64::from(tree.bucket_no) >= first_region_bucket, "past the legacy blob: {}", tree_line(tree));
+            let last_journal_bucket = engine.superblock.journal_buckets().iter().max().unwrap();
+            assert!(tree.bucket_no > *last_journal_bucket, "after the journal: {}", tree_line(tree));
             let (kind, live) = tree.bucket.as_ref().expect("allocated bucket");
             assert_eq!(kind, "Node", "{}", tree.name);
             assert!(*live > 0, "{}", tree.name);

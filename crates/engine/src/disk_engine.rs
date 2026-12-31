@@ -34,9 +34,8 @@ fn primary_addressing(superblock: &Superblock) -> DiskAddressing {
     DiskAddressing::new(superblock.disk_id, superblock.bucket_size_log2)
 }
 
-/// Where trees' regions are allocated on the primary disk: the buckets after the journal and
-/// the legacy blob, short of the last bucket, which holds a superblock copy.
-// TODO(ENGINE8): from right after the journal, once the legacy blob retires.
+/// Where regions and extents are allocated on the primary disk: the buckets after the
+/// journal's, short of the last bucket, which holds a superblock copy.
 #[derive(Clone, Copy)]
 struct RegionGeometry {
     addressing: DiskAddressing,
@@ -47,11 +46,11 @@ struct RegionGeometry {
 impl RegionGeometry {
     fn of(superblock: &Superblock) -> Self {
         let bucket_size = 1u64 << superblock.bucket_size_log2;
-        let legacy_blob_end = LEGACY_BLOB_OFFSET + LEGACY_BLOB_ROOM;
+        let last_journal_bucket = superblock.journal_buckets().iter().max();
         let last_bucket = superblock.device_capacity.saturating_sub(BLOCK_SIZE as u64) / bucket_size;
         Self {
             addressing: primary_addressing(superblock),
-            first_bucket: u32::try_from(legacy_blob_end.div_ceil(bucket_size)).unwrap_or(u32::MAX),
+            first_bucket: last_journal_bucket.map_or(superblock.first_usable_bucket, |last| last + 1),
             end_bucket: u32::try_from(last_bucket).unwrap_or(u32::MAX),
         }
     }
@@ -201,7 +200,7 @@ fn find_committed_root(entries: &[WalEntry]) -> Result<RootList, EngineError> {
 use mimisbrunnr_cache::BlockCache;
 use mimisbrunnr_ontology::{CompiledModule, InstallResult, OntologyModule, OntologyState, ScrubPolicy};
 use mimisbrunnr_pool::{
-    AdministrativeState, DeviceSpec, DiskDescriptorSet, DiskSetup, LEGACY_BLOB_OFFSET, LEGACY_BLOB_ROOM, PlacementRuleSet, PoolManager,
+    AdministrativeState, DeviceSpec, DiskDescriptorSet, DiskSetup, PlacementRuleSet, PoolManager,
     PoolSetup, PoolState, PoolStatus,
 };
 use mimisbrunnr_storage::{

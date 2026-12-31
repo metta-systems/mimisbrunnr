@@ -33,7 +33,7 @@ pub use {
         RECONCILE_COPYGC, RECONCILE_REPAIR, RECONCILE_TIERING,
     },
     tier::{
-        AdministrativeState, DiskRuntime, DiskSetup, DiskStatus, LEGACY_BLOB_OFFSET, LEGACY_BLOB_ROOM, PoolManager, PoolSetup, PoolStatus, uuid_v4,
+        AdministrativeState, DiskRuntime, DiskSetup, DiskStatus, PoolManager, PoolSetup, PoolStatus, uuid_v4,
         TierBreakdown,
     },
 };

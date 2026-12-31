@@ -9,7 +9,7 @@ The order in which plan items across all scopes should land, by dependency. Task
 | btree | Write-once regions, runs and blocks, key formats, positional pages, compaction | [btree](btree-implementation-plan.md) |
 | journal | Journal sets, pins, commits and checkpoints | [journal](journal-implementation-plan.md) |
 | allocation | Buckets, generation-checked refs, freespace, discard | [allocation](allocation-implementation-plan.md) |
-| engine | Superblock, root list, commit, live trees, legacy blob retirement | [engine](engine-implementation-plan.md) |
+| engine | Superblock, root list, commit, live trees | [engine](engine-implementation-plan.md) |
 | metadata | Object table and content locators, content map, backpointers | [metadata](metadata-implementation-plan.md) |
 | index | Term dictionary, term table, postings, forward index, sequences, chunk index | [index](index-implementation-plan.md) |
 | ontology | Tag authority, modules, policy | [ontology](ontology-implementation-plan.md) |
@@ -38,12 +38,11 @@ Independent of each other unless an order is given.
 
 ### 4. Copy-on-write allocation
 
-1. [ENGINE8](engine-implementation-plan.md) — no legacy blob area.
-2. [JOURNAL16](journal-implementation-plan.md) — each entry's own time in a batched set; [INDEX21](index-implementation-plan.md) — generation check on overflow chains; [BLOB10](blob-implementation-plan.md) — long values out of line.
-3. [SUBSCRIPTION1](subscriptions-implementation-plan.md) — membership containers.
-4. [ALLOCATION5](allocation-implementation-plan.md) — per-disk freespace LRU; then [ALLOCATION2](allocation-implementation-plan.md) — freelist seeding at format time, and [ENGINE15](engine-implementation-plan.md) — replicated nodes.
-5. [METADATA4](metadata-implementation-plan.md) — metadata wire-form cleanup.
-6. [INDEX6](index-implementation-plan.md) — footprint benchmark.
+1. [JOURNAL16](journal-implementation-plan.md) — each entry's own time in a batched set; [INDEX21](index-implementation-plan.md) — generation check on overflow chains; [BLOB10](blob-implementation-plan.md) — long values out of line.
+2. [SUBSCRIPTION1](subscriptions-implementation-plan.md) — membership containers.
+3. [ALLOCATION5](allocation-implementation-plan.md) — per-disk freespace LRU; then [ALLOCATION2](allocation-implementation-plan.md) — freelist seeding at format time, and [ENGINE15](engine-implementation-plan.md) — replicated nodes.
+4. [METADATA4](metadata-implementation-plan.md) — metadata wire-form cleanup.
+5. [INDEX6](index-implementation-plan.md) — footprint benchmark.
 
 ### 5. Content paths
 

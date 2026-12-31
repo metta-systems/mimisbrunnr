@@ -42,11 +42,6 @@ const FMT_FIRST_USABLE_BUCKET: u32 = 1;
 /// The first disk's journal (JOURNAL-DESIGN§1.1): buckets 1–4, right after the superblock's.
 // TODO(ALLOCATION2): listed as `Journal` buckets in the disk's alloc table.
 const FMT_JOURNAL_BUCKETS: [u32; 4] = [1, 2, 3, 4];
-/// The journal disk's one fixed area, right after the journal: the engine's legacy blob.
-// TODO(ENGINE8): goes with the blob; its buckets are then allocated like any other.
-pub const LEGACY_BLOB_OFFSET: u64 = (FMT_JOURNAL_BUCKETS.len() as u64 + 1) << FMT_BUCKET_SIZE_LOG2; // 5 MiB
-/// Room at [`LEGACY_BLOB_OFFSET`]: buckets 5–9.
-pub const LEGACY_BLOB_ROOM: u64 = 5 << FMT_BUCKET_SIZE_LOG2;
 const FMT_FORMAT_VERSION: u32 = 1;
 
 /// One disk of a pool being created or a disk being added: its device and what the pool

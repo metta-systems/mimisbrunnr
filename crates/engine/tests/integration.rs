@@ -2698,7 +2698,7 @@ fn r1b4_bucket_alloc_table_persists_across_commit_drop_open() {
     let mut de = DiskEngine::create(cfg).unwrap();
 
     // Injected directly, below the first bucket trees are placed in, to prove the round-trip.
-    let entries: Vec<(u32, BucketAllocEntry)> = (0u32..10)
+    let entries: Vec<(u32, BucketAllocEntry)> = (0u32..5)
         .map(|i| {
             let flags = if i % 4 == 0 { BUCKET_FLAG_NEEDS_DISCARD } else { 0 };
             (i, BucketAllocEntry::new(i + 1, BucketKind::Data, flags, i & 0xff))
@@ -2712,7 +2712,7 @@ fn r1b4_bucket_alloc_table_persists_across_commit_drop_open() {
     de.checkpoint().unwrap();
     // The injected entries and the buckets the checkpoint allocated for the trees.
     let pre_len = primary_alloc(&de).len();
-    assert!(pre_len > 11);
+    assert!(pre_len > 6);
     drop(de);
 
     let de2 = DiskEngine::open(&cfg_path).unwrap();
@@ -3299,7 +3299,44 @@ fn all_twelve_migrated_structures_round_trip_together() {
 // ----- the root list names each tree at its region -----
 
 #[test]
-fn a_checkpoint_names_each_written_tree_at_a_live_node_bucket_past_the_legacy_blob() {
+fn tags_paths_and_content_survive_reopen_and_every_bucket_written_is_in_the_alloc_table() {
+    const PATHS: &str = "[module]\nid = \"paths\"\nversion = \"1.0.0\"\nname = \"Paths\"\n\n[[tags]]\nname = \"unix-path\"\nkind = \"attribute\"\nvalue_type = \"text\"\nhierarchy = \"/\"\n";
+    let (setup, device) = small_memory_pool();
+    let mut de = create_on_memory(setup, &device);
+    de.install_ontology_module(parse(PATHS).unwrap(), SYNC).unwrap();
+    let path_key = de.engine.resolve_tag_name("unix-path").unwrap();
+    let tag = de.engine.register_tag("red");
+    let path = |index: usize| Value::Text(format!("/usr/lib{}/file{index}", index % 3));
+    let content = |index: usize| vec![index as u8; index * 50];
+    let objects: Vec<ObjectId> = (0..20)
+        .map(|index| {
+            let oid = de.create_object(SYNC).unwrap();
+            de.add_tag(oid, tag, SYNC).unwrap();
+            de.set_attr(oid, path_key, path(index), SYNC).unwrap();
+            de.write_blob(oid, &content(index), SYNC).unwrap();
+            oid
+        })
+        .collect();
+    de.close().unwrap();
+
+    let de = open_on_memory(&device);
+    for (index, &oid) in objects.iter().enumerate() {
+        assert!(de.engine.terms.has(tag, oid));
+        assert!(de.engine.terms.values_for(path_key, &path(index)).contains(oid.to_u64()));
+        assert_eq!(de.read_blob(oid).unwrap().unwrap(), content(index));
+    }
+    // Nothing on the disk but the superblock copies, the journal and allocated buckets.
+    let bucket_count = (device.capacity() >> 20) as u32;
+    let mut bucket = vec![0u8; 1 << 20];
+    for bucket_no in (1..bucket_count - 1).filter(|bucket_no| !de.superblock.journal_buckets().contains(bucket_no)) {
+        device.read_at(u64::from(bucket_no) << 20, &mut bucket).unwrap();
+        let allocated = primary_alloc(&de).get(bucket_no).is_some();
+        assert!(allocated || bucket.iter().all(|&byte| byte == 0), "bucket {bucket_no} is written but in no table");
+    }
+}
+
+#[test]
+fn a_checkpoint_names_each_written_tree_at_a_live_node_bucket_after_the_journal() {
     use mimisbrunnr_storage::{BtreeKind, BucketKind};
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
@@ -3312,8 +3349,8 @@ fn a_checkpoint_names_each_written_tree_at_a_live_node_bucket_past_the_legacy_bl
     de.add_tag(oid, tag, SYNC).unwrap();
     de.checkpoint().unwrap();
     let root = de.committed_root().clone();
-    // Superblocks, four journal buckets and the blob's five precede the first region.
-    assert_eq!(primary_alloc(&de).iter().map(|(bucket, _)| *bucket).min(), Some(10));
+    // Superblocks and four journal buckets precede the first region.
+    assert_eq!(primary_alloc(&de).iter().map(|(bucket, _)| *bucket).min(), Some(5));
     for (name, slot) in [
         ("term_dictionary", root.first_copy(BtreeKind::TermDictionary)),
         ("term_table", root.first_copy(BtreeKind::TermTable)),
