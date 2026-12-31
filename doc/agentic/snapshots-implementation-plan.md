@@ -2,8 +2,6 @@
 
 Design: [snapshots-design.md](snapshots-design.md) · Decisions: [snapshots-decisions.md](snapshots-decisions.md) · Order: [operations-plan.md](operations-plan.md)
 
-Prerequisite for the whole scope: [BLOB2](blob-implementation-plan.md).
-
 - [ ] **SNAPSHOT1 — Snapshot tree.** `SnapshotNode`, ancestor bitmap and skiplist, labels as the value tail (SNAPSHOTS-DESIGN§1.1); ids from the `Snapshot` id counter (ENGINE-DESIGN§1.2). Acceptance: removing the newest snapshot and reopening gives the next one a larger id; a tag created on a branch the head is switched away from, followed by deleting the branch's snapshots and reopening, does not have its `TagId` reused; a labelled snapshot's label round-trips; ancestry checks agree with a parent walk for 1 000 random pairs.
 - [ ] **SNAPSHOT2 — Snapshot-aware key positions.** Thread the snapshot id through every snapshot-aware tree (SNAPSHOTS-DESIGN§1.2).
 - [ ] **SNAPSHOT3 — Record versions and history sidecar.** `ObjectRecord.snapshot`; push-down of a frozen-visible version into `ObjectHistory` on the first write after a snapshot; reads at a snapshot by the SNAPSHOTS-DESIGN§1.2 rule; a version keeps the extents and lists its locator names allocated until it goes. Acceptance: write, snapshot, write twice: one `ObjectHistory` entry; the snapshot reads the first version and the head the third; a head read touches no sidecar block (counted).

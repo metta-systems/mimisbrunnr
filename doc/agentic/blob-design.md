@@ -1,6 +1,6 @@
 # Blob storage and content paths — design
 
-Scope: blob writes and reads in `crates/engine`, `crates/transform` (hashing, compression, sector padding, pipeline), chunk cutting and deduplication, `mimir project export`.
+Scope: blob writes and reads in `crates/engine`, `crates/transform` (hashing, compression, sector padding, pipeline), chunk cutting and deduplication.
 Governing spec: SPECIFICATION-DESIGN§9 (pipeline ordering, compression, chunk boundaries), JOURNAL-DESIGN§1.3.1 (chunk write sequence), METADATA-DESIGN§1.2–1.3 (content locator, content map), INDEX-DESIGN§4.3 (chunk index and chunk boundaries).
 
 Plan: [blob-implementation-plan.md](blob-implementation-plan.md) · Open decisions: [blob-decisions.md](blob-decisions.md) · Completed: [blob-completed.md](blob-completed.md) · Order: [operations-plan.md](operations-plan.md)

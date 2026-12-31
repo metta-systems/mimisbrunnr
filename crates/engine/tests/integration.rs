@@ -2444,6 +2444,67 @@ fn a_write_puts_its_extent_in_a_data_bucket_and_replay_and_reopen_find_it_there(
 }
 
 #[test]
+fn content_reads_back_after_a_crash_or_a_checkpoint_and_corruption_or_reuse_is_an_error() {
+    use mimisbrunnr_storage::StorageError;
+    let (setup, device) = small_memory_pool();
+    let mut de = create_on_memory(setup, &device);
+    // Each side of the record's 40 bytes, a sector and a bucket; empty and never written.
+    let contents: Vec<Vec<u8>> =
+        [0usize, 40, 41, 4096, 4097, 1 << 20].iter().map(|&length| (0..length).map(|at| (at * 7 + length) as u8).collect()).collect();
+    let objects: Vec<ObjectId> = contents.iter().map(|_| de.create_object(SYNC).unwrap()).collect();
+    let unwritten = de.create_object(SYNC).unwrap();
+    for (&oid, content) in objects.iter().zip(&contents) {
+        de.write_blob(oid, content, SYNC).unwrap();
+    }
+    let read_all = |de: &DiskEngine| objects.iter().map(|&oid| de.read_blob(oid).unwrap().unwrap()).collect::<Vec<_>>();
+    for context in ["written", "replayed", "checkpointed"] {
+        assert_eq!(read_all(&de), contents, "{context}");
+        assert_eq!(de.read_blob(unwritten).unwrap(), None, "{context}");
+        if context == "replayed" {
+            de.checkpoint().unwrap();
+        }
+        drop(de);
+        de = open_on_memory(&device);
+    }
+
+    let sector = objects[3];
+    let replica = de.engine.record(sector).unwrap().extent().unwrap().replicas[0];
+    let offset = (u64::from(replica.bucket_no) << 20) + u64::from(replica.sector_offset) * 4096;
+    device.write_at(offset + 100, &[0xff]).unwrap();
+    assert!(matches!(de.read_blob(sector), Err(EngineError::Transform(mimisbrunnr_transform::TransformError::HashMismatch))));
+
+    let table = de.engine.bucket_alloc.get_mut(&replica.disk_id).unwrap();
+    let mut reused = *table.get(replica.bucket_no).unwrap();
+    reused.generation += 1;
+    table.insert(replica.bucket_no, reused);
+    assert!(matches!(de.read_blob(sector), Err(EngineError::Storage(StorageError::StaleBlockRef { expected: 1, actual: 2 }))));
+}
+
+#[test]
+fn a_rewrite_killed_at_any_write_leaves_the_old_content_or_the_new_whole() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut finished = false;
+    let mut kept_old = 0;
+    for writes_before_kill in 0.. {
+        let (mut de, device, memory, objects) = killable_pool();
+        let (old, new) = (vec![1u8; 5000], vec![2u8; 9000]);
+        de.write_blob(objects[0], &old, SYNC).unwrap();
+        device.writes_left.store(writes_before_kill, SeqCst);
+        if de.write_blob(objects[0], &new, SYNC).is_ok() && de.checkpoint().is_ok() {
+            finished = true;
+        }
+        drop(de);
+        let content = open_on_memory(&memory).read_blob(objects[0]).unwrap().unwrap();
+        assert!(content == new || (content == old && !finished), "{writes_before_kill}");
+        kept_old += usize::from(content == old);
+        if finished {
+            break;
+        }
+    }
+    assert!(kept_old > 0, "killed before the entry");
+}
+
+#[test]
 fn a_rewritten_extents_bucket_is_reused_only_after_a_checkpoint() {
     let (setup, device) = small_memory_pool();
     let mut de = create_on_memory(setup, &device);

@@ -455,11 +455,10 @@ pub fn cmd_mount(
         MountRoot::Full
     };
 
-    // `DiskEngine` keeps blobs in an in-memory HashMap keyed by
-    // `oid_local`. Wrap that lookup in a closure the FUSE adapter can call.
+    // Content that cannot be read is logged and refused like content never written.
     let content: ContentProvider<'static> =
         Box::new(move |oid: mimisbrunnr_types::ObjectId| {
-            leaked.read_blob(oid).ok().flatten()
+            leaked.read_blob(oid).inspect_err(|error| log::error!("reading {oid}: {error}")).ok().flatten()
         });
     let fs: MimisbrunnrFs<'static> = MimisbrunnrFs::new_with_root(tag_vfs, content, mount_root);
 

@@ -21,8 +21,8 @@
 //! new regions after allocating every other region it writes. TODO(ALLOCATION5): each disk's
 //! freespace LRU, rooted in `DiskDescriptor.freespace_root`.
 //!
-//! The legacy blob now carries only the transient `blobs: HashMap<u64, Vec<u8>>`
-//! reads are served from; the content itself is in data buckets (BLOB2, BLOB6).
+//! The legacy blob now carries only the transient `blobs: HashMap<u64, Vec<u8>>`, which
+//! nothing reads: content is in data buckets (BLOB6).
 //!
 //! Pools formatted before the region layout above (when every index
 //! lived in the CBOR blob) are **not** supported; recreate them.
@@ -32,7 +32,7 @@ use std::{collections::HashMap, sync::Arc};
 use ciborium::{de::from_reader, ser::into_writer};
 use log::{trace, warn};
 use mimisbrunnr_index::{ChunkIndex, ForwardIndex, SequenceIndex, TermIndex};
-use mimisbrunnr_meta::{BackpointerTable, ObjectTable};
+use mimisbrunnr_meta::{BackpointerTable, ContentKind, ObjectRecord, ObjectTable, ReplicaRef};
 
 /// The primary disk's addressing: its id and `Superblock.bucket_size_log2`,
 /// which turn byte offsets into bucket-relative [`BlockRef`]s and back (ENGINE-DESIGN§1.3).
@@ -217,10 +217,10 @@ use mimisbrunnr_storage::{
 };
 use std::collections::BTreeMap;
 use mimisbrunnr_types::{
-    ChangeInterest, DiskId, ObjectId, Query, SubscriptionId, TagId, Value,
+    ChangeInterest, CompressionAlgo, DiskId, ObjectId, Query, SubscriptionId, TagId, Value,
 };
 use mimisbrunnr_journal::{BucketAlloc, Checkpoint, Durability, OntologyDelete, OntologyPut, ReplicaSet, Wal, WalEntry, WalOp, WalOpKind};
-use mimisbrunnr_transform::TransformResult;
+use mimisbrunnr_transform::{TransformPipeline, TransformResult};
 use mimisbrunnr_watch::{Retention, SubscriptionEngine};
 use serde::{Deserialize, Serialize};
 
@@ -264,7 +264,7 @@ pub struct EngineStatus {
 pub struct DiskEngine {
     pub engine: Engine,
     /// In-memory blob store keyed by `oid_local` (the bottom 48 bits of the
-    /// `ObjectId`), which reads are served from until they follow the locator (BLOB2, BLOB6).
+    /// `ObjectId`), which nothing reads (BLOB6).
     pub blobs: HashMap<u64, Vec<u8>>,
     pub pool: PoolManager,
     /// The primary disk read through the block cache (ENGINE-DESIGN§2.1).
@@ -1202,12 +1202,12 @@ impl DiskEngine {
         if !self.engine.object_table.contains(oid.to_u64())? {
             return Err(EngineError::ObjectNotFound(oid));
         }
-        let content = self.engine.transform.apply(plaintext)?;
-        if content.stored_size != content.original_size {
+        if self.engine.transform.compression != CompressionAlgo::None {
             return Err(EngineError::NotImplemented(
-                "content stored in another size than its own — TODO(SPEC7): `WriteBlob` carries no stored length",
+                "compressed content — TODO(SPEC7): `WriteBlob` carries no stored length",
             ));
         }
+        let content = self.engine.transform.apply(plaintext)?;
         let (replicas, extent_sum) = self.place_extent(&content.data)?;
         let (content_hash, size) = (content.content_hash, content.original_size);
         let written_at = self.engine.clock.latest();
@@ -1262,20 +1262,51 @@ impl DiskEngine {
         Ok((replicas, checksum64(&sectors)))
     }
 
-    /// Read previously-written blob bytes for `oid`. Returns
-    /// `Ok(Some(bytes))` if a blob is present, `Ok(None)` if `oid` has
-    /// never been written. The bytes returned are the **post-transform**
-    /// payload (whatever `write_blob` stored).
-    ///
-    /// `Inline` content is read from the record.
-    /// TODO(BLOB2): read what the record's locator names and run the inverse
-    /// transform pipeline.
+    /// Read `oid`'s content, `None` when it was never written: `Inline` content from the
+    /// record, an extent from the first replica that reads, inverts the transform and matches
+    /// the record's content hash; with none, the last one's error.
     pub fn read_blob(&self, oid: ObjectId) -> Result<Option<Vec<u8>>, EngineError> {
-        let record = self.engine.object_table.get(oid.to_u64())?;
-        if let Some(content) = record.as_ref().and_then(|record| record.inline_content()) {
-            return Ok(Some(content.to_vec()));
+        let Some(record) = self.engine.object_table.get(oid.to_u64())? else { return Ok(None) };
+        match record.content_kind()? {
+            ContentKind::None => Ok(None),
+            ContentKind::Inline => Ok(record.inline_content().map(<[u8]>::to_vec)),
+            ContentKind::Extent => self.read_extent(&record).map(Some),
+            ContentKind::Chunks => Err(EngineError::NotImplemented("reading chunked content — TODO(METADATA8)")),
+            ContentKind::Packed => Err(EngineError::NotImplemented("reading packed content — TODO(BLOB8)")),
+            ContentKind::Remote => Err(EngineError::NotImplemented("reading remote content — TODO(CLUSTER10)")),
         }
-        Ok(self.blobs.get(&oid.local_seq()).cloned())
+    }
+
+    fn read_extent(&self, record: &ObjectRecord) -> Result<Vec<u8>, EngineError> {
+        // Extents are stored as they are. TODO(SPEC7), TODO(ENCRYPTION5): inverted as the
+        // record's `compression` and `encryption` say.
+        let invert = |stored: &[u8]| Ok(TransformPipeline::passthrough().invert(stored, Some(record.content_hash))?);
+        if record.stored_length == 0 {
+            return invert(&[]);
+        }
+        let extent = record.extent().unwrap_or_default();
+        let mut outcome = Err(EngineError::NotImplemented("an extent record without a replica"));
+        for (replica, generation) in extent.replicas.iter().zip(extent.generations).take(usize::from(record.replica_count)) {
+            outcome = self.read_replica(replica, generation, record.stored_length).and_then(|stored| invert(&stored));
+            if outcome.is_ok() {
+                break;
+            }
+        }
+        outcome
+    }
+
+    /// The first `length` bytes of the extent at `replica`, whose bucket must still have
+    /// `generation_tag` as the low half of its generation (METADATA-DESIGN§2.1).
+    fn read_replica(&self, replica: &ReplicaRef, generation_tag: u16, length: u64) -> Result<Vec<u8>, EngineError> {
+        let &ReplicaRef { disk_id, sector_offset, bucket_no } = replica;
+        let resident = self.engine.bucket_alloc.get(&disk_id).and_then(|table| table.generation(bucket_no)).unwrap_or(0);
+        if resident as u16 != generation_tag || resident == 0 {
+            return Err(StorageError::StaleBlockRef { expected: u32::from(generation_tag), actual: resident }.into());
+        }
+        let offset = primary_addressing(&self.superblock).block_offset(&BlockRef::new(disk_id, bucket_no, sector_offset, resident))?;
+        let mut stored = vec![0; length as usize];
+        self.primary_device.read_at(offset, &mut stored)?;
+        Ok(stored)
     }
 
     /// Subscribe through the in-memory engine; no WAL entry: the next checkpoint persists it.
