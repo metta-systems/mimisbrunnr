@@ -1,6 +1,6 @@
 # Allocation — design
 
-Scope: `crates/storage/src/allocator.rs`, `alloc.rs`, `freespace.rs`, `alloc_bitmap.rs`; format-time seeding in `crates/pool`.
+Scope: `crates/storage/src/allocator.rs`, `alloc.rs`, `freespace.rs`; format-time seeding in `crates/pool`.
 Governing spec: ALLOCATION-DESIGN§1 (ALLOCATION-DESIGN§1.1 buckets, ALLOCATION-DESIGN§1.2 `BucketAllocEntry`, ALLOCATION-DESIGN§1.3 generation-checked pointers, ALLOCATION-DESIGN§1.4 freespace LRU, ALLOCATION-DESIGN§1.5 write points, ALLOCATION-DESIGN§1.6 copy GC, ALLOCATION-DESIGN§1.7 discard), BTREE-DESIGN§1.5 bucket packing.
 
 Plan: [allocation-implementation-plan.md](allocation-implementation-plan.md) · Open decisions: [allocation-decisions.md](allocation-decisions.md) · Completed: [allocation-completed.md](allocation-completed.md) · Order: [operations-plan.md](operations-plan.md)

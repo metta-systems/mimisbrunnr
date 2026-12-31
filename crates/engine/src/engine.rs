@@ -17,7 +17,7 @@ use mimisbrunnr_ontology::{
     ScrubPolicy, Term, ValueRule,
 };
 use mimisbrunnr_query::QueryExecutor;
-use mimisbrunnr_storage::{BtreeKind, BucketAllocEntry, BucketAllocTable, BucketKind, FreespaceLru, JournalPin, TreeRegions};
+use mimisbrunnr_storage::{BtreeKind, BucketAllocEntry, BucketAllocTable, BucketKind, JournalPin, TreeRegions};
 use mimisbrunnr_transform::{TransformPipeline, TransformResult};
 use mimisbrunnr_types::{
     Assertion, ChangeInterest, ChunkParams, ChunkingAlgo, DiskId, NodeId, ObjectId, ObjectState, Query, RecordField, SubscriptionId, SystemLabel, TagId,
@@ -130,15 +130,9 @@ pub struct Engine {
     /// allocated on has none. Checkpoints allocate the named trees' regions from the primary
     /// disk's; copy GC in RECONCILE3.
     pub bucket_alloc: BTreeMap<DiskId, BucketAllocTable>,
-    /// Freespace LRU — ALLOCATION-DESIGN§1.4. Pool-scoped; the per-disk
-    /// split is ALLOCATION5. The engine doesn't drive LRU mutations today
-    /// (ALLOCATION5), but having the field lets the empty table
-    /// round-trip through commit / load against its dedicated B+ tree
-    /// region.
-    /// TODO(ALLOCATION5): live allocator integration —
-    /// "scan band 0" foreground fast path, lazy reband on 8-sector
-    /// boundary, copygc producer.
-    pub freespace_lru: FreespaceLru,
+    // TODO(ALLOCATION5): each disk's freespace LRU (ALLOCATION-DESIGN§1.4) and its live
+    // allocator integration — "scan band 0" foreground fast path, lazy reband on 8-sector
+    // boundary, copygc producer.
     pub forward_index: ForwardIndex,
     /// Term dictionary, term table and postings (INDEX-DESIGN§3–§4).
     pub terms: TermIndex,
@@ -199,7 +193,6 @@ impl Engine {
             object_table: ObjectTable::new(),
             backpointer_table: BackpointerTable::new(),
             bucket_alloc: BTreeMap::new(),
-            freespace_lru: FreespaceLru::new(),
             forward_index: ForwardIndex::new(),
             terms: TermIndex::new(),
             sequences: SequenceIndex::new(),

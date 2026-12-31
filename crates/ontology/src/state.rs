@@ -2362,7 +2362,7 @@ mod tests {
         };
         let (older, newer) = (record("old"), record("new"));
         let key = |snapshot| OntologyKey { record_kind: RECORD_KIND_TAG, a: 1, b: 0, snapshot };
-        let mut region = Region::create_in_place(&dev, 0, region_params(), &[]).unwrap();
+        let mut region = Region::create(&dev, 0, region_params(), &[]).unwrap();
         region
             .append_entries(&dev, 0, &[(key(0), RunEntry::Value(&older)), (key(3), RunEntry::Value(&newer))])
             .unwrap();
@@ -2379,7 +2379,7 @@ mod tests {
             kind: BtreeKind::Subscriptions,
             ..region_params()
         };
-        let mut region = Region::create_in_place(&dev, 0, params, &[]).unwrap();
+        let mut region = Region::create(&dev, 0, params, &[]).unwrap();
         region
             .append_entries(&dev, 0, &[(0u32, RunEntry::Value(b"not an ontology"))])
             .unwrap();

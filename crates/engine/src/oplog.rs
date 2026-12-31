@@ -50,7 +50,7 @@ pub enum OpKind {
     /// Respace a collection's positions.
     RenumberSequence { term_id: u64 },
     /// Non-chunked blob write — content metadata only; the blob bytes go to
-    /// the blob zone.
+    /// data buckets.
     WriteBlob {
         oid: ObjectId,
         content_hash: [u8; 32],

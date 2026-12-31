@@ -2251,7 +2251,6 @@ fn fresh_pool_open_before_first_commit_sees_empty_r1b3_tables() {
     // Create's own checkpoint allocated the trees' buckets, its alloc table's among them.
     assert!(primary_alloc(&de).iter().all(|(_, entry)| entry.kind().unwrap() == mimisbrunnr_storage::BucketKind::Node));
     assert_alloc_tables_hold_every_committed_region(&de, "a fresh pool");
-    assert_eq!(de.engine.freespace_lru.len(), 0);
 }
 
 #[test]
@@ -2511,9 +2510,8 @@ fn r1b4_bucket_alloc_table_persists_across_commit_drop_open() {
     let (cfg, cfg_path) = small_pool(&tmp);
     let mut de = DiskEngine::create(cfg).unwrap();
 
-    // Engine doesn't drive bucket allocation yet (ALLOCATION1);
-    // inject directly so we can prove the round-trip works.
-    let entries: Vec<(u32, BucketAllocEntry)> = (0u32..16)
+    // Injected directly, below the first bucket trees are placed in, to prove the round-trip.
+    let entries: Vec<(u32, BucketAllocEntry)> = (0u32..10)
         .map(|i| {
             let flags = if i % 4 == 0 { BUCKET_FLAG_NEEDS_DISCARD } else { 0 };
             (i, BucketAllocEntry::new(i + 1, BucketKind::Data, flags, i & 0xff))
@@ -2527,7 +2525,7 @@ fn r1b4_bucket_alloc_table_persists_across_commit_drop_open() {
     de.checkpoint().unwrap();
     // The injected entries and the buckets the checkpoint allocated for the trees.
     let pre_len = primary_alloc(&de).len();
-    assert!(pre_len > 17);
+    assert!(pre_len > 11);
     drop(de);
 
     let de2 = DiskEngine::open(&cfg_path).unwrap();
@@ -2671,6 +2669,67 @@ fn split_trees_survive_a_crash_between_compaction_and_checkpoint_and_free_what_t
     let de = open_on_memory(&device);
     assert_many_texts(&de, key, "m");
     assert_many_texts(&de, key, "a");
+}
+
+#[test]
+fn forty_overflowing_forward_entries_survive_a_checkpoint_and_reopen() {
+    let (setup, device) = small_memory_pool();
+    let mut de = create_on_memory(setup, &device);
+    let objects: Vec<ObjectId> = (0..40).map(|_| de.create_object(SYNC).unwrap()).collect();
+    for oid in &objects {
+        // Ids this far apart take eight bytes each: over 4 KiB of them.
+        for term in 0..600u64 {
+            de.engine.forward_index.add_term(*oid, (1 << 40) + (term << 33), 1).unwrap();
+        }
+    }
+    de.checkpoint().unwrap();
+    assert_eq!(unreached_live_bytes(&de), 40 * 256 * 1024, "one live chain region each");
+    let entries = |de: &DiskEngine| -> Vec<_> {
+        objects.iter().map(|oid| de.engine.forward_index.entry(*oid).unwrap().unwrap().into_owned()).collect()
+    };
+    let live = entries(&de);
+    drop(de);
+    assert_eq!(entries(&open_on_memory(&device)), live);
+}
+
+#[test]
+fn an_overflow_chain_flushed_before_a_crash_is_replayed_and_freed_once_replaced() {
+    use mimisbrunnr_engine::IndexNode;
+    let buffered = Durability::Buffered { max_delay: std::time::Duration::from_secs(60) };
+    let (setup, device) = small_memory_pool();
+    let mut de = create_on_memory(setup, &device);
+    let number = de.engine.register_tag("number");
+    let oid = de.create_object(SYNC).unwrap();
+    de.set_attr(oid, number, Value::Int(-1), SYNC).unwrap();
+    de.checkpoint().unwrap();
+    let checkpoint_lsn = de.wal.last_checkpoint_lsn();
+    // Two bytes a term: just over 4 KiB of them.
+    for value in 0..2060 {
+        de.set_attr(oid, number, Value::Int(value), buffered).unwrap();
+    }
+    de.flush_node(IndexNode::Forward).unwrap();
+    assert_eq!(de.wal.last_checkpoint_lsn(), checkpoint_lsn, "a new chain needs no checkpoint");
+    assert_eq!(de.engine.forward_index.new_chain_regions().count(), 1);
+    // Not `modified_ns`: replay gives a buffered batch its first entry's. TODO(JOURNAL16)
+    let entry = |de: &DiskEngine| de.engine.forward_index.entry(oid).unwrap().unwrap().terms.clone();
+    let live = entry(&de);
+    drop(de);
+
+    let mut de = open_on_memory(&device);
+    assert_eq!(entry(&de), live, "replayed");
+    // What the first checkpoint freed after writing its table leaked in the crash.
+    // TODO(ALLOCATION10)
+    let leaked = unreached_live_bytes(&de);
+    de.checkpoint().unwrap();
+    assert_eq!(unreached_live_bytes(&de), leaked + 256 * 1024, "the chain counts as live");
+    de.set_attr(oid, number, Value::Int(2060), SYNC).unwrap();
+    de.checkpoint().unwrap();
+    assert_eq!(unreached_live_bytes(&de), leaked + 256 * 1024, "the replaced chain does not");
+    for value in 0..20 {
+        de.remove_attr(oid, number, &Value::Int(value), buffered).unwrap();
+    }
+    de.checkpoint().unwrap();
+    assert_eq!(unreached_live_bytes(&de), leaked, "an inline entry has none");
 }
 
 #[test]
@@ -2839,7 +2898,7 @@ fn a_legacy_blob_past_its_room_fails_the_checkpoint_and_the_pool_reopens() {
         de.add_tag(oid, tag, SYNC).unwrap();
     }
     de.checkpoint().unwrap();
-    // Five MiB lie between the blob and the forward-overflow area.
+    // Five MiB lie between the blob's start and the first region.
     let large = mimisbrunnr_engine::OpKind::SetAttr { oid: ObjectId::from_parts(1, 1), key: tag, value: Value::Text("x".repeat(5 << 20)) };
     de.engine.oplog.record(large, 0, mimisbrunnr_types::HybridTimestamp::zero());
     assert!(matches!(de.checkpoint(), Err(EngineError::NotImplemented(_))));
@@ -2936,52 +2995,6 @@ fn in_a_two_disk_pool_each_disk_s_alloc_table_holds_only_its_own_buckets() {
 }
 
 #[test]
-fn r1b4_freespace_lru_persists_across_commit_drop_open() {
-    let tmp = TempDir::new().unwrap();
-    let (cfg, cfg_path) = small_pool(&tmp);
-    let mut de = DiskEngine::create(cfg).unwrap();
-
-    // Inject entries spread across bands 0 (allocator fast path), 100
-    // (mid-fragmented), and 255 (saturated).
-    for bucket in 0u32..10 {
-        de.engine.freespace_lru.insert(0, 0, bucket);
-    }
-    for bucket in 100u32..105 {
-        de.engine.freespace_lru.insert(100, 0, bucket);
-    }
-    for bucket in 200u32..203 {
-        de.engine.freespace_lru.insert(255, 0, bucket);
-    }
-    // Cross-disk entry — proves the disk_id field round-trips through
-    // the wire even though the in-memory mirror is pool-scoped.
-    de.engine.freespace_lru.insert(50, 7, 42);
-    let pre_len = de.engine.freespace_lru.len();
-    assert_eq!(pre_len, 19);
-
-    de.checkpoint().unwrap();
-    drop(de);
-
-    let de2 = DiskEngine::open(&cfg_path).unwrap();
-    assert_eq!(de2.engine.freespace_lru.len(), pre_len);
-    for bucket in 0u32..10 {
-        assert!(de2.engine.freespace_lru.contains(0, 0, bucket));
-    }
-    for bucket in 100u32..105 {
-        assert!(de2.engine.freespace_lru.contains(100, 0, bucket));
-    }
-    for bucket in 200u32..203 {
-        assert!(de2.engine.freespace_lru.contains(255, 0, bucket));
-    }
-    assert!(de2.engine.freespace_lru.contains(50, 7, 42));
-
-    // Banded scan still works after round-trip — allocator fast path.
-    let band0_count = de2.engine.freespace_lru.iter_band(0).count();
-    assert_eq!(band0_count, 10);
-    let band255_count = de2.engine.freespace_lru.iter_band(255).count();
-    assert_eq!(band255_count, 3);
-}
-
-#[test]
 fn a_module_declaring_an_ad_hoc_name_keeps_the_local_tag_and_its_values_and_makes_the_bare_name_ambiguous() {
     // `collections` declares `year` too (ONTOLOGY-DESIGN "Names"): both tags stay, each under
     // its qualified name, and the bare name becomes an ambiguity error naming both.
@@ -3059,11 +3072,7 @@ fn all_twelve_migrated_structures_round_trip_together() {
     de.engine.backpointer_table.insert(bk, bv);
 
     // BucketAllocTable.
-    de.engine.bucket_alloc.get_mut(&0).unwrap().insert(13, BucketAllocEntry::new(13, BucketKind::Data, 0, 1));
-
-    // FreespaceLru.
-    de.engine.freespace_lru.insert(0, 0, 13);
-    de.engine.freespace_lru.insert(255, 0, 99);
+    de.engine.bucket_alloc.get_mut(&0).unwrap().insert(9, BucketAllocEntry::new(13, BucketKind::Data, 0, 1));
 
     // Subscriptions.
     let _sub = de
@@ -3114,19 +3123,16 @@ fn all_twelve_migrated_structures_round_trip_together() {
     assert_eq!(bm.len(), 1);
     assert_eq!(de2.engine.backpointer_table.len(), 1);
     assert!(de2.engine.backpointer_table.get(&bk).is_some());
-    // Bucket alloc + freespace LRU.
-    let ba = primary_alloc(&de2).get(13).unwrap();
+    // Bucket alloc.
+    let ba = primary_alloc(&de2).get(9).unwrap();
     assert_eq!(ba.generation, 13);
-    assert_eq!(de2.engine.freespace_lru.len(), 2);
-    assert!(de2.engine.freespace_lru.contains(0, 0, 13));
-    assert!(de2.engine.freespace_lru.contains(255, 0, 99));
     assert_eq!(de2.engine.subscriptions.subscriptions.len(), 1);
 }
 
 // ----- the root list names each tree at its region -----
 
 #[test]
-fn a_checkpoint_names_each_written_tree_at_a_live_node_bucket_past_the_fixed_areas() {
+fn a_checkpoint_names_each_written_tree_at_a_live_node_bucket_past_the_legacy_blob() {
     use mimisbrunnr_storage::{BtreeKind, BucketKind};
     let tmp = TempDir::new().unwrap();
     let (cfg, cfg_path) = small_pool(&tmp);
@@ -3139,7 +3145,8 @@ fn a_checkpoint_names_each_written_tree_at_a_live_node_bucket_past_the_fixed_are
     de.add_tag(oid, tag, SYNC).unwrap();
     de.checkpoint().unwrap();
     let root = de.committed_root().clone();
-    let fixed_areas_end = mimisbrunnr_pool::INDEX_AREA_OFFSET + 16 * 1024 * 1024;
+    // Superblocks, four journal buckets and the blob's five precede the first region.
+    assert_eq!(primary_alloc(&de).iter().map(|(bucket, _)| *bucket).min(), Some(10));
     for (name, slot) in [
         ("term_dictionary", root.first_copy(BtreeKind::TermDictionary)),
         ("term_table", root.first_copy(BtreeKind::TermTable)),
@@ -3149,7 +3156,6 @@ fn a_checkpoint_names_each_written_tree_at_a_live_node_bucket_past_the_fixed_are
         ("ontology", root.first_copy(BtreeKind::Ontology)),
     ] {
         assert!(!slot.is_null(), "{name} has a region");
-        assert!(slot.byte_offset(de.superblock.bucket_size_log2) >= fixed_areas_end, "{name} past the fixed areas");
         let entry = primary_alloc(&de).get(slot.bucket_no).expect("its bucket is in the table");
         assert_eq!(entry.kind().unwrap(), BucketKind::Node, "{name}");
         assert_eq!(entry.generation, slot.generation, "{name}");

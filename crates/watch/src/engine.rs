@@ -1391,7 +1391,7 @@ mod tests {
             kind: BtreeKind::Ontology,
             ..region_params()
         };
-        let mut region = Region::create_in_place(&dev, 0, params, &[]).unwrap();
+        let mut region = Region::create(&dev, 0, params, &[]).unwrap();
         region
             .append_entries(&dev, 0, &[(0u32, RunEntry::Value(b"not a subscription"))])
             .unwrap();

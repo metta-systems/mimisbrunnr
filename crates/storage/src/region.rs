@@ -862,28 +862,6 @@ impl Region {
         })
     }
 
-    /// Rewrite the region at `offset` in place: zero all of it, then
-    /// [`Self::create`].
-    ///
-    /// shortcut: a region is written once and replaced by a fresh one
-    /// (BTREE-DESIGN§1.1); the fixed areas and the freespace LRU rewrite in place until
-    /// ENGINE4 places them in allocated regions (TODO(ENGINE4)). Rewritten in
-    /// place with the same `node_seq` and `created_lsn`, block 0 — and so the
-    /// region tag — would repeat; zeroing first keeps runs of the previous
-    /// contents from being read as this region's.
-    pub fn create_in_place<D: BlockDevice>(
-        device: &D,
-        offset: u64,
-        params: RegionParams,
-        kind_header: &[u8],
-    ) -> Result<Self, StorageError> {
-        if !(12..=19).contains(&params.region_size_log2) {
-            return Err(StorageError::RegionCorrupt("region size out of range"));
-        }
-        device.write_at(offset, &vec![0u8; 1 << params.region_size_log2])?;
-        Self::create(device, offset, params, kind_header)
-    }
-
     /// Load the region at `offset`, which must belong to `kind`: block 0 and
     /// each run's index block. Loading stops at the first block that is not
     /// the next valid run, and the newest run is dropped if any of its data

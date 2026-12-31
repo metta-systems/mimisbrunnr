@@ -23,8 +23,8 @@ pub enum CompressionAlgo {
 /// Five fundamentally different cryptographic regimes; each is the right
 /// answer for a specific component:
 ///
-/// - `Hctr2` — wide-block, length-preserving; blob zone.
-/// - `Xts` — narrow-block, length-preserving; metadata + index zones.
+/// - `Hctr2` — wide-block, length-preserving; blob data.
+/// - `Xts` — narrow-block, length-preserving; metadata and index nodes.
 /// - `AesGcm` — authenticated, append-only; WAL.
 /// - `ChaCha20Poly1305` — authenticated; sync / network messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

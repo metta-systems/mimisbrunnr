@@ -38,7 +38,7 @@ Independent of each other unless an order is given.
 
 ### 4. Copy-on-write allocation
 
-1. [ENGINE4](engine-implementation-plan.md) — retire zones and fixed areas.
+1. [JOURNAL16](journal-implementation-plan.md) — each entry's own time in a batched set; [INDEX21](index-implementation-plan.md) — generation check on overflow chains.
 2. [SUBSCRIPTION1](subscriptions-implementation-plan.md) — membership containers.
 3. [ALLOCATION5](allocation-implementation-plan.md) — per-disk freespace LRU; then [ALLOCATION2](allocation-implementation-plan.md) — freelist seeding at format time, and [ENGINE15](engine-implementation-plan.md) — replicated nodes.
 4. [METADATA4](metadata-implementation-plan.md) — metadata wire-form cleanup.
@@ -75,7 +75,7 @@ These touch disjoint code and can run whenever their prerequisites hold:
 - **Journal flags:** [JOURNAL5](journal-implementation-plan.md), [JOURNAL6](journal-implementation-plan.md).
 - **Query and SQL:** [QUERY14](query-implementation-plan.md), then [QUERY16](query-implementation-plan.md) — the per-object evaluator, before SUBSCRIPTION3 and POOL4; [QUERY3](query-implementation-plan.md)–[QUERY10](query-implementation-plan.md) (QUERY6 and QUERY9 after QUERY7; QUERY10 after QUERY-D2); [QUERY17](query-implementation-plan.md) — predicate properties in `Related` and traversal, after INDEX20.
 - **Subscriptions:** [SUBSCRIPTION3](subscriptions-implementation-plan.md) (after QUERY14), then [SUBSCRIPTION8](subscriptions-implementation-plan.md) (after SUBSCRIPTION1), then [SUBSCRIPTION4](subscriptions-implementation-plan.md)–[SUBSCRIPTION6](subscriptions-implementation-plan.md), then [SUBSCRIPTION9](subscriptions-implementation-plan.md).
-- **Ontology:** [ONTOLOGY18](ontology-implementation-plan.md) — rework cost measurements, after ENGINE4, [INDEX20](index-implementation-plan.md) — edge annotations; [ONTOLOGY22](ontology-implementation-plan.md) — resumable rule rework, after RECONCILE9; [ONTOLOGY4](ontology-implementation-plan.md) after ONTOLOGY-D2.
+- **Ontology:** [ONTOLOGY18](ontology-implementation-plan.md) — rework cost measurements, [INDEX20](index-implementation-plan.md) — edge annotations; [ONTOLOGY22](ontology-implementation-plan.md) — resumable rule rework, after RECONCILE9; [ONTOLOGY4](ontology-implementation-plan.md) after ONTOLOGY-D2.
 - **Pool:** [POOL4](pool-implementation-plan.md); [POOL10](pool-implementation-plan.md) — disk health; [POOL11](pool-implementation-plan.md) — changing the metadata replica count, after RECONCILE-D1; then [POOL9](pool-implementation-plan.md) — presence rules, after CLUSTER11 (its `Evict` rule also after POOL-D3, METADATA-D7 and CLUSTER-D10).
 - **Access control:** [ACCESS1](access-implementation-plan.md) after ACCESS-D1 and QUERY14, then [ACCESS2](access-implementation-plan.md)–[ACCESS4](access-implementation-plan.md) as their decisions resolve; [ACCESS5](access-implementation-plan.md) after SUBSCRIPTION8.
 - **Unix and FUSE:** [UNIX2](unix-implementation-plan.md)–[UNIX5](unix-implementation-plan.md); [UNIX10](unix-implementation-plan.md) after BLOB1, UNIX-D4 and METADATA-D6.

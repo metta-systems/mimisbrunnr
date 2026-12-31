@@ -83,8 +83,4 @@ pub enum IndexError {
     /// A stored value failed to decode.
     #[error("value: {0}")]
     Value(#[from] mimisbrunnr_types::TypesError),
-
-    /// Forward-overflow region area ran beyond its cap (fixed-offset area until ENGINE4).
-    #[error("forward overflow area exhausted: needed region slot {needed}, cap {cap}")]
-    OverflowAreaExhausted { needed: usize, cap: usize },
 }

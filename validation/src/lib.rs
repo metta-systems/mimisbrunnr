@@ -12,27 +12,13 @@ use std::mem::size_of;
 // the constants stay defined here.
 // =====================================================================
 
-// BlockHeader.flags
-pub const BLOCK_FLAG_ENCRYPTED:    u32 = 1 << 0;
-pub const BLOCK_FLAG_CONTINUATION: u32 = 1 << 1;
-
 // =====================================================================
-// FORMAT-DESIGN§1.3 BlockKind / BtreeKind discriminants — pinned numerically.
+// FORMAT-DESIGN§1.3 BtreeKind discriminants — pinned numerically.
 // Reordering or renumbering is a format break. Mirrors the doc tables
 // verbatim; any divergence between this list and the engine's enum
 // definitions is caught at integration time. Variants are grouped here
 // by functional role for readability — the numeric values are stable.
 // =====================================================================
-
-// BlockKind (BlockHeader.kind, magic = "MIMR"): the legacy 4 KiB blocks, not in the
-// FORMAT-DESIGN§1.3 tables; mirrors crates/storage BlockKind (retired kinds leave gaps).
-// Filesystem identity, on-disk geometry, and pool composition
-pub const BLOCK_KIND_SUPERBLOCK:        u16 = 0;
-pub const BLOCK_KIND_ZONE_MAP:          u16 = 1;
-pub const BLOCK_KIND_POOL_STATE_ROOT:   u16 = 2;
-// Tag-store pages
-pub const BLOCK_KIND_SEQUENCE_PAGE:     u16 = 4;   // INDEX-DESIGN§3.3 OrderedStore page
-pub const BLOCK_KIND_RANKED_PAGE:       u16 = 5;   // INDEX-DESIGN§3.3 RankedStore page
 
 // BtreeKind (Preamble.kind of a "BREG" region), FORMAT-DESIGN§1.3 — contiguous 0–26
 // Object metadata
@@ -189,30 +175,6 @@ const _: () = assert!(node_ptr_size(2) == 32);
 const _: () = assert!(node_ptr_size(MAX_METADATA_REPLICAS) == 64);
 
 // =====================================================================
-// FORMAT-DESIGN§1.3 BlockPreamble — 8 B (legacy BlockHeader)
-// =====================================================================
-#[repr(C)]
-pub struct BlockPreamble {
-    pub magic: [u8; 4],          // "MIMR" (4 KiB block) or "MIMB" (256 KiB region)
-    pub kind: u16,               // BlockKind or BtreeKind, scoped by magic
-    pub format_version: u16,
-}
-const _: () = assert!(size_of::<BlockPreamble>() == 8);
-
-// =====================================================================
-// FORMAT-DESIGN§1.3 BlockHeader — 32 B
-// =====================================================================
-#[repr(C)]
-pub struct BlockHeader {
-    pub pre: BlockPreamble,
-    pub payload_length: u32,
-    pub generation: [u8; 8],     // little-endian u64 at offset 12
-    pub lsn: [u8; 8],            // little-endian u64 at offset 20
-    pub flags: u32,
-}
-const _: () = assert!(size_of::<BlockHeader>() == 32);
-
-// =====================================================================
 // BTREE-DESIGN§1.1–1.2, §1.6 — write-once regions (crates/storage/src/region.rs)
 // =====================================================================
 #[repr(C)]
@@ -323,46 +285,6 @@ pub const RUN_FLAG_ENCRYPTED:      u16 = 1 << 0;
 pub const RUN_BLOCK_FLAG_VALUE:    u16 = 1 << 0;
 pub const RUN_ENTRY_FLAG_WHITEOUT: u8 = 1 << 0;
 pub const RUN_ENTRY_FLAG_LARGE:    u8 = 1 << 1;
-
-// First 8 bytes of a legacy block header are the shared BlockPreamble:
-const _: () = assert!(std::mem::offset_of!(BlockHeader, pre) == 0);
-
-
-// =====================================================================
-// ENGINE-DESIGN§1.1 ZoneExtent — 24 B
-// =====================================================================
-#[repr(C)]
-pub struct ZoneExtent {
-    pub offset: u64,
-    pub length: u64,
-    pub flags: u32,
-    pub _pad: u32,
-}
-const _: () = assert!(size_of::<ZoneExtent>() == 24);
-
-// =====================================================================
-// ENGINE-DESIGN§1.1 ZoneMap (4 KiB block) and ZoneMapEntry (32 B)
-// ZoneMapEntry embeds the full 24 B ZoneExtent so each entry carries
-// `flags` for future per-extent hints.
-// =====================================================================
-#[repr(C)]
-pub struct ZoneMapEntry {
-    pub zone_kind: u8,                  //  [0..1]
-    pub _pad: [u8; 7],                  //  [1..8]   align embedded extent to u64
-    pub extent: ZoneExtent,             //  [8..32]  full 24 B form (offset, length, flags, _pad)
-}
-const _: () = assert!(size_of::<ZoneMapEntry>() == 32);
-
-#[repr(C)]
-pub struct ZoneMap {
-    pub header: BlockHeader,            //   32
-    pub extent_count: u16,              //    2
-    pub _pad: [u8; 6],                  //    6
-    pub extents: [ZoneMapEntry; 126],   // 4032 (126 × 32)
-    pub _pad_tail: [u8; 20],            //   20
-    pub trailing_crc: u32,              //    4
-}
-const _: () = assert!(size_of::<ZoneMap>() == 4096);
 
 // =====================================================================
 // ENGINE-DESIGN§1.2 RootListHead — 80 B, followed by entry_count ×
@@ -719,44 +641,6 @@ const _: () = assert!(size_of::<TermRecordHead>() == 8);
 const _: () = assert!(std::mem::offset_of!(TermRecordHead, key) == 4);
 pub const TERM_FLAG_OUT_OF_LINE: u8 = 1 << 0;
 pub const TERM_FLAG_PATH_NODE:   u8 = 1 << 1;
-
-// =====================================================================
-// INDEX-DESIGN§3.3 SequencePage / RankedPage — 4096 B each
-// Each page is a 4 KiB block under the standard FORMAT-DESIGN§1.3 BlockHeader framing,
-// with a trailing `next: BlockRef` slot (zero on the tail page) forming
-// a singly-linked chain.
-// =====================================================================
-#[repr(C)]
-pub struct SequencePage {
-    pub header: BlockHeader,                 //   32
-    pub entry_count: u16,                    //    2
-    pub _pad: [u8; 6],                       //    6
-    pub next: BlockRef,                      //   16  (0 = tail of chain)
-    pub entries: [u64; 504],                 // 4032 (504 × 8)
-    pub _pad_tail: [u8; 4],                  //    4
-    pub trailing_crc: u32,                   //    4
-}
-const _: () = assert!(size_of::<SequencePage>() == 4096);
-
-#[repr(C)]
-pub struct RankedEntry {                     // 16 B
-    pub oid: u64,
-    pub score: f32,
-    pub _pad: u32,
-}
-const _: () = assert!(size_of::<RankedEntry>() == 16);
-
-#[repr(C)]
-pub struct RankedPage {
-    pub header: BlockHeader,                 //   32
-    pub entry_count: u16,                    //    2
-    pub _pad: [u8; 6],                       //    6
-    pub next: BlockRef,                      //   16  (0 = tail of chain)
-    pub entries: [RankedEntry; 252],         // 4032 (252 × 16)
-    pub _pad_tail: [u8; 4],                  //    4
-    pub trailing_crc: u32,                   //    4
-}
-const _: () = assert!(size_of::<RankedPage>() == 4096);
 
 // =====================================================================
 // INDEX-DESIGN§4.3 ChunkIndexLeafEntry — 56 B

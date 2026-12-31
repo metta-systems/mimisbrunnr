@@ -57,7 +57,7 @@ pub const CHUNK_INDEX_LEAF_ENTRY_SIZE: usize = 56;
 /// [0..32]  chunk_hash  [u8; 32]   (BLAKE3 of plaintext)
 /// [32..36] ref_count   u32        (number of ChunkLists referencing this chunk)
 /// [36..40] length      u32        (plaintext byte count)
-/// [40..56] blob        BlobRef    (16 B; physical extent in the blob zone)
+/// [40..56] blob        BlobRef    (16 B; physical extent in a data bucket)
 /// ```
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, Debug, PartialEq, Eq)]
@@ -623,7 +623,7 @@ mod tests {
     #[test]
     fn region_kind_mismatch_errors() {
         let (_dir, dev) = fresh_device();
-        mimisbrunnr_storage::FreespaceLru::new().flush_to_region(&dev, 0).unwrap();
+        mimisbrunnr_storage::FreespaceLru::new().flush_to_region(&dev, &mut placer_at(0)).unwrap();
         let err = ChunkIndex::load_from_region(&dev, 0).err();
         assert!(matches!(
             err,

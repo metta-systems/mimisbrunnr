@@ -2,11 +2,8 @@
 //!
 //! Implements the on-disk *struct shapes* and the in-memory mirror shapes
 //! pinned by INDEX-DESIGN§2 (Forward Index), INDEX-DESIGN§3 (postings), INDEX-DESIGN§4 (term
-//! dictionary and table, chunk index) and ENGINE-DESIGN§2 (in-memory mirrors). The live
-//! BTREE-DESIGN§1 B+ tree backing is **out of scope for this phase** — every persistent
-//! structure here exposes serialise/deserialise helpers based on CBOR
-//! (`ciborium`) so the engine can treat them as opaque blobs in the index
-//! zone until BTREE-DESIGN§1 is wired up properly.
+//! dictionary and table, chunk index) and ENGINE-DESIGN§2 (in-memory mirrors), each kept in
+//! BTREE-DESIGN§1 B+ trees whose regions the engine places.
 //!
 //! Public surface:
 //!

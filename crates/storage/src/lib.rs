@@ -3,15 +3,13 @@
 //!
 //! Implements:
 //!
-//! - FORMAT-DESIGN§1 — block headers, kind enumerations, the XXH3-64 block
-//!   checksum, B+ tree node and
-//!   sorted-run envelopes (structs only — see crate docs for deferred items).
-//! - ENGINE-DESIGN§1 — superblock with its checkpoint hint, the root list, zone map.
+//! - FORMAT-DESIGN§1 — the preamble, tree kinds and the XXH3-64 checksum.
+//! - BTREE-DESIGN§1 — B+ tree nodes, sorted runs and positional page regions.
+//! - ENGINE-DESIGN§1 — superblock with its checkpoint hint, the root list.
 //! - ALLOCATION-DESIGN§1 (partial) — bucket alloc record, data-type enum, generation
 //!   check, each disk's `BucketAllocTable`.
 //!
-//! Not yet implemented: encryption ciphers (ENCRYPTION1, ENCRYPTION4); zones and
-//! `ZoneMap` are retired in favour of bucket placement (TODO(ENGINE4)).
+//! Not yet implemented: encryption ciphers (ENCRYPTION1, ENCRYPTION4).
 
 mod addressing;
 mod alloc;
@@ -35,7 +33,6 @@ mod root_list;
 mod root_pointer;
 mod split_tree;
 mod superblock;
-mod zone_map;
 
 pub use {
     addressing::{
@@ -49,9 +46,7 @@ pub use {
     },
     allocator::{BucketAllocator, OpenBucket, WritePoints},
     block::{
-        BLOCK_FLAG_CONTINUATION, BLOCK_FLAG_ENCRYPTED, BLOCK_PREAMBLE_MAGIC_BLOCK,
-        BLOCK_PREAMBLE_MAGIC_BTREE, BLOCK_SIZE, BLOCK_SIZE_LOG2, BlockHeader, BlockKind,
-        BlockPreamble, BtreeKind,
+        BLOCK_SIZE, BLOCK_SIZE_LOG2, BtreeKind,
     },
     checksum::{Checksum64, checksum64},
     block_device::BlockDevice,
@@ -62,9 +57,7 @@ pub use {
     error::StorageError,
     file_device::FileBlockDevice,
     memory_device::MemoryDevice,
-    freespace::{
-        FREESPACE_LRU_REGION_SIZE, FreespaceLru, FreespaceLruKey,
-    },
+    freespace::{FreespaceLru, FreespaceLruKey},
     pod::{read_aligned, view, view_slice},
     preamble::{
         LAYOUT_VERSION, MAGIC_JOURNAL_SET, MAGIC_PAGE_RUN_INDEX, MAGIC_REGION, MAGIC_RUN_INDEX,
@@ -74,5 +67,4 @@ pub use {
     root_list::{IdKind, RootEntry, RootList, RootListHead},
     root_pointer::{BlobRef, BlockRef},
     superblock::{CheckpointHint, JOURNAL_BUCKETS_MAX, SUPERBLOCK_MAGIC_FULL, Superblock, SuperblockIdentity},
-    zone_map::{ZoneExtent, ZoneMap, ZoneMapEntry},
 };

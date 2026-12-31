@@ -491,7 +491,7 @@ mod tests {
     #[test]
     fn malformed_regions_are_defined_errors() {
         let (_dir, dev) = fresh_device();
-        let mut region = Region::create_in_place(&dev, 0, region_params(), &[]).unwrap();
+        let mut region = Region::create(&dev, 0, region_params(), &[]).unwrap();
         let key = BackpointerKey::chunk(1, 2, 3, 4, 0);
         region.append_entries(&dev, 0, &[(key, RunEntry::Value(&[0u8; 5]))]).unwrap();
         assert!(matches!(
@@ -500,13 +500,13 @@ mod tests {
         ));
 
         let (_dir, dev) = fresh_device();
-        let mut region = Region::create_in_place(&dev, 0, region_params(), &[]).unwrap();
+        let mut region = Region::create(&dev, 0, region_params(), &[]).unwrap();
         let bad = BackpointerKey { owner_kind: 9, ..key };
         region.append_entries(&dev, 0, &[(bad, RunEntry::Value(bytemuck::bytes_of(&value(1))))]).unwrap();
         assert!(matches!(BackpointerTable::load_from_region(&dev, 0), Err(MetaError::InvalidOwnerKind(9))));
 
         let (_dir, dev) = fresh_device();
-        Region::create_in_place(&dev, 0, RegionParams { kind: BtreeKind::ObjectRoots, ..region_params() }, &[]).unwrap();
+        Region::create(&dev, 0, RegionParams { kind: BtreeKind::ObjectRoots, ..region_params() }, &[]).unwrap();
         assert!(matches!(
             BackpointerTable::load_from_region(&dev, 0),
             Err(MetaError::Storage(StorageError::RegionKindMismatch { expected, actual }))

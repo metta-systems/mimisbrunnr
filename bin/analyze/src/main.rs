@@ -1417,10 +1417,10 @@ mod tests {
         for expected in ["TermDictionary", "TermTable", "Forward", "ObjectRoots", "Ontology"] {
             assert!(names.contains(&expected), "{expected} listed in {names:?}");
         }
-        let index_zone_end_bucket =
-            (mimisbrunnr::pool::INDEX_AREA_OFFSET + 16 * 1024 * 1024) >> engine.superblock.bucket_size_log2;
+        let first_region_bucket =
+            (mimisbrunnr::pool::LEGACY_BLOB_OFFSET + mimisbrunnr::pool::LEGACY_BLOB_ROOM) >> engine.superblock.bucket_size_log2;
         for tree in &snap.trees {
-            assert!(u64::from(tree.bucket_no) >= index_zone_end_bucket, "past the fixed areas: {}", tree_line(tree));
+            assert!(u64::from(tree.bucket_no) >= first_region_bucket, "past the legacy blob: {}", tree_line(tree));
             let (kind, live) = tree.bucket.as_ref().expect("allocated bucket");
             assert_eq!(kind, "Node", "{}", tree.name);
             assert!(*live > 0, "{}", tree.name);

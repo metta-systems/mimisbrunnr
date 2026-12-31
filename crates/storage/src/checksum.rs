@@ -2,11 +2,6 @@
 //! structure's bytes with its checksum slot zeroed. One algorithm serves every
 //! slot — headers, blocks, regions, runs, root pointers, superblocks and the
 //! journal.
-//!
-//! Structures whose layout still has a 32-bit checksum field store
-//! `checksum64(..) as u32` until the item rewriting each gives it the 64-bit
-//! slot (keyed and positional regions and the superblock already have it): the
-//! zone map, until ENGINE4 retires it.
 
 use xxhash_rust::xxh3::Xxh3;
 

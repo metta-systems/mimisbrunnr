@@ -6,6 +6,8 @@ Design: [index-design.md](index-design.md) · Decisions: [index-decisions.md](in
 
 - [ ] **INDEX20 — Edge annotations.** `ForwardHead.annotation_count` and the `AnnotationSlot` array after the order slots, inline up to 96 bytes and out of line through a `BlobRef` above (INDEX-DESIGN§2.1); `SetRelationAnnotation` sets, replaces and clears a slot, `RemoveRelation` drops it (JOURNAL-DESIGN§1.3). Acceptance: a 32-byte hash annotation round-trips through flush and reopen; a 200-byte annotation goes out of line and round-trips; an annotation of the wrong value type and one on an absent edge fail with defined errors; clearing and edge removal leave no slot; the INDEX-DESIGN§2.1 example object without annotations still encodes in 64 bytes.
 
+- [ ] **INDEX21 — Generation check on overflow chains.** Reading a forward entry's overflow chain compares each region reference with its bucket's resident generation (ALLOCATION-DESIGN§1.3), at the directory's `NodePtr` and at every `previous`. Acceptance: a chain whose bucket's generation moved on fails the read with `StaleBlockRef`, for its newest region and for an earlier one.
+
 ## Hierarchies and n-grams
 
 

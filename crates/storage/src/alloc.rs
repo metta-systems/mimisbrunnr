@@ -648,7 +648,7 @@ mod tests {
         let (_dir, dev) = fresh_device();
         // Borrow the freespace path to write a different kind at offset 0.
         let lru = crate::freespace::FreespaceLru::new();
-        lru.flush_to_region(&dev, 0).unwrap();
+        lru.flush_to_region(&dev, &mut crate::region::placer_at(0)).unwrap();
         let err = BucketAllocTable::load_from_region(&dev, 0, 128).err();
         assert!(matches!(err, Some(StorageError::RegionKindMismatch { expected: 12, actual: 13 })));
     }

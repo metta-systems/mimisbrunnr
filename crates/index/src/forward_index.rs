@@ -9,7 +9,7 @@
 
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     sync::Arc,
 };
 
@@ -92,36 +92,20 @@ pub struct ForwardEntry {
 
 /// The forward index of every object with direct terms: the directory tree on the device,
 /// read through it (ENGINE-DESIGN§2.1), and the entries changed since its last flush.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ForwardIndex {
     /// The entries changed since the last flush, or read for a change; `None` for a
     /// removed one.
     changed: BTreeMap<u64, Option<ForwardEntry>>,
     tree: LiveTree<ForwardIndexKey>,
-    /// Byte offsets of each overflowing entry's chain regions, oldest first, for the
-    /// entries written or read since mount.
-    chains: BTreeMap<u64, Vec<u64>>,
-    /// Whether `chains` holds every overflowing entry's chain: an overflow area slot is
-    /// handed out only then.
-    chains_complete: bool,
-    /// The regions of chains replaced or dropped since the last checkpoint, which the
-    /// committed root still reaches: not handed out until the next one commits.
-    left_chains: BTreeSet<u64>,
+    /// The overflow chains the tree names for entries in `changed`, which the next flush leaves.
+    held_chains: BTreeMap<u64, Vec<BlockRef>>,
+    /// Overflow regions written since the last checkpoint that the tree names.
+    new_chain_regions: HashSet<BlockRef>,
+    /// Overflow regions the tree no longer names and the committed root still reaches.
+    left_chain_regions: HashSet<BlockRef>,
     /// Where overflow chains are, for reading them.
     addressing: Option<DiskAddressing>,
-}
-
-impl Default for ForwardIndex {
-    fn default() -> Self {
-        Self {
-            changed: BTreeMap::new(),
-            tree: LiveTree::default(),
-            chains: BTreeMap::new(),
-            chains_complete: true,
-            left_chains: BTreeSet::new(),
-            addressing: None,
-        }
-    }
 }
 
 fn forward_key(oid: u64) -> ForwardIndexKey {
@@ -135,7 +119,8 @@ impl ForwardIndex {
 
     /// Decode a stored directory value, reading its overflow chain if it has one; the chain's
     /// regions come back with it.
-    fn decode_stored(&self, value: &[u8]) -> Result<(ForwardEntry, Option<Vec<u64>>), IndexError> {
+    // TODO(INDEX21): each region's reference checked against its bucket's generation.
+    fn decode_stored(&self, value: &[u8]) -> Result<(ForwardEntry, Option<Vec<BlockRef>>), IndexError> {
         if value.len() < FORWARD_HEAD_SIZE {
             return Err(IndexError::BufferTooSmall { need: FORWARD_HEAD_SIZE, have: value.len() });
         }
@@ -162,7 +147,7 @@ impl ForwardIndex {
     /// `None` when `oid` has none.
     fn held(&mut self, oid: u64) -> Result<Option<&mut ForwardEntry>, IndexError> {
         if !self.changed.contains_key(&oid) {
-            match self.stored(oid)? {
+            match self.stored_for_change(oid)? {
                 Some(entry) => {
                     self.changed.insert(oid, Some(entry));
                 }
@@ -170,6 +155,14 @@ impl ForwardIndex {
             }
         }
         Ok(self.changed.get_mut(&oid).and_then(Option::as_mut))
+    }
+
+    /// [`Self::stored`] for an entry about to change: notes the overflow chain it leaves.
+    fn stored_for_change(&mut self, oid: u64) -> Result<Option<ForwardEntry>, IndexError> {
+        let Some(value) = self.tree.read(&forward_key(oid))? else { return Ok(None) };
+        let (entry, chain) = self.decode_stored(&value)?;
+        self.held_chains.extend(chain.map(|chain| (oid, chain)));
+        Ok(Some(entry))
     }
 
     /// The changes not yet flushed are journaled at or before `lsn`.
@@ -320,105 +313,64 @@ impl ForwardIndex {
         let raw = oid.to_u64();
         let entry = match self.changed.remove(&raw) {
             Some(entry) => entry,
-            None => self.stored(raw)?,
+            None => self.stored_for_change(raw)?,
         };
         self.changed.insert(raw, None);
         self.tree.touch(forward_key(raw));
         Ok(entry)
     }
 
-    /// Every overflowing entry's chain, read once from the whole directory, so overflow
-    /// slots are handed out knowing which are taken.
-    // TODO(ENGINE4): allocated regions need no scan.
-    fn complete_chains(&mut self) -> Result<(), IndexError> {
-        if self.chains_complete {
-            return Ok(());
-        }
-        for (key, value) in self.tree.read_all()? {
-            if let (_, Some(chain)) = self.decode_stored(&value)? {
-                self.chains.entry(key.oid).or_insert(chain);
-            }
-        }
-        self.chains_complete = true;
-        Ok(())
-    }
-
     // ---------- Persistence ----------
 
-    /// Whether chains wait for a checkpoint to be free.
-    pub fn has_left_chains(&self) -> bool {
-        !self.left_chains.is_empty()
+    /// The overflow regions the next checkpoint's root newly reaches, with their
+    /// `region_size_log2`.
+    pub fn new_chain_regions(&self) -> impl Iterator<Item = (BlockRef, u8)> {
+        self.new_chain_regions.iter().map(|region| (*region, REGION_SIZE_LOG2))
     }
 
-    /// A checkpoint committed the directory as last flushed: the chains it no longer names are
-    /// free.
+    /// The overflow regions the next checkpoint's root no longer reaches, with their
+    /// `region_size_log2`.
+    pub fn left_chain_regions(&self) -> impl Iterator<Item = (BlockRef, u8)> {
+        self.left_chain_regions.iter().map(|region| (*region, REGION_SIZE_LOG2))
+    }
+
+    /// A checkpoint committed the directory as last flushed.
     pub fn checkpoint_committed(&mut self) {
-        self.left_chains.clear();
+        self.new_chain_regions.clear();
+        self.left_chain_regions.clear();
     }
 
     /// Record the entries changed since the last flush in the directory, a leaf without room
     /// moving to regions `place` allocates (LiveTree). A changed entry over
-    /// [`FORWARD_INLINE_MAX`] writes a new overflow chain into regions of the
-    /// `overflow_area_regions` from `overflow_area_offset` that no live chain
-    /// holds (TODO(ENGINE4): allocated regions); its old chain's regions are
-    /// free once a checkpoint commits ([`Self::checkpoint_committed`]). On error the changes
-    /// stay held for the next flush.
+    /// [`FORWARD_INLINE_MAX`] writes a new overflow chain into regions from `place`; its old
+    /// chain's are left ([`Self::left_chain_regions`]). On error the changes stay held for the
+    /// next flush.
     /// Returns the overflow regions written.
     pub fn flush_to_region(
         &mut self,
         device: &Arc<dyn BlockDevice>,
         addressing: DiskAddressing,
         place: &mut Placer<'_>,
-        overflow_area_offset: u64,
-        overflow_area_regions: usize,
     ) -> Result<usize, IndexError> {
         // A tree not read or written here rewrites every entry; otherwise only the changed ones.
         let writes: BTreeMap<u64, Option<ForwardEntry>> = if self.tree.is_on(device) {
             self.changed.clone()
         } else {
             let all = self.entries()?;
-            self.chains.clear();
-            self.chains_complete = true;
+            self.held_chains.clear();
             all.into_iter().map(|(oid, entry)| (oid.to_u64(), Some(entry))).collect()
         };
-        if writes.values().flatten().any(|entry| encode_arrays(entry).is_ok_and(|(_, arrays)| arrays.len() > FORWARD_INLINE_MAX)) {
-            self.complete_chains()?;
-        }
-        if !self.chains_complete {
-            // The chains this flush leaves.
-            for oid in writes.keys().filter(|oid| !self.chains.contains_key(*oid)).copied().collect::<Vec<_>>() {
-                if let Some(value) = self.tree.read(&forward_key(oid))?
-                    && let (_, Some(chain)) = self.decode_stored(&value)?
-                {
-                    self.chains.insert(oid, chain);
-                }
-            }
-        }
-        let mut used: BTreeSet<u64> = self.chains.values().flatten().chain(&self.left_chains).copied().collect();
         let mut encoded: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
-        let mut new_chains: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
-        let mut regions_written = 0;
+        let mut written: Vec<BlockRef> = Vec::new();
         for (oid, entry) in &writes {
             let Some(entry) = entry else { continue };
             let (mut head, arrays) = encode_arrays(entry)?;
             let mut value = Vec::new();
             if arrays.len() > FORWARD_INLINE_MAX {
                 head.flags |= FORWARD_FLAG_OVERFLOW;
-                let needed = arrays.len().div_ceil(overflow_region_bytes());
-                let free: Vec<u64> = (0..overflow_area_regions as u64)
-                    .map(|slot| overflow_area_offset + slot * REGION_SIZE)
-                    .filter(|offset| !used.contains(offset))
-                    .take(needed)
-                    .collect();
-                if free.len() < needed {
-                    return Err(IndexError::OverflowAreaExhausted { needed: used.len() + needed, cap: overflow_area_regions });
-                }
-                write_overflow_chain(device, addressing, &free, &arrays)?;
-                regions_written += free.len();
-                used.extend(&free);
+                let newest = write_overflow_chain(device, place, &arrays, &mut written)?;
                 value.extend_from_slice(bytemuck::bytes_of(&head));
-                value.extend_from_slice(&chain_pointer(addressing, *free.last().expect("a chain has a region"))?.to_bytes());
-                new_chains.insert(*oid, free);
+                value.extend_from_slice(&NodePtr::new(&[newest])?.to_bytes());
             } else {
                 value.extend_from_slice(bytemuck::bytes_of(&head));
                 value.extend_from_slice(&arrays);
@@ -435,13 +387,14 @@ impl ForwardIndex {
             |_| Ok(encoded.iter().map(|(oid, value)| (forward_key(*oid), value.clone())).collect()),
         )?;
         self.changed.clear();
-        for oid in writes.keys() {
-            let left = match new_chains.remove(oid) {
-                Some(chain) => self.chains.insert(*oid, chain),
-                None => self.chains.remove(oid),
-            };
-            self.left_chains.extend(left.into_iter().flatten());
+        for region in std::mem::take(&mut self.held_chains).into_values().flatten() {
+            // One written since the last checkpoint was never reached by a root.
+            if !self.new_chain_regions.remove(&region) {
+                self.left_chain_regions.insert(region);
+            }
         }
+        let regions_written = written.len();
+        self.new_chain_regions.extend(written);
         Ok(regions_written)
     }
 
@@ -456,12 +409,9 @@ impl ForwardIndex {
         committed_lsn: u64,
     ) -> Result<Self, IndexError> {
         Ok(Self {
-            changed: BTreeMap::new(),
             tree: LiveTree::open(device, check, root, BtreeKind::Forward, committed_lsn)?,
-            chains: BTreeMap::new(),
-            chains_complete: false,
-            left_chains: BTreeSet::new(),
             addressing: Some(addressing),
+            ..Self::default()
         })
     }
 }
@@ -561,41 +511,35 @@ fn decode_arrays(head: &ForwardHead, arrays: &[u8]) -> Result<ForwardEntry, Inde
 }
 
 const REGION_SIZE_LOG2: u8 = 18;
-const REGION_SIZE: u64 = 1 << REGION_SIZE_LOG2;
 const PAGE_BYTES: usize = mimisbrunnr_storage::BLOCK_SIZE;
 
 fn region_params(kind: BtreeKind) -> RegionParams {
     RegionParams { kind, level: 0, region_size_log2: REGION_SIZE_LOG2, node_seq: 0, created_lsn: 0 }
 }
 
-/// Write `arrays` as a chain of overflow regions in successive area slots,
-/// oldest first; returns the pointer to the newest.
 /// Array bytes one overflow region holds.
 fn overflow_region_bytes() -> usize {
     usize::from(PageRegion::default_logical_pages(REGION_SIZE_LOG2)) * PAGE_BYTES
 }
 
-/// The `NodePtr` naming the overflow region at byte `offset`.
-fn chain_pointer(addressing: DiskAddressing, offset: u64) -> Result<NodePtr, IndexError> {
-    Ok(NodePtr::new(&[BlockRef::from_byte_offset(addressing.disk_id, offset, addressing.bucket_size_log2, 1)?])?)
-}
-
-/// Write `arrays` as a chain over the regions at `offsets`, oldest first,
-/// one region per [`overflow_region_bytes`].
+/// Write `arrays` as a chain of regions from `place`, oldest first, one per
+/// [`overflow_region_bytes`], adding each to `written`; returns the newest.
 fn write_overflow_chain<D: BlockDevice>(
     device: &D,
-    addressing: DiskAddressing,
-    offsets: &[u64],
+    place: &mut Placer<'_>,
     arrays: &[u8],
-) -> Result<(), IndexError> {
+    written: &mut Vec<BlockRef>,
+) -> Result<BlockRef, IndexError> {
     let logical_pages = PageRegion::default_logical_pages(REGION_SIZE_LOG2);
     let mut previous = BlockRef::default();
-    for (index, (chunk, &offset)) in arrays.chunks(overflow_region_bytes()).zip(offsets).enumerate() {
+    for (index, chunk) in arrays.chunks(overflow_region_bytes()).enumerate() {
         let header = ForwardOverflowHeader { bytes_used: chunk.len() as u32, _pad: 0, previous };
-        let mut region = PageRegion::create_in_place(
+        let params = region_params(BtreeKind::ForwardOverflow);
+        let placed = place(&params)?;
+        let mut region = PageRegion::create(
             device,
-            offset,
-            region_params(BtreeKind::ForwardOverflow),
+            placed.offset,
+            RegionParams { created_lsn: placed.created_lsn, ..params },
             logical_pages,
             index == 0,
             bytemuck::bytes_of(&header),
@@ -612,28 +556,28 @@ fn write_overflow_chain<D: BlockDevice>(
         let refs: Vec<(u16, &mimisbrunnr_storage::page_region::Page)> =
             pages.iter().map(|(page_no, page)| (*page_no, page)).collect();
         region.write_pages(device, 0, &refs)?;
-        previous = BlockRef::from_byte_offset(addressing.disk_id, offset, addressing.bucket_size_log2, 1)?;
+        previous = placed.block_ref;
+        written.push(previous);
     }
-    Ok(())
+    Ok(previous)
 }
 
 /// The arrays of the chain whose newest region `newest` names, and the
-/// chain's region offsets, oldest first.
+/// chain's regions, newest first.
 fn read_overflow_chain<D: BlockDevice>(
     device: &D,
     addressing: DiskAddressing,
     newest: &NodePtr,
-) -> Result<(Vec<u8>, Vec<u64>), IndexError> {
+) -> Result<(Vec<u8>, Vec<BlockRef>), IndexError> {
     let mut chunks = Vec::new();
-    let mut offsets = Vec::new();
+    let mut regions = Vec::new();
     let mut next = Some(newest.copies()[0]);
     while let Some(block_ref) = next {
         if chunks.len() > 1 << 16 {
             return Err(IndexError::CorruptOverflowChain("chain does not end"));
         }
-        let offset = block_ref.byte_offset(addressing.bucket_size_log2);
-        offsets.push(offset);
-        let region = PageRegion::open(device, offset, BtreeKind::ForwardOverflow)?;
+        regions.push(block_ref);
+        let region = PageRegion::open(device, addressing.block_offset(&block_ref)?, BtreeKind::ForwardOverflow)?;
         if region.kind_header().len() != FORWARD_OVERFLOW_HEADER_SIZE {
             return Err(IndexError::CorruptOverflowChain("kind header size"));
         }
@@ -655,8 +599,7 @@ fn read_overflow_chain<D: BlockDevice>(
             _ => return Err(IndexError::CorruptOverflowChain("head-of-chain flag disagrees with the link")),
         };
     }
-    offsets.reverse();
-    Ok((chunks.into_iter().rev().flatten().collect(), offsets))
+    Ok((chunks.into_iter().rev().flatten().collect(), regions))
 }
 
 /// Forward index key: `(oid, snapshot)` (SNAPSHOTS-DESIGN§1.2).
@@ -684,7 +627,7 @@ impl RegionKey for ForwardIndexKey {
 mod tests {
     use mimisbrunnr_storage::{
         FileBlockDevice,
-        region::{bare_check, bare_pointer, placer_at},
+        region::{PlacedNode, bare_check, bare_pointer, placer_at, sequential_placer},
     };
     use tempfile::TempDir;
 
@@ -699,7 +642,13 @@ mod tests {
 
     const ADDRESSING: DiskAddressing = DiskAddressing { disk_id: 0, bucket_size_log2: 20 };
     const DIR_OFFSET: u64 = 0;
-    const OVERFLOW_AREA: u64 = 1 << 20;
+
+    /// Puts the directory at [`DIR_OFFSET`] and overflow regions one after another past it.
+    fn placer() -> impl FnMut(&RegionParams) -> Result<PlacedNode, StorageError> {
+        let mut directory = placer_at(DIR_OFFSET);
+        let mut chains = sequential_placer(1 << 20);
+        move |params| if params.kind == BtreeKind::ForwardOverflow { chains(params) } else { directory(params) }
+    }
 
     fn oid(local: u64) -> ObjectId {
         ObjectId::from_parts(0, local)
@@ -714,7 +663,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let device = device(&dir);
         let before = index.entries().unwrap();
-        let regions = index.flush_to_region(&device, ADDRESSING, &mut placer_at(DIR_OFFSET), OVERFLOW_AREA, 4).unwrap();
+        let regions = index.flush_to_region(&device, ADDRESSING, &mut placer()).unwrap();
         let back = ForwardIndex::load_from_region(&device, ADDRESSING, DIR_OFFSET).unwrap();
         assert!(back.changed.is_empty(), "no entry read at load");
         assert_eq!(back.entries().unwrap(), before);
@@ -780,26 +729,31 @@ mod tests {
             index.add_term(oid(1), (1 << 32) + term * 1_000_003, 1).unwrap();
         }
         index.add_tag(oid(2), TagId::new(5), 1).unwrap();
-        assert_eq!(index.flush_to_region(&device, ADDRESSING, &mut placer_at(DIR_OFFSET), OVERFLOW_AREA, 4).unwrap(), 1);
+        let mut place = placer();
+        assert_eq!(index.flush_to_region(&device, ADDRESSING, &mut place).unwrap(), 1);
         // Only the small entry changes: no chain is written, and the big one still reads back.
         index.add_tag(oid(2), TagId::new(6), 2).unwrap();
-        assert_eq!(index.flush_to_region(&device, ADDRESSING, &mut placer_at(DIR_OFFSET), OVERFLOW_AREA, 4).unwrap(), 0);
+        assert_eq!(index.flush_to_region(&device, ADDRESSING, &mut place).unwrap(), 0);
         assert_eq!(index.run_count(), Some(2));
         let mut index = ForwardIndex::load_from_region(&device, ADDRESSING, DIR_OFFSET).unwrap();
         assert_eq!(index.entry(oid(1)).unwrap().unwrap().terms.len(), 3_000);
-        // Ten rewrites of a one-region chain in a four-region area: the first finds the
-        // taken slots by one scan after mount.
-        for round in 0..10u64 {
-            index.add_term(oid(1), (1 << 40) + round, 3).unwrap();
-            assert_eq!(index.flush_to_region(&device, ADDRESSING, &mut placer_at(DIR_OFFSET), OVERFLOW_AREA, 4).unwrap(), 1);
+        // Each rewrite leaves the committed chain and names a new one; one replaced before the
+        // next checkpoint was never reached and is neither.
+        for round in 0..5u64 {
+            for change in 0..2 {
+                index.add_term(oid(1), (1 << 40) + round * 2 + change, 3).unwrap();
+                assert_eq!(index.flush_to_region(&device, ADDRESSING, &mut place).unwrap(), 1);
+                assert_eq!((index.new_chain_regions().count(), index.left_chain_regions().count()), (1, 1));
+            }
             index.checkpoint_committed();
+            assert_eq!((index.new_chain_regions().count(), index.left_chain_regions().count()), (0, 0));
         }
         let back = ForwardIndex::load_from_region(&device, ADDRESSING, DIR_OFFSET).unwrap();
         assert_eq!(back.entry(oid(1)).unwrap(), index.entry(oid(1)).unwrap());
         assert_eq!(back.entry(oid(2)).unwrap().unwrap().tags.len(), 2);
         let mut removed = back;
         assert!(removed.remove_object(oid(2)).unwrap().is_some());
-        removed.flush_to_region(&device, ADDRESSING, &mut placer_at(DIR_OFFSET), OVERFLOW_AREA, 4).unwrap();
+        removed.flush_to_region(&device, ADDRESSING, &mut place).unwrap();
         let back = ForwardIndex::load_from_region(&device, ADDRESSING, DIR_OFFSET).unwrap();
         assert_eq!((back.entry(oid(2)).unwrap(), back.object_count().unwrap()), (None, 1), "a removed entry stays removed");
     }
@@ -808,9 +762,10 @@ mod tests {
     fn a_chain_the_committed_root_names_is_not_overwritten_before_the_next_checkpoint() {
         let dir = TempDir::new().unwrap();
         let device = device(&dir);
-        let flush = |index: &mut ForwardIndex, lsn| {
+        let mut place = placer();
+        let mut flush = |index: &mut ForwardIndex, lsn| {
             index.note_journaled(lsn);
-            index.flush_to_region(&device, ADDRESSING, &mut placer_at(DIR_OFFSET), OVERFLOW_AREA, 4)
+            index.flush_to_region(&device, ADDRESSING, &mut place)
         };
         let committed = || {
             let root = bare_pointer(DIR_OFFSET).unwrap();
@@ -822,26 +777,18 @@ mod tests {
         }
         flush(&mut index, 5).unwrap();
         let entry = index.entry(oid(1)).unwrap().unwrap().into_owned();
+        let chain: Vec<_> = index.new_chain_regions().collect();
 
-        // Mounted at a root committed at 10, the chain not read yet: the object shrinks to an
-        // inline entry, then others take every slot but the one it left.
+        // Mounted at a root committed at 10, the chain not read yet: the object goes, and
+        // another overflows.
         let mut index = committed();
         index.remove_object(oid(1)).unwrap();
-        flush(&mut index, 11).unwrap();
-        assert!(index.has_left_chains());
-        for local in 2..5 {
-            for term in &entry.terms {
-                index.add_term(oid(local), *term, 1).unwrap();
-            }
-        }
-        flush(&mut index, 12).unwrap();
         for term in &entry.terms {
-            index.add_term(oid(5), *term, 1).unwrap();
+            index.add_term(oid(2), *term, 1).unwrap();
         }
-        assert!(matches!(flush(&mut index, 15), Err(IndexError::OverflowAreaExhausted { needed: 5, cap: 4 })));
+        assert_eq!(flush(&mut index, 11).unwrap(), 1);
+        assert_eq!(index.left_chain_regions().collect::<Vec<_>>(), chain);
         assert_eq!(*committed().entry(oid(1)).unwrap().unwrap(), entry, "a crash here reads the committed chain");
-        index.checkpoint_committed();
-        assert_eq!(flush(&mut index, 16).unwrap(), 1, "then its slot is free");
     }
 
     #[test]

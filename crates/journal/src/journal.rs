@@ -449,6 +449,7 @@ impl Wal {
         let first_index = self.open.len();
         let lsns = (0..encoded.len()).map(|index| jset::lsn(self.next_seq, (first_index + index) as u16)).collect();
         self.open.extend(encoded);
+        // TODO(JOURNAL16): each entry's own time; the set's first stands for all of them.
         self.open_timestamp.get_or_insert(timestamp);
         self.bytes_since_checkpoint += batch_len as u64;
         self.first_entry_since_checkpoint_ns.get_or_insert(timestamp.physical_ns);

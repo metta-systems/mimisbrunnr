@@ -16,7 +16,7 @@
 //! `(band, bucket_no)` (ALLOCATION-DESIGN§1.4); for now one pool-scoped tree
 //! whose key carries `disk_id`.
 //!
-//! TODO(ALLOCATION5): live-allocator integration. The table
+//! TODO(ALLOCATION5): live-allocator integration; the engine keeps no LRU yet. The table
 //! ships only the persistence skeleton — the foreground allocator's
 //! "scan band 0" fast path, the lazy-reband-on-8-sector-boundary
 //! producer, and the copygc consumer come with ALLOCATION5 and RECONCILE3.
@@ -27,13 +27,9 @@ use crate::{
     block::BtreeKind,
     block_device::BlockDevice,
     error::StorageError,
-    region::{FieldKind, Region, RegionKey, RegionParams, RunEntry},
+    region::{FieldKind, Placer, Region, RegionKey, RegionParams, RunEntry},
 };
 
-/// 256 KiB region size in bytes (matches the spec's 18-bit
-/// `region_size_log2`). Engine code sizes the on-disk slot from this.
-#[allow(dead_code)] // not yet consumed by the engine layout.
-pub const FREESPACE_LRU_REGION_SIZE: u64 = 256 * 1024;
 const FREESPACE_LRU_REGION_SIZE_LOG2: u8 = 18;
 
 /// Key of the freespace LRU, ordered band first so the allocator fast path
@@ -140,8 +136,8 @@ impl FreespaceLru {
         self.entries.iter()
     }
 
-    /// Write the LRU as the 256 KiB region at byte `offset`.
-    pub fn flush_to_region<D: BlockDevice>(&self, device: &D, offset: u64) -> Result<(), StorageError> {
+    /// Write the LRU whole as one 256 KiB region from `place`.
+    pub fn flush_to_region<D: BlockDevice>(&self, device: &D, place: &mut Placer<'_>) -> Result<(), StorageError> {
         let params = RegionParams {
             kind: BtreeKind::FreespaceLru,
             level: 0,
@@ -149,20 +145,16 @@ impl FreespaceLru {
             node_seq: 0,
             created_lsn: 0,
         };
-        let mut region = Region::create_in_place(device, offset, params, &[])?;
+        let placed = place(&params)?;
+        let params = RegionParams { created_lsn: placed.created_lsn, ..params };
+        let mut region = Region::create(device, placed.offset, params, &[])?;
         let entries: Vec<(FreespaceLruKey, RunEntry<'_>)> =
             self.entries.iter().map(|key| (*key, RunEntry::Value(&[]))).collect();
         region.append_entries(device, 0, &entries)
     }
 
-    /// Read the LRU from the region at byte `offset`; a never-written
-    /// (all-zero) region is an empty LRU.
+    /// Read the LRU from the region at byte `offset`.
     pub fn load_from_region<D: BlockDevice>(device: &D, offset: u64) -> Result<Self, StorageError> {
-        let mut probe = [0u8; 8];
-        device.read_at(offset, &mut probe)?;
-        if probe.iter().all(|&byte| byte == 0) {
-            return Ok(Self::default());
-        }
         let region = Region::open(device, offset, BtreeKind::FreespaceLru)?;
         let entries = region
             .entries::<D, FreespaceLruKey>(device)?
@@ -177,7 +169,7 @@ impl FreespaceLru {
 mod tests {
     use super::*;
 
-    use crate::file_device::FileBlockDevice;
+    use crate::{file_device::FileBlockDevice, region::placer_at};
     use tempfile::TempDir;
 
     fn fresh_device() -> (TempDir, FileBlockDevice) {
@@ -242,6 +234,7 @@ mod tests {
     #[test]
     fn freespace_lru_region_round_trip_empty() {
         let (_dir, dev) = fresh_device();
+        FreespaceLru::new().flush_to_region(&dev, &mut placer_at(0)).unwrap();
         let lru = FreespaceLru::load_from_region(&dev, 0).unwrap();
         assert!(lru.is_empty());
     }
@@ -265,7 +258,7 @@ mod tests {
         lru.insert(50, 7, 999);
         let total = lru.len();
 
-        lru.flush_to_region(&dev, 0).unwrap();
+        lru.flush_to_region(&dev, &mut placer_at(0)).unwrap();
         let back = FreespaceLru::load_from_region(&dev, 0).unwrap();
         assert_eq!(back.len(), total);
         assert_eq!(back.iter().collect::<Vec<_>>(), lru.iter().collect::<Vec<_>>());
@@ -279,11 +272,11 @@ mod tests {
         let mut first = FreespaceLru::new();
         first.insert(0, 0, 1);
         first.insert(0, 0, 2);
-        first.flush_to_region(&dev, 0).unwrap();
+        first.flush_to_region(&dev, &mut placer_at(0)).unwrap();
 
         let mut second = FreespaceLru::new();
         second.insert(255, 0, 99);
-        second.flush_to_region(&dev, 0).unwrap();
+        second.flush_to_region(&dev, &mut placer_at(0)).unwrap();
 
         let back = FreespaceLru::load_from_region(&dev, 0).unwrap();
         assert_eq!(back.len(), 1);
@@ -301,7 +294,7 @@ mod tests {
             0,
             crate::alloc::BucketAllocEntry::new(1, crate::alloc::BucketKind::Free, 0, 0),
         );
-        alloc.write_to_tree(&dev, &mut crate::region::placer_at(0)).unwrap();
+        alloc.write_to_tree(&dev, &mut placer_at(0)).unwrap();
         let err = FreespaceLru::load_from_region(&dev, 0).err();
         assert!(matches!(err, Some(StorageError::RegionKindMismatch { expected: 13, actual: 12 })));
     }

@@ -10,26 +10,16 @@
 //! ## Index persistence layout
 //!
 //! The named trees (chunk index, term dictionary, table and postings, forward index, sequences,
-//! object table, ontology, subscriptions, backpointers, placement rules) live in 256 KiB
-//! BTREE-DESIGN§1 regions allocated from the buckets after the index zone's fixed areas
-//! and named by the root's slots (ENGINE-DESIGN§1.2). The fixed areas hold what is not
-//! yet allocated, with the remaining state (oplog, path contexts, scalar bookkeeping)
-//! in a length-prefixed CBOR blob:
-//!
-//! ```text
-//! [zone.offset + 2816 KiB]           FreespaceLru region      (256 KiB)
-//! [zone.offset + 3072 KiB]           Legacy CBOR blob         (MIXI magic + u32 len + CBOR)
-//! [zone.offset + 8 MiB]              Forward overflow area    (32 × 256 KiB)
-//! [zone.offset + 16 MiB]             end of the fixed areas
-//! ```
-//!
-//! These fixed offsets give way to allocator placement in ENGINE4.
+//! object table, ontology, subscriptions, backpointers, placement rules) and the forward
+//! index's overflow chains live in 256 KiB BTREE-DESIGN§1 regions allocated from the primary
+//! disk's buckets, the trees named by the root's slots (ENGINE-DESIGN§1.2). The remaining
+//! state (oplog, path contexts, scalar bookkeeping) is a length-prefixed CBOR blob (`MIXI`
+//! magic, `u32` length, CBOR) in the one fixed area, `LEGACY_BLOB_OFFSET`.
 //!
 //! Each disk's bucket alloc table is a tree its disk descriptor's `buckets_root` names
 //! (ALLOCATION-DESIGN§1.2), not the root list; a checkpoint writes a changed one whole into
-//! new regions after allocating every other region it writes. The freespace LRU is still
-//! one pool-scoped region in the index zone. TODO(ALLOCATION5): rooted in
-//! `DiskDescriptor.freespace_root`.
+//! new regions after allocating every other region it writes. TODO(ALLOCATION5): each disk's
+//! freespace LRU, rooted in `DiskDescriptor.freespace_root`.
 //!
 //! The legacy blob now carries only:
 //!
@@ -38,7 +28,7 @@
 //!   replaced by the hierarchical `unix-path` key in UNIX1),
 //! - scalar bookkeeping (`next_oid_local`, `next_tag_id`),
 //! - the transient `blobs: HashMap<u64, Vec<u8>>` (replaced by the real
-//!   blob zone in BLOB1, BLOB2 and BLOB6).
+//!   data buckets in BLOB1, BLOB2 and BLOB6).
 //!
 //! Pools formatted before the region layout above (when every index
 //! lived in the CBOR blob) are **not** supported; recreate them.
@@ -55,37 +45,15 @@ use log::{trace, warn};
 use mimisbrunnr_index::{ChunkIndex, ForwardIndex, SequenceIndex, TermIndex};
 use mimisbrunnr_meta::{BackpointerTable, ObjectTable};
 
-/// Fixed areas within the index zone; the named trees' regions are allocated from the blob
-/// zone's buckets instead ([`region_placer`]). TODO(ENGINE4): these go with the zones.
-pub(crate) const FREESPACE_LRU_REGION_OFFSET: u64 = 2816 * 1024;
-/// See [`FREESPACE_LRU_REGION_OFFSET`].
-pub(crate) const LEGACY_CBOR_BLOB_OFFSET: u64 = 3072 * 1024;
-/// The legacy CBOR blob's room: the forward-overflow area follows it.
-const LEGACY_CBOR_BLOB_ROOM: u64 = FORWARD_OVERFLOW_AREA_OFFSET - LEGACY_CBOR_BLOB_OFFSET;
-/// ForwardIndex per-object `ForwardOverflowRegion` chains
-/// live in this area. Sits after the tag bitmap area. Each slot holds
-/// one 256 KiB `ForwardOverflowRegion`, chained via the trailing
-/// `next_page: BlockRef` slot. Sized to
-/// [`FORWARD_OVERFLOW_AREA_REGIONS`] regions (8 MiB).
-pub(crate) const FORWARD_OVERFLOW_AREA_OFFSET: u64 = 8 * 1024 * 1024;
-/// Number of 256 KiB slots in the forward-overflow area.
-pub(crate) const FORWARD_OVERFLOW_AREA_REGIONS: usize = 32;
-/// 256 KiB region size — matches `Superblock.btree_node_size_log2 = 18`.
-pub(crate) const REGION_SIZE: u64 = 256 * 1024;
-/// The end of the last fixed area in the index zone: the forward-overflow area.
-const FIXED_AREAS_END: u64 = FORWARD_OVERFLOW_AREA_OFFSET + FORWARD_OVERFLOW_AREA_REGIONS as u64 * REGION_SIZE;
-
 /// The primary disk's addressing: its id and `Superblock.bucket_size_log2`,
-/// which turn the index zone's byte offsets into bucket-relative
-/// [`BlockRef`]s and back (ENGINE-DESIGN§1.3).
+/// which turn byte offsets into bucket-relative [`BlockRef`]s and back (ENGINE-DESIGN§1.3).
 fn primary_addressing(superblock: &Superblock) -> DiskAddressing {
     DiskAddressing::new(superblock.disk_id, superblock.bucket_size_log2)
 }
 
-/// Where trees' regions are allocated on the primary disk: the buckets after the index area's
-/// fixed areas (the journal and those areas precede them), short of the last bucket, which
-/// holds a superblock copy.
-// TODO(ENGINE4): every bucket past the first usable one, once the fixed areas retire.
+/// Where trees' regions are allocated on the primary disk: the buckets after the journal and
+/// the legacy blob, short of the last bucket, which holds a superblock copy.
+// TODO(ENGINE8): from right after the journal, once the legacy blob retires.
 #[derive(Clone, Copy)]
 struct RegionGeometry {
     addressing: DiskAddressing,
@@ -96,11 +64,11 @@ struct RegionGeometry {
 impl RegionGeometry {
     fn of(superblock: &Superblock) -> Self {
         let bucket_size = 1u64 << superblock.bucket_size_log2;
-        let fixed_areas_end = INDEX_AREA_OFFSET + FIXED_AREAS_END;
+        let legacy_blob_end = LEGACY_BLOB_OFFSET + LEGACY_BLOB_ROOM;
         let last_bucket = superblock.device_capacity.saturating_sub(BLOCK_SIZE as u64) / bucket_size;
         Self {
             addressing: primary_addressing(superblock),
-            first_bucket: u32::try_from(fixed_areas_end.div_ceil(bucket_size)).unwrap_or(u32::MAX),
+            first_bucket: u32::try_from(legacy_blob_end.div_ceil(bucket_size)).unwrap_or(u32::MAX),
             end_bucket: u32::try_from(last_bucket).unwrap_or(u32::MAX),
         }
     }
@@ -253,12 +221,12 @@ fn find_committed_root(entries: &[WalEntry]) -> Result<RootList, EngineError> {
 use mimisbrunnr_cache::BlockCache;
 use mimisbrunnr_ontology::{CompiledModule, InstallResult, OntologyModule, OntologyState, ScrubPolicy};
 use mimisbrunnr_pool::{
-    AdministrativeState, DeviceSpec, DiskDescriptorSet, DiskSetup, INDEX_AREA_LENGTH, INDEX_AREA_OFFSET, PlacementRuleSet, PoolManager,
+    AdministrativeState, DeviceSpec, DiskDescriptorSet, DiskSetup, LEGACY_BLOB_OFFSET, LEGACY_BLOB_ROOM, PlacementRuleSet, PoolManager,
     PoolSetup, PoolState, PoolStatus,
 };
 use mimisbrunnr_storage::{
     BLOCK_SIZE, BUCKET_ALLOC_REGION_SIZE_LOG2, BlockDevice, BlockRef, BtreeKind, BucketAllocTable, BucketAllocator, BucketKind, CheckpointHint,
-    DiskAddressing, FreespaceLru, IdKind, NodePtr, RootList, StorageError, Superblock, WritePoints,
+    DiskAddressing, IdKind, NodePtr, RootList, StorageError, Superblock, WritePoints,
     region::{PlacedNode, RegionParams},
 };
 use std::collections::BTreeMap;
@@ -289,8 +257,8 @@ fn cached(device: Arc<dyn BlockDevice>) -> Arc<PrimaryDevice> {
     Arc::new(BlockCache::new(device, HOST_CACHE_BLOCKS))
 }
 
-/// Magic prefix for the index-zone CBOR blob; lets us tell a fresh
-/// (all-zero) zone from a corrupted payload.
+/// Magic prefix for the legacy CBOR blob; lets us tell a fresh
+/// (all-zero) area from a corrupted payload.
 const INDEX_BLOB_MAGIC: u32 = 0x4D49_5849; // "MIXI"
 
 /// Snapshot status reported by [`DiskEngine::status`].
@@ -311,7 +279,7 @@ pub struct EngineStatus {
 pub struct DiskEngine {
     pub engine: Engine,
     /// In-memory blob store keyed by `oid_local` (the bottom 48 bits of the
-    /// `ObjectId`). Kept in RAM until the blob zone lands (BLOB1, BLOB6);
+    /// `ObjectId`). Kept in RAM until blobs have buckets (BLOB1, BLOB6);
     /// only the metadata round-trips through the pool.
     pub blobs: HashMap<u64, Vec<u8>>,
     pub pool: PoolManager,
@@ -347,7 +315,7 @@ pub struct DiskEngine {
     jsets_read_at_mount: Option<usize>,
 }
 
-// ---------- Index-zone CBOR blob shape ----------
+// ---------- Legacy CBOR blob shape ----------
 
 #[derive(Debug, Serialize, Deserialize)]
 struct IndexBlob {
@@ -508,7 +476,7 @@ impl DiskEngine {
     }
 
     // -------------------------------------------------------------------
-    // Persistence: index zone (CBOR blob) and atomic root commit.
+    // Persistence: trees, the legacy blob and atomic root commit.
     // -------------------------------------------------------------------
 
     /// Whether a journaled tree's root moved since the last checkpoint: only a root list naming
@@ -520,7 +488,6 @@ impl DiskEngine {
     /// Record `node`'s pending changes in its trees, leaves without room moving to freshly
     /// allocated regions (ENGINE-DESIGN§1.2) the next checkpoint's root reaches.
     fn write_node(&mut self, node: IndexNode) -> Result<(), EngineError> {
-        let zone_offset = INDEX_AREA_OFFSET;
         let addressing = primary_addressing(&self.superblock);
         let shared: Arc<dyn BlockDevice> = Arc::clone(&self.primary_device) as _;
         // The runs' `journal_seq`: every change is journaled by now, and any later checkpoint is
@@ -540,13 +507,7 @@ impl DiskEngine {
                 self.engine.terms.flush_to_regions(&shared, &mut place)?;
             }
             IndexNode::Forward => {
-                self.engine.forward_index.flush_to_region(
-                    &shared,
-                    addressing,
-                    &mut place,
-                    zone_offset + FORWARD_OVERFLOW_AREA_OFFSET,
-                    FORWARD_OVERFLOW_AREA_REGIONS,
-                )?;
+                self.engine.forward_index.flush_to_region(&shared, addressing, &mut place)?;
             }
             IndexNode::Sequences => {
                 self.engine.sequences.flush_to_region(&shared, &mut place)?;
@@ -571,9 +532,8 @@ impl DiskEngine {
         self.commit()?;
         let before = self.engine.node_blocks(node);
         self.write_node(node)?;
-        if self.trees_moved() || !self.placed.is_empty() || self.engine.forward_index.has_left_chains() {
-            // Only a root reaching the regions moved to may let the pin go, and only one no
-            // longer naming the chains left frees their slots of the small overflow area.
+        if self.trees_moved() || !self.placed.is_empty() {
+            // Only a root reaching the regions moved to may let the pin go.
             self.checkpoint()?;
             return Ok(self.engine.node_blocks(node).saturating_sub(before) * 4096);
         }
@@ -584,23 +544,18 @@ impl DiskEngine {
         Ok(written)
     }
 
-    /// Save the engine's index state to the index zone:
+    /// Save the engine's index state:
     ///
-    /// 1. Flush the trees to their dedicated 256 KiB BTREE-DESIGN§1 regions at
-    ///    fixed slot offsets: the index trees ([`ChunkIndex`], [`TermIndex`],
-    ///    [`ForwardIndex`], [`SequenceIndex`]) append one run of their changed
-    ///    entries each; the others are rewritten whole.
-    /// 2. Write the remaining indices as a length-prefixed CBOR blob at
-    ///    [`LEGACY_CBOR_BLOB_OFFSET`] within the zone.
+    /// 1. Flush the trees to their 256 KiB BTREE-DESIGN§1 regions: the index trees
+    ///    ([`ChunkIndex`], [`TermIndex`], [`ForwardIndex`], [`SequenceIndex`]), the
+    ///    subscriptions and the object table append their changes; the others are rewritten
+    ///    whole.
+    /// 2. Write the remaining state as a length-prefixed CBOR blob at
+    ///    [`LEGACY_BLOB_OFFSET`].
     pub fn save_index_state(&mut self) -> Result<(), EngineError> {
         if self.read_only {
             return Err(EngineError::ReadOnly);
         }
-
-        let zone_offset = INDEX_AREA_OFFSET;
-
-        // The forward-overflow area is the last of the index area's fixed areas.
-        const _: () = assert!(INDEX_AREA_LENGTH >= FIXED_AREAS_END);
 
         // 1. Flush every tree: an append to its region, or a move to a freshly allocated one
         //    whose `BlockRef` the next root takes (ENGINE-DESIGN§1.2).
@@ -681,6 +636,9 @@ impl DiskEngine {
         for (block_ref, size_log2) in tree_regions.iter().filter(|(block_ref, _)| !self.committed_tree_regions.contains_key(*block_ref)) {
             allocator.region_reached(block_ref, *size_log2)?;
         }
+        for (block_ref, size_log2) in self.engine.forward_index.new_chain_regions() {
+            allocator.region_reached(&block_ref, size_log2)?;
+        }
         for block_ref in table_regions.values().flatten() {
             allocator.region_reached(block_ref, BUCKET_ALLOC_REGION_SIZE_LOG2)?;
         }
@@ -700,14 +658,6 @@ impl DiskEngine {
             };
             table.write_to_tree(dev, &mut place)?;
         }
-        // Freespace LRU: pool-scoped until ALLOCATION5 roots it per disk (ALLOCATION-DESIGN§1.4).
-        self.engine
-            .freespace_lru
-            .flush_to_region(
-                self.primary_device.as_ref(),
-                zone_offset + FREESPACE_LRU_REGION_OFFSET,
-            )
-            .map_err(EngineError::from)?;
 
         // 2. Build + write the legacy CBOR blob (everything else).
         let blob = build_index_blob(&self.engine, &self.blobs)?;
@@ -716,9 +666,9 @@ impl DiskEngine {
 
         // Frame: [magic u32 le | length u32 le | cbor bytes ...]
         let total = 4 + 4 + payload.len() as u64;
-        if total > LEGACY_CBOR_BLOB_ROOM {
+        if total > LEGACY_BLOB_ROOM {
             return Err(EngineError::NotImplemented(
-                "legacy index blob too large for the index zone — TODO(ENGINE8): \
+                "legacy index blob too large for its fixed area — TODO(ENGINE8): \
                  migrate the remaining indices off the CBOR blob",
             ));
         }
@@ -726,8 +676,7 @@ impl DiskEngine {
         framed.extend_from_slice(&INDEX_BLOB_MAGIC.to_le_bytes());
         framed.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         framed.extend_from_slice(&payload);
-        self.primary_device
-            .write_at(zone_offset + LEGACY_CBOR_BLOB_OFFSET, &framed)?;
+        self.primary_device.write_at(LEGACY_BLOB_OFFSET, &framed)?;
         self.primary_device.sync()?;
         Ok(())
     }
@@ -913,7 +862,7 @@ impl DiskEngine {
     /// Checkpoint (JOURNAL-DESIGN§1.5): mutations otherwise reach only the journal and the
     /// in-memory trees; [`Self::due`] says when one is due and [`Self::run_due`] runs it.
     ///
-    /// 1. Make every journaled entry durable, then save index state to the index zone.
+    /// 1. Make every journaled entry durable, then save index state.
     /// 2. Append a `Checkpoint` WAL entry recording the new root: durable, it is the committed
     ///    root. The superblock is not written ([`Self::close`] writes it).
     /// 3. Name the checkpoint's jset as the journal's trim point.
@@ -949,6 +898,8 @@ impl DiskEngine {
         let tree_regions = journaled_tree_regions(&self.engine);
         let left = self.committed_tree_regions.iter().filter(|(block_ref, _)| !tree_regions.contains_key(*block_ref));
         replaced.extend(left.map(|(&block_ref, &size_log2)| PlacedRegion { block_ref, size_log2 }));
+        let left_chains = self.engine.forward_index.left_chain_regions();
+        replaced.extend(left_chains.map(|(block_ref, size_log2)| PlacedRegion { block_ref, size_log2 }));
         let mut rerooted_tables = Vec::new();
         for (disk_id, before) in table_roots_before {
             let now = self.pool.descriptors().get(disk_id).and_then(|descriptor| descriptor.buckets_root.as_ref());
@@ -1236,7 +1187,7 @@ impl DiskEngine {
 
     /// Run the transform pipeline, persist the bytes into the in-memory
     /// `blobs` map (placeholder) and append a `WriteBlob` WAL op.
-    /// TODO(BLOB1): write to the blob zone via the placement engine
+    /// TODO(BLOB1): write to data buckets via the placement engine
     /// rather than an in-RAM HashMap.
     pub fn write_blob(
         &mut self,
@@ -1295,7 +1246,7 @@ impl DiskEngine {
     }
 
     /// Subscribe through the in-memory engine; no WAL entry. Subscriptions
-    /// are persisted opaquely as part of the index-zone CBOR blob.
+    /// are persisted opaquely as part of the legacy CBOR blob.
     pub fn subscribe(
         &mut self,
         name: String,
@@ -1477,7 +1428,7 @@ impl DiskEngine {
 }
 
 // ----------------------------------------------------------------------
-// Index-zone CBOR helpers (free functions to avoid borrow conflicts).
+// Region loading and legacy CBOR blob helpers (free functions to avoid borrow conflicts).
 // ----------------------------------------------------------------------
 
 /// Load every index / table from its dedicated 256 KiB
@@ -1486,8 +1437,7 @@ impl DiskEngine {
 ///
 /// Each tree is read from the region its root-list entry names (ENGINE-DESIGN§1.2); a tree
 /// the list does not name loads empty. Each disk's bucket alloc table is read from the tree
-/// its committed descriptor's `buckets_root` names (ALLOCATION-DESIGN§1.2); the freespace LRU
-/// from its fixed area (TODO(ALLOCATION5)).
+/// its committed descriptor's `buckets_root` names (ALLOCATION-DESIGN§1.2).
 fn load_all_regions(
     engine: &mut Engine,
     device: &Arc<PrimaryDevice>,
@@ -1561,7 +1511,6 @@ fn load_all_regions(
         None => BackpointerTable::default(),
     };
     engine.bucket_alloc = tables;
-    engine.freespace_lru = FreespaceLru::load_from_region(device, INDEX_AREA_OFFSET + FREESPACE_LRU_REGION_OFFSET)?;
     Ok(())
 }
 
@@ -1582,13 +1531,11 @@ fn build_index_blob(
 }
 
 fn read_index_blob(device: &dyn BlockDevice) -> Result<Option<IndexBlob>, EngineError> {
-    let zone_offset = INDEX_AREA_OFFSET;
-    let blob_offset = zone_offset + LEGACY_CBOR_BLOB_OFFSET;
     let mut header = [0u8; 8];
-    device.read_at(blob_offset, &mut header)?;
+    device.read_at(LEGACY_BLOB_OFFSET, &mut header)?;
     let magic = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
     if magic == 0 {
-        // Fresh zone — no payload yet.
+        // Fresh pool — no payload yet.
         return Ok(None);
     }
     if magic != INDEX_BLOB_MAGIC {
@@ -1598,11 +1545,11 @@ fn read_index_blob(device: &dyn BlockDevice) -> Result<Option<IndexBlob>, Engine
         return Ok(None);
     }
     let payload_len = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as u64;
-    if payload_len + 8 > LEGACY_CBOR_BLOB_ROOM {
+    if payload_len + 8 > LEGACY_BLOB_ROOM {
         return Ok(None);
     }
     let mut payload = vec![0u8; payload_len as usize];
-    device.read_at(blob_offset + 8, &mut payload)?;
+    device.read_at(LEGACY_BLOB_OFFSET + 8, &mut payload)?;
     let blob: IndexBlob = from_reader(payload.as_slice())?;
     Ok(Some(blob))
 }

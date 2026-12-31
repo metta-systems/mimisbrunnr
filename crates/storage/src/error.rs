@@ -12,9 +12,6 @@ pub enum StorageError {
     #[error("invalid full magic for superblock")]
     InvalidFullMagic,
 
-    #[error("invalid block kind: {0}")]
-    InvalidBlockKind(u16),
-
     #[error("invalid btree kind: {0}")]
     InvalidBtreeKind(u16),
 

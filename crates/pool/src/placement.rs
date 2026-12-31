@@ -417,7 +417,7 @@ mod tests {
     fn a_region_of_another_kind_is_refused() {
         let (_dir, dev) = fresh_device();
         let params = RegionParams { kind: BtreeKind::Ontology, ..region_params() };
-        let mut region = Region::create_in_place(&dev, 0, params, &[]).unwrap();
+        let mut region = Region::create(&dev, 0, params, &[]).unwrap();
         region.append_entries(&dev, 0, &[((1u64, 0u32), RunEntry::Value(b"not rules"))]).unwrap();
         assert!(matches!(
             PlacementRuleSet::load_from_region(&dev, 0, &tag_of),

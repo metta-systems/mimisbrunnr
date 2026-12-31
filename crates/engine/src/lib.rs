@@ -18,8 +18,8 @@
 //! ## Current limitations
 //!
 //! - **Index persistence**: indices and tables live in BTREE-DESIGN§1 B+ tree
-//!   regions at fixed offsets; oplog, path contexts, scalar counters and the
-//!   in-memory blob map still ride in a legacy CBOR blob in the index zone.
+//!   regions in allocated buckets; oplog, path contexts, scalar counters and the
+//!   in-memory blob map still ride in a legacy CBOR blob at a fixed offset.
 //!   `TODO(ENGINE8)`: retire the legacy blob.
 //! - **Snapshots** are stubbed (`snapshot_create` returns
 //!   `EngineError::NotImplemented`; SNAPSHOT6).

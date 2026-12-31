@@ -1,8 +1,7 @@
 //! Bucket allocator — ALLOCATION-DESIGN§1.1, ALLOCATION-DESIGN§1.2, ALLOCATION-DESIGN§1.3, ALLOCATION-DESIGN§1.5.
 //!
 //! Wraps a [`BucketAllocTable`] with the `(alloc, free, deref)`
-//! operations the engine needs to land trees in real allocated buckets
-//! instead of the pre-R1c fixed-offset index zone layout.
+//! operations the engine needs to land trees in allocated buckets.
 //!
 //! ## Allocation model (first pass)
 //!
