@@ -264,7 +264,7 @@ fn query_sql_reads_record_field_columns_from_the_object_table() {
     let f = Fixture::new();
     let mut engine = f.open();
     let mut oids = Vec::new();
-    for size in [100usize, 2 << 20] {
+    for size in [100usize, 1 << 20] {
         let oid = create_one(&mut engine);
         let oid_arg = format!("obj:{}", oid.local_seq());
         commands::run_tag(&mut engine, &mut Cursor::new(Vec::new()), &oid_arg, &["video".into()]).unwrap();
@@ -272,11 +272,11 @@ fn query_sql_reads_record_field_columns_from_the_object_table() {
         oids.push(oid);
     }
     let out = capture(|w| {
-        commands::run_query_sql(&mut engine, w, "SELECT id, size FROM objects WHERE tag = 'video' AND size > 1048576", false)
+        commands::run_query_sql(&mut engine, w, "SELECT id, size FROM objects WHERE tag = 'video' AND size > 524288", false)
             .unwrap();
     });
     assert!(out.starts_with("id\tsize\n"), "{out}");
-    assert!(out.contains(&format!("{}\t{}", oids[1], 2 << 20)), "{out}");
+    assert!(out.contains(&format!("{}\t{}", oids[1], 1 << 20)), "{out}");
     assert!(!out.contains(&oids[0].to_string()), "{out}");
     assert!(out.contains("(1 row)"), "{out}");
 }

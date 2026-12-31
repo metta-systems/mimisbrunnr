@@ -8,7 +8,7 @@ LZ4 needs a new workspace dependency (`lz4_flex`). Decide whether to add LZ4 nex
 
 ## BLOB-D2 — Compression granularity
 
-A compressed chunk holds at most `encoded_extent_max` plaintext bytes (pool-wide, default 128 KiB) and is decoded whole, so the chunk is the compression unit and needs no frame table (METADATA-DESIGN§1.3, the content map's size limits). Still open: whether the cap should vary per storage class (smaller for random-access databases, larger for archives) instead of one pool-wide value, and the on-disk framing of a compressed chunk (algorithm id, stored length, any header) beyond what the record's `compression` field and the chunk's `ChunkEntry.stored_length` already say. Blocks [SPEC7](specification-implementation-plan.md).
+A compressed chunk holds at most `encoded_extent_max` plaintext bytes (pool-wide, default 128 KiB) and is decoded whole, so the chunk is the compression unit and needs no frame table (METADATA-DESIGN§1.3, the content map's size limits). Still open: whether the cap should vary per storage class (smaller for random-access databases, larger for archives) instead of one pool-wide value, and the on-disk framing of a compressed chunk (algorithm id, stored length, any header) beyond what the record's `compression` field and the chunk's `ChunkEntry.stored_length` already say; and how replay learns a one-chunk object's stored length, which the `WriteBlob` payload does not carry (JOURNAL-DESIGN§1.3). Blocks [SPEC7](specification-implementation-plan.md).
 
 ## BLOB-D3 — Compression on the device
 

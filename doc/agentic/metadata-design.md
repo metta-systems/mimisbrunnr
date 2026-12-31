@@ -523,7 +523,7 @@ applied under those ops' LSNs, so the mutation path and replay produce the same 
 | `ReplaceChunks` completing a staged chunk | the `Staging` backpointer becomes the chunk's `Chunk` backpointer |
 | `TransferDelete` with chunks still staged | remove their `Staging` backpointers, freeing the staging extents |
 | `Checkpoint` | insert one per copy of every region the new root reaches and the old did not: `BtreeNode`; remove those of every region it no longer reaches. Regions written after the last checkpoint have none — a crash leaves them unreferenced |
-| an op that physically removes an owner's last name for a location (`ReplaceChunks`, `TruncateChunks`, snapshot cleanup, deletion reclaim; SNAPSHOTS-DESIGN§1.6) | remove that owner's backpointers |
+| an op that physically removes an owner's last name for a location (`WriteBlob` or `WriteInline` over an extent, `ReplaceChunks`, `TruncateChunks`, snapshot cleanup, deletion reclaim; SNAPSHOTS-DESIGN§1.6) | remove that owner's backpointers |
 | `ReconcileMove`, `ReconcileReplicate`, `ReconcileDropReplica` | move, add or remove the location's backpointers for every owner, with the owner updates (RECONCILE-DESIGN§1.5) |
 
 Every field comes from the op: the owner kind and key as above, the length and `bucket_gen` from

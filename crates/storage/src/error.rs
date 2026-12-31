@@ -158,6 +158,10 @@ pub enum StorageError {
         bucket_size_log2: u8,
     },
 
+    /// An extent longer than a bucket was requested; extents never span buckets.
+    #[error("extent of {sectors} sectors does not fit a bucket of {bucket_sectors}")]
+    ExtentDoesNotFitBucket { sectors: u32, bucket_sectors: u32 },
+
     /// Live-sector accounting named a bucket the alloc table has no entry for.
     #[error("unknown bucket {bucket_no}")]
     UnknownBucket { bucket_no: u32 },

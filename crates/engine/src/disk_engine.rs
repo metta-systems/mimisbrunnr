@@ -22,7 +22,7 @@
 //! freespace LRU, rooted in `DiskDescriptor.freespace_root`.
 //!
 //! The legacy blob now carries only the transient `blobs: HashMap<u64, Vec<u8>>`
-//! (replaced by the real data buckets in BLOB1, BLOB2 and BLOB6).
+//! reads are served from; the content itself is in data buckets (BLOB2, BLOB6).
 //!
 //! Pools formatted before the region layout above (when every index
 //! lived in the CBOR blob) are **not** supported; recreate them.
@@ -164,10 +164,7 @@ fn block_ref_offset(
     tables: &BTreeMap<DiskId, BucketAllocTable>,
 ) -> Result<u64, StorageError> {
     let offset = addressing.block_offset(&block_ref)?;
-    match tables.get(&block_ref.disk_id) {
-        Some(table) => table.check(&block_ref)?,
-        None => return Err(StorageError::StaleBlockRef { expected: block_ref.generation, actual: 0 }),
-    }
+    check_block_ref(tables, &block_ref)?;
     Ok(offset)
 }
 
@@ -215,20 +212,21 @@ use mimisbrunnr_pool::{
 };
 use mimisbrunnr_storage::{
     BLOCK_SIZE, BUCKET_ALLOC_REGION_SIZE_LOG2, BlockDevice, BlockRef, BtreeKind, BucketAllocTable, BucketAllocator, BucketKind, CheckpointHint,
-    DiskAddressing, IdKind, NodePtr, RootList, StorageError, Superblock, WritePoints,
+    DiskAddressing, IdKind, NodePtr, RootList, StorageError, Superblock, WritePoints, checksum64,
     region::{PlacedNode, RegionParams},
 };
 use std::collections::BTreeMap;
 use mimisbrunnr_types::{
     ChangeInterest, DiskId, ObjectId, Query, SubscriptionId, TagId, Value,
 };
-use mimisbrunnr_journal::{Checkpoint, Durability, OntologyDelete, OntologyPut, Wal, WalEntry, WalOp, WalOpKind};
+use mimisbrunnr_journal::{BucketAlloc, Checkpoint, Durability, OntologyDelete, OntologyPut, ReplicaSet, Wal, WalEntry, WalOp, WalOpKind};
+use mimisbrunnr_transform::TransformResult;
 use mimisbrunnr_watch::{Retention, SubscriptionEngine};
 use serde::{Deserialize, Serialize};
 
 use crate::{
     Engine, EngineError, IndexNode, OpKind,
-    engine::BlobWriteResult,
+    engine::{BlobWriteResult, check_block_ref},
     wal_proj::{project_op, replay_wal_op},
 };
 
@@ -266,8 +264,7 @@ pub struct EngineStatus {
 pub struct DiskEngine {
     pub engine: Engine,
     /// In-memory blob store keyed by `oid_local` (the bottom 48 bits of the
-    /// `ObjectId`). Kept in RAM until blobs have buckets (BLOB1, BLOB6);
-    /// only the metadata round-trips through the pool.
+    /// `ObjectId`), which reads are served from until they follow the locator (BLOB2, BLOB6).
     pub blobs: HashMap<u64, Vec<u8>>,
     pub pool: PoolManager,
     /// The primary disk read through the block cache (ENGINE-DESIGN§2.1).
@@ -814,9 +811,6 @@ impl DiskEngine {
             }
             self.engine.note_journaled(lsn);
             self.wal.note_replayed(&entry);
-            if let Ok(WalOp::AddTag(add)) = WalOp::decode(kind, &entry.payload) {
-                self.move_out_if_encrypted(ObjectId::from_u64(add.oid))?;
-            }
         }
         self.engine.settle_ontology()?;
         self.wal.set_pins(self.engine.journal_pins());
@@ -918,6 +912,8 @@ impl DiskEngine {
         for region in replaced {
             allocator.free_region(&self.write_points, &region.block_ref, region.size_log2)?;
         }
+        // Data buckets rewrites emptied, which the root before this one may still have named.
+        allocator.free_empty_buckets(&self.write_points, BucketKind::Data)?;
 
         // Track replay watermark.
         self.engine.last_applied_lsn = self.engine.last_applied_lsn.max(lsn);
@@ -1016,8 +1012,13 @@ impl DiskEngine {
             return Err(EngineError::ReadOnly);
         }
         self.engine.add_tag(oid, tag)?;
-        self.move_out_if_encrypted(oid)?;
-        self.append_wal(&OpKind::AddTag { oid, tag }, durability)?;
+        let mut ops = vec![OpKind::AddTag { oid, tag }];
+        // Inline content the tag's policy encrypts leaves the record in the same commit
+        // (METADATA-DESIGN§1.2). TODO(ENCRYPTION5): encrypted as the policy says.
+        if let Some(content) = self.engine.inline_content_to_move_out(oid)? {
+            ops.push(self.store_extent(oid, &content)?.1);
+        }
+        self.append_wal_together(&ops, durability)?;
         Ok(())
     }
 
@@ -1161,10 +1162,8 @@ impl DiskEngine {
         Ok(self.wal.flush_due(self.primary_device.as_ref(), now_ns)?)
     }
 
-    /// Run the transform pipeline, persist the bytes into the in-memory
-    /// `blobs` map (placeholder) and append a `WriteBlob` WAL op.
-    /// TODO(BLOB1): write to data buckets via the placement engine
-    /// rather than an in-RAM HashMap.
+    /// Write `plaintext` as `oid`'s content: at most 40 bytes into its record, more as one
+    /// extent in a data bucket (BLOB-DESIGN "Write"), at most a bucket long.
     pub fn write_blob(
         &mut self,
         oid: ObjectId,
@@ -1183,17 +1182,84 @@ impl DiskEngine {
             let size = plaintext.len() as u64;
             return Ok(BlobWriteResult { content_hash, original_size: size, stored_size: size, data: plaintext.to_vec(), chunking: None });
         }
-        let res = self.engine.write_blob(oid, plaintext)?;
-        self.blobs.insert(oid.local_seq(), res.data.clone());
-        self.append_wal(
-            &OpKind::WriteBlob {
-                oid,
-                content_hash: res.content_hash,
-                size: res.original_size,
-            },
-            durability,
+        let written_at = self.engine.clock.now();
+        let (content, op) = self.store_extent(oid, plaintext)?;
+        self.engine.subscriptions.on_content_changed(oid, 0, written_at.physical_ns);
+        self.append_wal(&op, durability)?;
+        Ok(BlobWriteResult {
+            content_hash: content.content_hash,
+            original_size: content.original_size,
+            stored_size: content.stored_size,
+            data: content.data,
+            chunking: self.engine.chunking_for(oid, content.original_size)?,
+        })
+    }
+
+    /// Write `plaintext` through the transform pipeline to a data bucket and name the extent in
+    /// `oid`'s record, at the clock's latest time; returns the op that journals it, which the
+    /// caller appends.
+    fn store_extent(&mut self, oid: ObjectId, plaintext: &[u8]) -> Result<(TransformResult, OpKind), EngineError> {
+        if !self.engine.object_table.contains(oid.to_u64())? {
+            return Err(EngineError::ObjectNotFound(oid));
+        }
+        let content = self.engine.transform.apply(plaintext)?;
+        if content.stored_size != content.original_size {
+            return Err(EngineError::NotImplemented(
+                "content stored in another size than its own — TODO(SPEC7): `WriteBlob` carries no stored length",
+            ));
+        }
+        let (replicas, extent_sum) = self.place_extent(&content.data)?;
+        let (content_hash, size) = (content.content_hash, content.original_size);
+        let written_at = self.engine.clock.latest();
+        self.engine.apply_write_blob(oid, content_hash, size, &replicas, written_at.physical_ns)?;
+        self.blobs.insert(oid.local_seq(), content.data.clone());
+        Ok((content, OpKind::WriteBlob { oid, content_hash, size, extent_sum, replicas }))
+    }
+
+    /// Write `stored` to sectors of the primary disk's open data bucket and make them durable,
+    /// so no journal entry naming them can outlive them; returns where, and the checksum of the
+    /// sectors written. Empty content takes no location.
+    // TODO(JOURNAL11): one barrier with the entry's jset. TODO(BLOB5): the disks and copies
+    // placement chooses.
+    fn place_extent(&mut self, stored: &[u8]) -> Result<(ReplicaSet, u64), EngineError> {
+        if stored.is_empty() {
+            return Ok((ReplicaSet::default(), 0));
+        }
+        let geometry = RegionGeometry::of(&self.superblock);
+        if stored.len() as u64 > 1 << geometry.addressing.bucket_size_log2 {
+            return Err(EngineError::NotImplemented("content longer than one bucket — TODO(BLOB3): written as chunks"));
+        }
+        let mut sectors = stored.to_vec();
+        sectors.resize(stored.len().next_multiple_of(BLOCK_SIZE), 0);
+        let open_bucket = |write_points: &WritePoints| write_points.open_bucket(BucketKind::Data).map(|open| (open.bucket_no, open.generation));
+        let open_before = open_bucket(&self.write_points);
+        let location = geometry.allocator(&mut self.engine.bucket_alloc).alloc_extent(
+            &mut self.write_points,
+            BucketKind::Data,
+            (sectors.len() / BLOCK_SIZE) as u32,
         )?;
-        Ok(res)
+        if open_bucket(&self.write_points) != open_before {
+            // Replay needs the bucket in its table before the entries naming extents in it.
+            let opened = WalOp::BucketAlloc(BucketAlloc {
+                disk_id: location.disk_id,
+                bucket_no: location.bucket_no,
+                kind: BucketKind::Data as u8,
+                generation: location.generation,
+            });
+            let latest = self.engine.clock.latest();
+            // Durable with the first entry naming an extent in it, whenever that is.
+            let with_the_next = Durability::Buffered { max_delay: std::time::Duration::MAX };
+            if let Err(error) = self.wal.append_batch(self.primary_device.as_ref(), &[opened], latest, with_the_next) {
+                // No later extent may go to a bucket the journal does not know.
+                geometry.allocator(&mut self.engine.bucket_alloc).release(&mut self.write_points, BucketKind::Data)?;
+                return Err(error.into());
+            }
+        }
+        self.primary_device.write_at(geometry.addressing.block_offset(&location)?, &sectors)?;
+        self.primary_device.sync()?;
+        let mut replicas = ReplicaSet { replica_count: 1, ..ReplicaSet::default() };
+        replicas.replicas[0] = location;
+        Ok((replicas, checksum64(&sectors)))
     }
 
     /// Read previously-written blob bytes for `oid`. Returns
@@ -1212,17 +1278,7 @@ impl DiskEngine {
         Ok(self.blobs.get(&oid.local_seq()).cloned())
     }
 
-    /// An `Inline` object whose policy has come to encrypt it moves its content out of
-    /// the record, in the same commit as the tag that brought the policy (METADATA-DESIGN§1.2).
-    fn move_out_if_encrypted(&mut self, oid: ObjectId) -> Result<(), EngineError> {
-        if let Some(content) = self.engine.move_out_if_encrypted(oid)? {
-            self.blobs.insert(oid.local_seq(), content);
-        }
-        Ok(())
-    }
-
-    /// Subscribe through the in-memory engine; no WAL entry. Subscriptions
-    /// are persisted opaquely as part of the legacy CBOR blob.
+    /// Subscribe through the in-memory engine; no WAL entry: the next checkpoint persists it.
     pub fn subscribe(
         &mut self,
         name: String,
@@ -1390,16 +1446,21 @@ impl DiskEngine {
         Ok(())
     }
 
-    fn append_wal(&mut self, op: &OpKind, durability: Durability) -> Result<u64, EngineError> {
+    fn append_wal(&mut self, op: &OpKind, durability: Durability) -> Result<(), EngineError> {
+        self.append_wal_together(std::slice::from_ref(op), durability)
+    }
+
+    /// Append `ops` in one jset: a crash keeps all of them or none.
+    fn append_wal_together(&mut self, ops: &[OpKind], durability: Durability) -> Result<(), EngineError> {
         // The mutation's own time, which replay gives the change back.
         let mutated_at = self.engine.clock.latest();
         self.journal_ontology(durability)?;
-        let wal_op = project_op(op, mutated_at.physical_ns);
-        let lsns = self.wal.append_batch(self.primary_device.as_ref(), &[wal_op], mutated_at, durability)?;
-        self.engine.note_journaled(lsns[0]);
+        let wal_ops: Vec<WalOp> = ops.iter().map(|op| project_op(op, mutated_at.physical_ns)).collect();
+        for lsn in self.wal.append_batch(self.primary_device.as_ref(), &wal_ops, mutated_at, durability)? {
+            self.engine.note_journaled(lsn);
+        }
         self.wal.set_pins(self.engine.journal_pins());
-        self.relieve_journal_pressure()?;
-        Ok(lsns[0])
+        self.relieve_journal_pressure()
     }
 }
 

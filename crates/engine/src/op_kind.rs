@@ -7,6 +7,7 @@
 //! to one or more WAL ops; the mapping lives in
 //! [`crate::wal_proj::project_op`].
 
+use mimisbrunnr_journal::ReplicaSet;
 use mimisbrunnr_types::{ObjectId, TagId, Value};
 
 /// One engine-level mutation. Order matches SPECIFICATION-DESIGN§15 table.
@@ -47,11 +48,14 @@ pub enum OpKind {
     /// Respace a collection's positions.
     RenumberSequence { term_id: u64 },
     /// Non-chunked blob write — content metadata only; the blob bytes go to
-    /// data buckets.
+    /// data buckets, at `replicas`.
     WriteBlob {
         oid: ObjectId,
         content_hash: [u8; 32],
         size: u64,
+        /// The block checksum of the sectors written (JOURNAL-DESIGN§1.3).
+        extent_sum: u64,
+        replicas: ReplicaSet,
     },
     /// Content of at most 40 bytes, held in the object's record.
     WriteInline {

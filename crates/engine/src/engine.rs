@@ -9,16 +9,19 @@
 use std::collections::BTreeMap;
 
 use mimisbrunnr_index::{ChunkIndex, ForwardEntry, ForwardIndex, SequenceIndex, TermIndex};
+use mimisbrunnr_journal::ReplicaSet;
 use mimisbrunnr_meta::{
-    BackpointerTable, ExtentLocator, ObjectRecord, ObjectTable,
+    BackpointerKey, BackpointerTable, BackpointerValue, ExtentLocator, ObjectRecord, ObjectTable, ReplicaRef,
 };
 use mimisbrunnr_ontology::{
     ClosureTables, CompiledModule, ConstraintViolation, DEFAULT_INSTALLER, Derived, InstallResult, OntologyModule, OntologyState,
     ScrubPolicy, Term, ValueRule,
 };
 use mimisbrunnr_query::QueryExecutor;
-use mimisbrunnr_storage::{BtreeKind, BucketAllocEntry, BucketAllocTable, BucketKind, JournalPin, TreeRegions};
-use mimisbrunnr_transform::{TransformPipeline, TransformResult};
+use mimisbrunnr_storage::{
+    BLOCK_SIZE, BlockRef, BtreeKind, BucketAllocEntry, BucketAllocTable, BucketKind, JournalPin, LIVE_SECTORS_MAX, StorageError, TreeRegions,
+};
+use mimisbrunnr_transform::TransformPipeline;
 use mimisbrunnr_types::{
     Assertion, ChangeInterest, ChunkParams, ChunkingAlgo, DiskId, NodeId, ObjectId, ObjectState, Query, RecordField, SubscriptionId, SystemLabel, TagId,
     TagOrigin, TagSemantics, Value, ValueType,
@@ -95,9 +98,17 @@ use roaring::RoaringTreemap;
 
 use crate::{BlockedReport, EngineError, IndexNode, OpKind, clock::HybridClock};
 
-/// Result of [`Engine::write_blob`]: the post-transform metadata. The engine
-/// itself does not own the blob bytes — those land in
-/// [`crate::DiskEngine::blobs`].
+/// The dereference check (ALLOCATION-DESIGN§1.3) against its disk's table among `tables`: a
+/// reference to a disk without a table is as stale as one with another generation than its
+/// bucket's.
+pub(crate) fn check_block_ref(tables: &BTreeMap<DiskId, BucketAllocTable>, block_ref: &BlockRef) -> Result<(), StorageError> {
+    match tables.get(&block_ref.disk_id) {
+        Some(table) => table.check(block_ref),
+        None => Err(StorageError::StaleBlockRef { expected: block_ref.generation, actual: 0 }),
+    }
+}
+
+/// Result of [`crate::DiskEngine::write_blob`]: the post-transform metadata.
 #[derive(Debug, Clone)]
 pub struct BlobWriteResult {
     pub content_hash: [u8; 32],
@@ -119,11 +130,10 @@ struct RulesInForce {
 /// In-memory engine state.
 pub struct Engine {
     pub object_table: ObjectTable,
-    /// Backpointer table — METADATA-DESIGN§2.2. Snapshot-agnostic. The engine
-    /// doesn't drive backpointer mutations yet (ENGINE5), but
-    /// the field is present so the empty table round-trips through
-    /// commit / load against its dedicated B+ tree region.
-    /// TODO(ENGINE5): populate on every blob / chunk write.
+    /// Backpointer table — METADATA-DESIGN§2.2. Snapshot-agnostic. One-extent writes keep it;
+    /// each checkpoint rewrites it whole as one region.
+    /// TODO(ENGINE5): populate on every other op that derives backpointers, as a tree of more
+    /// than one region.
     pub backpointer_table: BackpointerTable,
     /// Each disk's bucket alloc table by `disk_id` (ALLOCATION-DESIGN§1.2); a disk nothing was
     /// allocated on has none. Checkpoints allocate the named trees' regions from the primary
@@ -1197,37 +1207,79 @@ impl Engine {
         Ok(())
     }
 
-    /// Run the configured transform pipeline over `plaintext` and update the
-    /// `ObjectRecord` content metadata.
-    pub fn write_blob(
+    /// Name the one extent `oid`'s content of `size` bytes was written to, at `replicas`
+    /// (`WriteBlob`), live and in replay alike: each location's backpointer goes in and its
+    /// sectors become live, those of the content replaced leave (METADATA-DESIGN§2.2,
+    /// ALLOCATION-DESIGN§1.2).
+    pub(crate) fn apply_write_blob(
         &mut self,
         oid: ObjectId,
-        plaintext: &[u8],
-    ) -> Result<BlobWriteResult, EngineError> {
-        let raw = oid.to_u64();
-        if !self.object_table.contains(raw)? {
-            return Err(EngineError::ObjectNotFound(oid));
-        }
-        let ts = self.clock.now();
-        let result: TransformResult = self.transform.apply(plaintext)?;
+        content_hash: [u8; 32],
+        size: u64,
+        replicas: &ReplicaSet,
+        at_ns: i64,
+    ) -> Result<(), EngineError> {
         let before = self.derived_of(oid)?;
-        if let Some(rec) = self.object_table.get_mut(raw)? {
-            // TODO(BLOB1): the written extent's replicas; the bytes sit in the legacy
-            // blob map until then.
-            rec.set_extent(&ExtentLocator::default(), 0, result.original_size, result.stored_size, result.content_hash);
-            rec.modified_ns = ts.physical_ns;
+        let record = self.object_table.get(oid.to_u64())?.ok_or(EngineError::ObjectNotFound(oid))?;
+        let locations = &replicas.replicas[..usize::from(replicas.replica_count)];
+        for location in locations {
+            check_block_ref(&self.bucket_alloc, location)?;
+        }
+        self.release_extent(oid)?;
+        let mut extent = ExtentLocator::default();
+        for (slot, location) in locations.iter().enumerate() {
+            extent.replicas[slot] = ReplicaRef { disk_id: location.disk_id, sector_offset: location.sector, bucket_no: location.bucket_no };
+            extent.generations[slot] = location.generation as u16;
+            self.own_location(oid, location, size)?;
+        }
+        // Inline content its policy moves out (METADATA-DESIGN§1.2) is no payload change.
+        let moved_out = record.inline_content().is_some() && (record.length, record.content_hash) == (size, content_hash);
+        if let Some(record) = self.object_table.get_mut(oid.to_u64())? {
+            // `WriteBlob` carries no stored length: content is stored as it is.
+            // TODO(SPEC7): a compressed extent's.
+            record.set_extent(&extent, replicas.replica_count, size, size, content_hash);
+            if !moved_out {
+                record.modified_ns = at_ns;
+            }
         }
         // A record field changed: its bucket terms move (INDEX-DESIGN§2.4).
-        self.repost(oid, before)?;
-        self.subscriptions
-            .on_content_changed(oid, 0, ts.physical_ns);
-        Ok(BlobWriteResult {
-            content_hash: result.content_hash,
-            original_size: result.original_size,
-            stored_size: result.stored_size,
-            data: result.data,
-            chunking: self.chunking_for(oid, result.original_size)?,
-        })
+        self.repost(oid, before)
+    }
+
+    /// Give `oid`'s one-extent content of `stored_length` bytes at `location` its backpointer;
+    /// a location's first owner makes its sectors live.
+    fn own_location(&mut self, oid: ObjectId, location: &BlockRef, stored_length: u64) -> Result<(), EngineError> {
+        let sectors = u32::try_from(stored_length.div_ceil(BLOCK_SIZE as u64)).unwrap_or(u32::MAX);
+        let value = BackpointerValue::new(sectors, location.generation)?;
+        let BlockRef { disk_id, bucket_no, sector, .. } = *location;
+        if self.backpointer_table.owners_of(disk_id, bucket_no, sector).next().is_none() {
+            // The bucket's size is the disk's to know; the allocator kept the extent within it.
+            self.bucket_alloc.entry(disk_id).or_default().add_live_sectors(bucket_no, sectors, LIVE_SECTORS_MAX)?;
+        }
+        self.backpointer_table.insert(BackpointerKey::chunk(disk_id, bucket_no, sector, oid.to_u64(), 0), value);
+        Ok(())
+    }
+
+    /// Drop `oid`'s backpointers to the extent its record names, if any; a location's last
+    /// owner takes its sectors with it. The bucket is not free for reuse before a checkpoint
+    /// commits a root without the location ([`BucketAllocator::free_empty_buckets`]).
+    ///
+    /// [`BucketAllocator::free_empty_buckets`]: mimisbrunnr_storage::BucketAllocator::free_empty_buckets
+    fn release_extent(&mut self, oid: ObjectId) -> Result<(), EngineError> {
+        let Some(record) = self.object_table.get(oid.to_u64())? else { return Ok(()) };
+        let Some(extent) = record.extent() else { return Ok(()) };
+        for replica in extent.replicas.iter().take(usize::from(record.replica_count)) {
+            let ReplicaRef { disk_id, sector_offset, bucket_no } = *replica;
+            let key = BackpointerKey::chunk(disk_id, bucket_no, sector_offset, oid.to_u64(), 0);
+            let Some(owned) = self.backpointer_table.remove(&key) else { continue };
+            let table = self.bucket_alloc.entry(disk_id).or_default();
+            // A stale one covers nothing of the bucket as it is now (ALLOCATION-DESIGN§1.3).
+            let current = table.generation(bucket_no) == Some(owned.bucket_gen);
+            if current && self.backpointer_table.owners_of(disk_id, bucket_no, sector_offset).next().is_none() {
+                table.remove_live_sectors(bucket_no, owned.length_sectors())?;
+            }
+        }
+        Ok(())
     }
 
     /// Store `content` (at most [`mimisbrunnr_meta::LOCATOR_SIZE`] bytes) in `oid`'s record (METADATA-DESIGN§1.2
@@ -1243,10 +1295,12 @@ impl Engine {
 
     fn apply_write_inline(&mut self, oid: ObjectId, content: &[u8], content_hash: [u8; 32], modified_ns: i64) -> Result<(), EngineError> {
         let before = self.derived_of(oid)?;
-        let record = self.object_table.get_mut(oid.to_u64())?.ok_or(EngineError::ObjectNotFound(oid))?;
-        if !record.set_inline(content, content_hash) {
+        if content.len() > mimisbrunnr_meta::LOCATOR_SIZE {
             return Err(EngineError::InlineTooLarge(content.len()));
         }
+        self.release_extent(oid)?;
+        let record = self.object_table.get_mut(oid.to_u64())?.ok_or(EngineError::ObjectNotFound(oid))?;
+        record.set_inline(content, content_hash);
         record.modified_ns = modified_ns;
         // A record field changed: its bucket terms move (INDEX-DESIGN§2.4).
         self.repost(oid, before)
@@ -1260,20 +1314,15 @@ impl Engine {
         Ok(policy.encryption.is_some_and(|mode| mode != mimisbrunnr_types::EncryptionMode::None))
     }
 
-    /// Take an `Inline` object's content out of its record once its policy encrypts it
-    /// (METADATA-DESIGN§1.2), leaving it located elsewhere with the same length and hash;
-    /// `None` when the content is not inline or the policy sets no encryption.
-    pub fn move_out_if_encrypted(&mut self, oid: ObjectId) -> Result<Option<Vec<u8>>, EngineError> {
+    /// The content of an `Inline` object whose policy encrypts it, which must leave its record
+    /// (METADATA-DESIGN§1.2); `None` when the content is not inline or the policy sets no
+    /// encryption.
+    pub fn inline_content_to_move_out(&self, oid: ObjectId) -> Result<Option<Vec<u8>>, EngineError> {
         if !self.policy_encrypts(oid)? {
             return Ok(None);
         }
-        let Some(record) = self.object_table.get(oid.to_u64())? else { return Ok(None) };
-        let Some(content) = record.inline_content().map(<[u8]>::to_vec) else { return Ok(None) };
-        let (length, content_hash) = (record.length, record.content_hash);
-        let Some(record) = self.object_table.get_mut(oid.to_u64())? else { return Ok(None) };
-        // TODO(BLOB1): a real extent or packed slot, encrypted as the policy says (ENCRYPTION5).
-        record.set_extent(&ExtentLocator::default(), 0, length, length, content_hash);
-        Ok(Some(content))
+        let record = self.object_table.get(oid.to_u64())?;
+        Ok(record.as_ref().and_then(|record| record.inline_content()).map(<[u8]>::to_vec))
     }
 
     /// The index changes not yet flushed are journaled at or before `lsn`.
@@ -1788,15 +1837,16 @@ impl Engine {
         Ok(())
     }
 
-    pub(crate) fn replay_write_blob(&mut self, oid: ObjectId, content_hash: [u8; 32], size: u64, at_ns: i64) -> Result<(), EngineError> {
+    pub(crate) fn replay_write_blob(
+        &mut self,
+        oid: ObjectId,
+        content_hash: [u8; 32],
+        size: u64,
+        replicas: &ReplicaSet,
+        at_ns: i64,
+    ) -> Result<(), EngineError> {
         self.ensure_record(oid)?;
-        let before = self.derived_of(oid)?;
-        if let Some(rec) = self.object_table.get_mut(oid.to_u64())? {
-            // TODO(BLOB1): the journaled extent's replicas.
-            rec.set_extent(&ExtentLocator::default(), 0, size, size, content_hash);
-            rec.modified_ns = at_ns;
-        }
-        self.repost(oid, before)
+        self.apply_write_blob(oid, content_hash, size, replicas, at_ns)
     }
 
     pub(crate) fn replay_write_inline(&mut self, oid: ObjectId, content: &[u8], content_hash: [u8; 32], at_ns: i64) -> Result<(), EngineError> {

@@ -184,7 +184,7 @@ record rules:
   remaining padding is not zero. Counting words lets one entry be as large as its jset
   (256 KiB), so no op is split across entries for size.
 - An extent checksum (`extent_sum`) is the block checksum (FORMAT-DESIGN§1.4) of the extent's bytes as
-  written; recovery uses it to verify data written in the same commit (JOURNAL-DESIGN§1.5).
+  written, whole sectors with their zero padding; recovery uses it to verify data written in the same commit (JOURNAL-DESIGN§1.5).
 - A `ReplicaSet` (72 bytes) is `replica_count: u8`, 7 bytes of padding and
   `replicas: [BlockRef; 4]`, slots `[replica_count..4)` zero: the copies of one extent or block
   written together (METADATA-DESIGN§2.1).

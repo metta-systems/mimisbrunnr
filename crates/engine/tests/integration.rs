@@ -577,18 +577,6 @@ fn remove_relation_drops_assertion() {
 }
 
 #[test]
-fn write_blob_updates_object_record_metadata() {
-    let mut e = Engine::new(1);
-    let oid = e.create_object().unwrap();
-    let res = e.write_blob(oid, b"hello world").unwrap();
-    assert_eq!(res.original_size, 11);
-    let rec = e.record(oid).unwrap();
-    assert_eq!((rec.length, rec.stored_length), (11, 11));
-    assert_eq!(rec.content_hash, res.content_hash);
-    assert_eq!(rec.content_kind().unwrap(), mimisbrunnr_meta::ContentKind::Extent);
-}
-
-#[test]
 fn delete_unknown_object_errors() {
     let mut e = Engine::new(1);
     let ghost = ObjectId::from_parts(1, 999);
@@ -2375,38 +2363,152 @@ fn an_encrypting_policy_keeps_content_out_of_the_record_and_moves_inline_content
         Some(mimisbrunnr_types::StoragePolicy { encryption: Some(mimisbrunnr_types::EncryptionMode::Xts), ..Default::default() });
     let oid = e.create_object().unwrap();
     let content = [0x30u8; 30];
-    e.write_inline(oid, &content).unwrap();
+    let content_hash = e.write_inline(oid, &content).unwrap();
+    let written_ns = e.record(oid).unwrap().modified_ns;
     assert!(!e.policy_encrypts(oid).unwrap());
-    assert_eq!(e.move_out_if_encrypted(oid).unwrap(), None, "no policy, nothing moves");
+    assert_eq!(e.inline_content_to_move_out(oid).unwrap(), None, "no policy, nothing moves");
 
     e.add_tag(oid, secret).unwrap();
     assert!(e.policy_encrypts(oid).unwrap(), "the tag's policy sets an encryption mode");
-    assert_eq!(e.move_out_if_encrypted(oid).unwrap().as_deref(), Some(&content[..]));
+    assert_eq!(e.inline_content_to_move_out(oid).unwrap().as_deref(), Some(&content[..]));
+    // The entry the disk engine journals with the tag's.
+    let moved = OpKind::WriteBlob { oid, content_hash, size: 30, extent_sum: 0, replicas: Default::default() };
+    let (kind, payload) = project_op(&moved, 0).encode().unwrap();
+    replay_wal_op(&mut e, kind, &payload, 1, written_ns + 1).unwrap();
     let record = e.record(oid).unwrap();
     assert_eq!((record.content_kind().unwrap(), record.length), (ContentKind::Extent, 30));
-    assert_eq!(e.move_out_if_encrypted(oid).unwrap(), None, "moved once");
+    assert_eq!(record.modified_ns, written_ns, "the content is the same");
+    assert_eq!(e.inline_content_to_move_out(oid).unwrap(), None, "moved once");
+}
+
+/// The sectors of `oid`'s one extent, read past the block cache.
+fn bytes_on_device(de: &DiskEngine, oid: ObjectId) -> Vec<u8> {
+    let record = de.engine.record(oid).unwrap();
+    let extent = record.extent().unwrap();
+    assert_eq!(record.replica_count, 1);
+    let mut bytes = vec![0; record.stored_length.next_multiple_of(4096) as usize];
+    let replica = extent.replicas[0];
+    let offset = (u64::from(replica.bucket_no) << de.superblock.bucket_size_log2) + u64::from(replica.sector_offset) * 4096;
+    de.primary_device.device().read_at(offset, &mut bytes).unwrap();
+    bytes
+}
+
+/// The data buckets in the primary disk's table (number, generation, live sectors), and every
+/// backpointer.
+fn data_space(de: &DiskEngine) -> impl PartialEq + std::fmt::Debug + use<> {
+    let buckets: Vec<(u32, u32, u32)> = primary_alloc(de)
+        .iter()
+        .filter(|(_, entry)| entry.kind().unwrap() == mimisbrunnr_storage::BucketKind::Data)
+        .map(|(&bucket_no, entry)| (bucket_no, entry.generation, entry.live_sectors()))
+        .collect();
+    let owners: Vec<_> = de.engine.backpointer_table.iter().map(|(key, value)| (*key, *value)).collect();
+    (buckets, owners)
 }
 
 #[test]
-fn an_extent_locator_persists_across_checkpoint_drop_open() {
-    use mimisbrunnr_meta::{ExtentLocator, ReplicaRef};
+fn a_write_puts_its_extent_in_a_data_bucket_and_replay_and_reopen_find_it_there() {
+    use mimisbrunnr_meta::{BackpointerKey, ContentKind};
+    let (setup, device) = small_memory_pool();
+    let mut de = create_on_memory(setup, &device);
+    let objects: Vec<ObjectId> = (0..3).map(|_| de.create_object(SYNC).unwrap()).collect();
+    let contents: Vec<Vec<u8>> = (1..4u8).map(|index| vec![index; usize::from(index) * 3000]).collect();
+    for (&oid, content) in objects.iter().zip(&contents) {
+        let written = de.write_blob(oid, content, SYNC).unwrap();
+        let record = de.engine.record(oid).unwrap();
+        assert_eq!((record.content_kind().unwrap(), record.length, record.stored_length), (ContentKind::Extent, written.original_size, written.stored_size));
+        assert_eq!(record.content_hash, written.content_hash);
+        let sectors = bytes_on_device(&de, oid);
+        assert_eq!(sectors[..content.len()], content[..]);
+        assert!(sectors[content.len()..].iter().all(|&byte| byte == 0));
+        let replica = record.extent().unwrap().replicas[0];
+        let key = BackpointerKey::chunk(replica.disk_id, replica.bucket_no, replica.sector_offset, oid.to_u64(), 0);
+        let owned = de.engine.backpointer_table.get(&key).unwrap();
+        assert_eq!((owned.length_sectors() as usize, owned.bucket_gen as u16), (sectors.len() / 4096, record.extent().unwrap().generations[0]));
+        let entry = de.wal.entries_from(device.as_ref(), 0).unwrap().pop().unwrap();
+        let WalOp::WriteBlob(journaled) = WalOp::decode(WalOpKind::from_u8(entry.op_kind).unwrap(), &entry.payload).unwrap() else {
+            panic!("the write is the newest entry")
+        };
+        assert_eq!(journaled.extent_sum, mimisbrunnr_storage::checksum64(&sectors));
+    }
+    let bucket = primary_alloc(&de).get(de.engine.record(objects[0]).unwrap().extent().unwrap().replicas[0].bucket_no).unwrap();
+    assert_eq!(bucket.live_sectors(), 1 + 2 + 3, "3 000, 6 000 and 9 000 bytes share it");
+    let live = (data_space(&de), objects.iter().map(|&oid| de.engine.record(oid)).collect::<Vec<_>>());
+    drop(de);
+    let mut de = open_on_memory(&device);
+    for context in ["replayed", "checkpointed"] {
+        assert_eq!((data_space(&de), objects.iter().map(|&oid| de.engine.record(oid)).collect::<Vec<_>>()), live, "{context}");
+        de.checkpoint().unwrap();
+        drop(de);
+        de = open_on_memory(&device);
+    }
+}
 
-    let tmp = TempDir::new().unwrap();
-    let (cfg, cfg_path) = small_pool(&tmp);
-    let mut de = DiskEngine::create(cfg).unwrap();
+#[test]
+fn a_rewritten_extents_bucket_is_reused_only_after_a_checkpoint() {
+    let (setup, device) = small_memory_pool();
+    let mut de = create_on_memory(setup, &device);
     let oid = de.create_object(SYNC).unwrap();
-
-    // Inject a locator directly (no blob allocation yet, BLOB1); the round-trip is what counts.
-    let replica = ReplicaRef { disk_id: 0, sector_offset: 5, bucket_no: 42 };
-    let extent = ExtentLocator { replicas: [replica, ReplicaRef::default(), ReplicaRef::default(), ReplicaRef::default()], generations: [3, 0, 0, 0] };
-    de.engine.object_table.get_mut(oid.to_u64()).unwrap().unwrap().set_extent(&extent, 1, 0x4000, 0x4000, [9; 32]);
-    de.checkpoint().unwrap();
+    let place_of = |de: &DiskEngine| {
+        let extent = de.engine.record(oid).unwrap().extent().unwrap();
+        (extent.replicas[0].bucket_no, extent.generations[0])
+    };
+    let kind_of = |de: &DiskEngine, bucket_no: u32| primary_alloc(de).get(bucket_no).unwrap().kind().unwrap();
+    let mut buckets = Vec::new();
+    for fill in 0..3u8 {
+        de.write_blob(oid, &vec![fill; 1 << 20], SYNC).unwrap(); // a whole bucket
+        buckets.push(place_of(&de).0);
+    }
+    assert!(buckets[0] != buckets[1] && buckets[1] != buckets[2] && buckets[0] != buckets[2], "{buckets:?}");
+    assert_eq!(de.engine.backpointer_table.len(), 1);
+    let emptied = data_space(&de);
     drop(de);
 
-    let de2 = DiskEngine::open(&cfg_path).unwrap();
-    let record = de2.engine.record(oid).expect("record missing after round-trip");
-    assert_eq!((record.replica_count, record.length), (1, 0x4000));
-    assert_eq!(record.extent(), Some(extent));
+    let mut de = open_on_memory(&device);
+    assert_eq!(data_space(&de), emptied, "replay empties the same buckets");
+    assert_eq!(kind_of(&de, buckets[0]), mimisbrunnr_storage::BucketKind::Data, "the committed root is older than the rewrite");
+    de.checkpoint().unwrap();
+    assert_eq!(kind_of(&de, buckets[0]), mimisbrunnr_storage::BucketKind::Free);
+    assert_eq!(kind_of(&de, buckets[2]), mimisbrunnr_storage::BucketKind::Data);
+    // Shrinking into the record gives the last one back too, and the space is used again.
+    de.write_blob(oid, b"small", SYNC).unwrap();
+    assert!(de.engine.backpointer_table.is_empty());
+    de.checkpoint().unwrap();
+    assert_eq!(kind_of(&de, buckets[2]), mimisbrunnr_storage::BucketKind::Free);
+    for fill in 0..60u8 {
+        de.write_blob(oid, &vec![fill; 1 << 20], SYNC).unwrap();
+        de.checkpoint().unwrap();
+    }
+    assert!(place_of(&de).1 > 1, "a bucket reused has a new generation");
+    assert_eq!(bytes_on_device(&de, oid), vec![59; 1 << 20]);
+}
+
+#[test]
+fn content_longer_than_a_bucket_or_on_a_full_disk_is_refused_and_changes_nothing() {
+    use mimisbrunnr_storage::StorageError;
+    let (setup, device) = small_memory_pool();
+    let mut de = create_on_memory(setup, &device);
+    let oid = de.create_object(SYNC).unwrap();
+    de.write_blob(oid, &[7; 100], SYNC).unwrap();
+    let before = (de.engine.record(oid), data_space(&de));
+    assert!(matches!(de.write_blob(oid, &vec![1; (1 << 20) + 1], SYNC), Err(EngineError::NotImplemented(_))));
+    assert_eq!((de.engine.record(oid), data_space(&de)), before);
+    let ghost = ObjectId::from_parts(1, 999);
+    assert!(matches!(de.write_blob(ghost, &[1; 100], SYNC), Err(EngineError::ObjectNotFound(_))));
+
+    let full = loop {
+        let before = de.engine.record(oid);
+        match de.write_blob(oid, &vec![1; 1 << 20], SYNC) {
+            Ok(_) => {}
+            Err(error) => {
+                assert_eq!(de.engine.record(oid), before);
+                break error;
+            }
+        }
+    };
+    assert!(matches!(full, EngineError::Storage(StorageError::AllocatorExhausted { .. })), "{full}");
+    let record = de.engine.record(oid);
+    drop(de);
+    assert_eq!(open_on_memory(&device).engine.record(oid), record);
 }
 
 #[test]
@@ -4350,7 +4452,7 @@ fn growing_content_past_a_size_class_adds_the_tag_its_value_implies_and_shrinkin
     let mut lsn = 0;
     let mut write = |engine: &mut Engine, size: u64| {
         lsn += 1;
-        let (kind, payload) = project_op(&OpKind::WriteBlob { oid, content_hash: [7; 32], size }, 0).encode().unwrap();
+        let (kind, payload) = project_op(&OpKind::WriteBlob { oid, content_hash: [7; 32], size, extent_sum: 0, replicas: Default::default() }, 0).encode().unwrap();
         replay_wal_op(engine, kind, &payload, lsn, 0).unwrap();
     };
     write(&mut engine, 1_500_000_000);

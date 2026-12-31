@@ -274,8 +274,21 @@ impl<'a> BucketAllocator<'a> {
         region_size_log2: u8,
     ) -> Result<BlockRef, StorageError> {
         let region_blocks = self.region_blocks(region_size_log2)?;
+        self.alloc_extent(write_points, kind, region_blocks)
+    }
+
+    /// [`Self::alloc_region`] for an extent of `sectors` 4 KiB sectors, at most one bucket.
+    pub fn alloc_extent(
+        &mut self,
+        write_points: &mut WritePoints,
+        kind: BucketKind,
+        sectors: u32,
+    ) -> Result<BlockRef, StorageError> {
+        if sectors > self.blocks_per_bucket() {
+            return Err(StorageError::ExtentDoesNotFitBucket { sectors, bucket_sectors: self.blocks_per_bucket() });
+        }
         let open = match write_points.open_bucket(kind) {
-            Some(open) if open.next_block + region_blocks <= self.blocks_per_bucket() => open,
+            Some(open) if open.next_block + sectors <= self.blocks_per_bucket() => open,
             _ => {
                 self.release(write_points, kind)?;
                 let fresh = self.alloc(kind)?;
@@ -293,12 +306,12 @@ impl<'a> BucketAllocator<'a> {
             });
         };
         write_points.open[kind as usize] = Some(OpenBucket {
-            next_block: open.next_block + region_blocks,
+            next_block: open.next_block + sectors,
             ..open
         });
         trace!(
-            "BucketAllocator::alloc_region disk={} bucket={} sector={} blocks={}",
-            self.disk_id, open.bucket_no, sector, region_blocks,
+            "BucketAllocator::alloc_extent disk={} bucket={} sector={} blocks={}",
+            self.disk_id, open.bucket_no, sector, sectors,
         );
         Ok(BlockRef::new(self.disk_id, open.bucket_no, sector, open.generation))
     }
@@ -340,6 +353,22 @@ impl<'a> BucketAllocator<'a> {
         let bucket_no = block_ref.bucket_no;
         self.table.remove_live_sectors(bucket_no, region_blocks)?;
         self.free_if_empty(write_points, bucket_no)
+    }
+
+    /// Mark every closed `kind` bucket without live sectors free. For buckets whose sectors
+    /// stop being live between checkpoints: called once a root that names none of them is
+    /// committed, so no committed location ever points into reused space.
+    pub fn free_empty_buckets(&mut self, write_points: &WritePoints, kind: BucketKind) -> Result<(), StorageError> {
+        let mut empty = Vec::new();
+        for (&bucket_no, entry) in self.table.iter() {
+            if entry.live_sectors() == 0 && entry.kind()? == kind {
+                empty.push(bucket_no);
+            }
+        }
+        for bucket_no in empty {
+            self.free_if_empty(write_points, bucket_no)?;
+        }
+        Ok(())
     }
 
     /// Mark `bucket_no` free when it is closed and holds no live sectors,
@@ -408,6 +437,29 @@ mod tests {
         // Kinds never share a bucket.
         let data = allocator.alloc_region(&mut write_points, BucketKind::Data, REGION_LOG2).unwrap();
         assert_eq!(bucket_of(&data), 2);
+    }
+
+    #[test]
+    fn extents_pack_by_sectors_and_an_emptied_bucket_is_freed_only_once_closed() {
+        let mut table = alloc_table();
+        let mut allocator = BucketAllocator::new(&mut table, 0, BUCKET_LOG2, 0, 4);
+        let mut write_points = WritePoints::new();
+        let place = |allocator: &mut BucketAllocator<'_>, write_points: &mut WritePoints, sectors| {
+            allocator.alloc_extent(write_points, BucketKind::Data, sectors).map(|r| (r.bucket_no, r.sector))
+        };
+        assert_eq!(place(&mut allocator, &mut write_points, 3).unwrap(), (0, 0));
+        assert_eq!(place(&mut allocator, &mut write_points, 1).unwrap(), (0, 3));
+        allocator.free_empty_buckets(&write_points, BucketKind::Data).unwrap();
+        assert_eq!(allocator.table.get(0).unwrap().kind().unwrap(), BucketKind::Data, "open");
+        assert_eq!(place(&mut allocator, &mut write_points, 256).unwrap(), (1, 0), "a whole bucket");
+        assert!(matches!(
+            place(&mut allocator, &mut write_points, 257),
+            Err(StorageError::ExtentDoesNotFitBucket { sectors: 257, bucket_sectors: 256 })
+        ));
+        allocator.free_empty_buckets(&write_points, BucketKind::Node).unwrap();
+        assert_eq!(allocator.table.get(0).unwrap().kind().unwrap(), BucketKind::Data, "another kind's");
+        allocator.free_empty_buckets(&write_points, BucketKind::Data).unwrap();
+        assert_eq!(allocator.table.get(0).unwrap().kind().unwrap(), BucketKind::Free);
     }
 
     #[test]

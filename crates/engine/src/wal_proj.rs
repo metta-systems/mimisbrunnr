@@ -1,8 +1,7 @@
 //! Engine `OpKind` ↔ WAL `WalOp` projection.
 //!
-//! The engine keeps an in-memory [`crate::OpKind`] log; each entry is also
-//! projected to a [`mimisbrunnr_journal::WalOp`] at append time so the journal
-//! gets a durable record. Replay reverses the projection.
+//! Each [`crate::OpKind`] mutation is projected to a [`mimisbrunnr_journal::WalOp`]
+//! at append time so the journal gets a durable record. Replay reverses the projection.
 //!
 //! ## Mapping table
 //!
@@ -93,13 +92,14 @@ pub fn project_op(op: &OpKind, at_ns: i64) -> WalOp {
             oid,
             content_hash,
             size,
+            extent_sum,
+            replicas,
         } => WalOp::WriteBlob(WalWriteBlob {
             oid: oid.to_u64(),
             content_hash: *content_hash,
             size: *size,
-            // TODO(BLOB1): the written extent's checksum and replicas.
-            extent_sum: 0,
-            replicas: Default::default(),
+            extent_sum: *extent_sum,
+            replicas: *replicas,
         }),
         OpKind::WriteInline { oid, content_hash, data } => {
             WalOp::WriteInline(WriteInline { oid: oid.to_u64(), content_hash: *content_hash, data: data.clone() })
@@ -167,7 +167,9 @@ pub fn replay_wal_op(
         }
         WalOp::WriteBlob(p) => {
             let oid = ObjectId::from_u64(p.oid);
-            engine.replay_write_blob(oid, p.content_hash, p.size, at_ns)?;
+            // TODO(JOURNAL11): the extent is verified against `extent_sum`; until then its
+            // bytes are durable before this entry.
+            engine.replay_write_blob(oid, p.content_hash, p.size, &p.replicas, at_ns)?;
         }
         WalOp::SetOrder(p) => engine.apply_set_order(ObjectId::from_u64(p.oid), p.term_id, p.order)?,
         WalOp::RenumberSequence(p) => engine.apply_renumber(p.term_id)?,
