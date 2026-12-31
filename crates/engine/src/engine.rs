@@ -114,8 +114,6 @@ pub struct BlobWriteResult {
     pub content_hash: [u8; 32],
     pub original_size: u64,
     pub stored_size: u64,
-    /// Post-transform bytes (compressed / padded / encrypted as configured).
-    pub data: Vec<u8>,
     /// How the content is to be cut ([`Engine::chunking_for`]); `None` is one extent.
     // TODO(BLOB4): the write cuts the content by it.
     pub chunking: Option<ChunkParams>,

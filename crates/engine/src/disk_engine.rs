@@ -12,24 +12,18 @@
 //! The named trees (chunk index, term dictionary, table and postings, forward index, sequences,
 //! object table, ontology, subscriptions, backpointers, placement rules) and the forward
 //! index's overflow chains live in 256 KiB BTREE-DESIGN§1 regions allocated from the primary
-//! disk's buckets, the trees named by the root's slots (ENGINE-DESIGN§1.2). The remaining
-//! state (blob contents) is a length-prefixed CBOR blob (`MIXI`
-//! magic, `u32` length, CBOR) in the one fixed area, `LEGACY_BLOB_OFFSET`.
+//! disk's buckets, the trees named by the root's slots (ENGINE-DESIGN§1.2). Object content is
+//! in the records themselves or in the primary disk's data buckets.
 //!
 //! Each disk's bucket alloc table is a tree its disk descriptor's `buckets_root` names
 //! (ALLOCATION-DESIGN§1.2), not the root list; a checkpoint writes a changed one whole into
 //! new regions after allocating every other region it writes. TODO(ALLOCATION5): each disk's
 //! freespace LRU, rooted in `DiskDescriptor.freespace_root`.
 //!
-//! The legacy blob now carries only the transient `blobs: HashMap<u64, Vec<u8>>`, which
-//! nothing reads: content is in data buckets (BLOB6).
-//!
-//! Pools formatted before the region layout above (when every index
-//! lived in the CBOR blob) are **not** supported; recreate them.
+//! Pools formatted before the region layout above are **not** supported; recreate them.
 
 use std::{collections::HashMap, sync::Arc};
 
-use ciborium::{de::from_reader, ser::into_writer};
 use log::{trace, warn};
 use mimisbrunnr_index::{ChunkIndex, ForwardIndex, SequenceIndex, TermIndex};
 use mimisbrunnr_meta::{BackpointerTable, ContentKind, ObjectRecord, ObjectTable, ReplicaRef};
@@ -222,7 +216,6 @@ use mimisbrunnr_types::{
 use mimisbrunnr_journal::{BucketAlloc, Checkpoint, Durability, OntologyDelete, OntologyPut, ReplicaSet, Wal, WalEntry, WalOp, WalOpKind};
 use mimisbrunnr_transform::{TransformPipeline, TransformResult};
 use mimisbrunnr_watch::{Retention, SubscriptionEngine};
-use serde::{Deserialize, Serialize};
 
 use crate::{
     Engine, EngineError, IndexNode, OpKind,
@@ -243,10 +236,6 @@ fn cached(device: Arc<dyn BlockDevice>) -> Arc<PrimaryDevice> {
     Arc::new(BlockCache::new(device, HOST_CACHE_BLOCKS))
 }
 
-/// Magic prefix for the legacy CBOR blob; lets us tell a fresh
-/// (all-zero) area from a corrupted payload.
-const INDEX_BLOB_MAGIC: u32 = 0x4D49_5849; // "MIXI"
-
 /// Snapshot status reported by [`DiskEngine::status`].
 #[derive(Debug, Clone)]
 pub struct EngineStatus {
@@ -263,9 +252,6 @@ pub struct EngineStatus {
 /// Persistent engine.
 pub struct DiskEngine {
     pub engine: Engine,
-    /// In-memory blob store keyed by `oid_local` (the bottom 48 bits of the
-    /// `ObjectId`), which nothing reads (BLOB6).
-    pub blobs: HashMap<u64, Vec<u8>>,
     pub pool: PoolManager,
     /// The primary disk read through the block cache (ENGINE-DESIGN§2.1).
     pub primary_device: Arc<PrimaryDevice>,
@@ -297,17 +283,6 @@ pub struct DiskEngine {
     /// Valid jsets mount read from the superblock's hint; `None` when it recovered the journal
     /// whole.
     jsets_read_at_mount: Option<usize>,
-}
-
-// ---------- Legacy CBOR blob shape ----------
-
-#[derive(Debug, Serialize, Deserialize)]
-struct IndexBlob {
-    // Forward / tag / range / chunk / kv indices, the
-    // object table, and the ontology /
-    // subscriptions modules live in dedicated 256 KiB BTREE-DESIGN§1
-    // B+ tree regions; their bytes are not carried here.
-    blobs: HashMap<u64, Vec<u8>>,
 }
 
 impl DiskEngine {
@@ -350,7 +325,6 @@ impl DiskEngine {
 
         let mut disk_engine = Self {
             engine,
-            blobs: HashMap::new(),
             pool,
             primary_device: primary_dev,
             superblock,
@@ -411,17 +385,13 @@ impl DiskEngine {
 
         let mut engine = Engine::new(pool.node_id());
 
-        // 1a. The trees the committed root names.
+        // 1. The trees the committed root names.
         load_all_regions(&mut engine, &primary_dev, primary_addressing(&superblock), &root)?;
-
-        // 1b. Restore everything else from the legacy CBOR blob (if any).
-        let blobs = read_index_blob(primary_dev.as_ref())?.map_or_else(HashMap::new, |blob| blob.blobs);
         let committed_table_regions = table_tree_regions(&engine.bucket_alloc);
         let committed_tree_regions = journaled_tree_regions(&engine);
 
         let mut de = Self {
             engine,
-            blobs,
             pool,
             primary_device: primary_dev,
             superblock,
@@ -451,7 +421,7 @@ impl DiskEngine {
     }
 
     // -------------------------------------------------------------------
-    // Persistence: trees, the legacy blob and atomic root commit.
+    // Persistence: trees and atomic root commit.
     // -------------------------------------------------------------------
 
     /// Whether a journaled tree's root moved since the last checkpoint: only a root list naming
@@ -519,20 +489,16 @@ impl DiskEngine {
         Ok(written)
     }
 
-    /// Save the engine's index state:
-    ///
-    /// 1. Flush the trees to their 256 KiB BTREE-DESIGN§1 regions: the index trees
-    ///    ([`ChunkIndex`], [`TermIndex`], [`ForwardIndex`], [`SequenceIndex`]), the
-    ///    subscriptions and the object table append their changes; the others are rewritten
-    ///    whole.
-    /// 2. Write the remaining state as a length-prefixed CBOR blob at
-    ///    [`LEGACY_BLOB_OFFSET`].
+    /// Save the engine's index state: flush the trees to their 256 KiB BTREE-DESIGN§1 regions
+    /// and make them durable. The index trees ([`ChunkIndex`], [`TermIndex`],
+    /// [`ForwardIndex`], [`SequenceIndex`]), the subscriptions and the object table append
+    /// their changes; the others are rewritten whole.
     pub fn save_index_state(&mut self) -> Result<(), EngineError> {
         if self.read_only {
             return Err(EngineError::ReadOnly);
         }
 
-        // 1. Flush every tree: an append to its region, or a move to a freshly allocated one
+        // Flush every tree: an append to its region, or a move to a freshly allocated one
         //    whose `BlockRef` the next root takes (ENGINE-DESIGN§1.2).
         for node in IndexNode::ALL {
             self.write_node(node)?;
@@ -634,39 +600,14 @@ impl DiskEngine {
             table.write_to_tree(dev, &mut place)?;
         }
 
-        // 2. Build + write the legacy CBOR blob (everything else).
-        let blob = IndexBlob { blobs: self.blobs.clone() };
-        let mut payload = Vec::new();
-        into_writer(&blob, &mut payload)?;
-
-        // Frame: [magic u32 le | length u32 le | cbor bytes ...]
-        let total = 4 + 4 + payload.len() as u64;
-        if total > LEGACY_BLOB_ROOM {
-            return Err(EngineError::NotImplemented(
-                "legacy index blob too large for its fixed area — TODO(ENGINE8): \
-                 migrate the remaining indices off the CBOR blob",
-            ));
-        }
-        let mut framed = Vec::with_capacity(total as usize);
-        framed.extend_from_slice(&INDEX_BLOB_MAGIC.to_le_bytes());
-        framed.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        framed.extend_from_slice(&payload);
-        self.primary_device.write_at(LEGACY_BLOB_OFFSET, &framed)?;
-        self.primary_device.sync()?;
-        Ok(())
+        Ok(self.primary_device.sync()?)
     }
 
     /// Reload the index state from disk (overwrites in-memory state).
     pub fn load_index_state(&mut self) -> Result<(), EngineError> {
-        // Migrated indices and tables first.
         load_all_regions(&mut self.engine, &self.primary_device, primary_addressing(&self.superblock), &self.root)?;
         self.committed_table_regions = table_tree_regions(&self.engine.bucket_alloc);
         self.committed_tree_regions = journaled_tree_regions(&self.engine);
-
-        // Legacy CBOR blob: the transient blob map alone.
-        if let Some(blob) = read_index_blob(self.primary_device.as_ref())? {
-            self.blobs = blob.blobs;
-        }
         self.load_placement_rules()
     }
 
@@ -1177,10 +1118,9 @@ impl DiskEngine {
         // (METADATA-DESIGN§1.2 `Inline`).
         if plaintext.len() <= mimisbrunnr_meta::LOCATOR_SIZE && !self.engine.policy_encrypts(oid)? {
             let content_hash = self.engine.write_inline(oid, plaintext)?;
-            self.blobs.remove(&oid.local_seq());
             self.append_wal(&OpKind::WriteInline { oid, content_hash, data: plaintext.to_vec() }, durability)?;
             let size = plaintext.len() as u64;
-            return Ok(BlobWriteResult { content_hash, original_size: size, stored_size: size, data: plaintext.to_vec(), chunking: None });
+            return Ok(BlobWriteResult { content_hash, original_size: size, stored_size: size, chunking: None });
         }
         let written_at = self.engine.clock.now();
         let (content, op) = self.store_extent(oid, plaintext)?;
@@ -1190,7 +1130,6 @@ impl DiskEngine {
             content_hash: content.content_hash,
             original_size: content.original_size,
             stored_size: content.stored_size,
-            data: content.data,
             chunking: self.engine.chunking_for(oid, content.original_size)?,
         })
     }
@@ -1212,7 +1151,6 @@ impl DiskEngine {
         let (content_hash, size) = (content.content_hash, content.original_size);
         let written_at = self.engine.clock.latest();
         self.engine.apply_write_blob(oid, content_hash, size, &replicas, written_at.physical_ns)?;
-        self.blobs.insert(oid.local_seq(), content.data.clone());
         Ok((content, OpKind::WriteBlob { oid, content_hash, size, extent_sum, replicas }))
     }
 
@@ -1496,7 +1434,7 @@ impl DiskEngine {
 }
 
 // ----------------------------------------------------------------------
-// Region loading and legacy CBOR blob helpers (free functions to avoid borrow conflicts).
+// Region loading (a free function to avoid borrow conflicts).
 // ----------------------------------------------------------------------
 
 /// Load every index / table from its dedicated 256 KiB
@@ -1585,29 +1523,3 @@ fn load_all_regions(
     engine.bucket_alloc = tables;
     Ok(())
 }
-
-fn read_index_blob(device: &dyn BlockDevice) -> Result<Option<IndexBlob>, EngineError> {
-    let mut header = [0u8; 8];
-    device.read_at(LEGACY_BLOB_OFFSET, &mut header)?;
-    let magic = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
-    if magic == 0 {
-        // Fresh pool — no payload yet.
-        return Ok(None);
-    }
-    if magic != INDEX_BLOB_MAGIC {
-        // Treat as corruption — skip rather than fail boot. The WAL
-        // replay will rebuild what it can.
-        // TODO(ENGINE8): surface this to the operator instead.
-        return Ok(None);
-    }
-    let payload_len = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as u64;
-    if payload_len + 8 > LEGACY_BLOB_ROOM {
-        return Ok(None);
-    }
-    let mut payload = vec![0u8; payload_len as usize];
-    device.read_at(LEGACY_BLOB_OFFSET + 8, &mut payload)?;
-    let blob: IndexBlob = from_reader(payload.as_slice())?;
-    Ok(Some(blob))
-}
-
-

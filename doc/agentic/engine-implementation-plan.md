@@ -9,7 +9,7 @@ Design: [engine-design.md](engine-design.md) · Decisions: [engine-decisions.md]
 
 ## Retire the legacy blob
 
-- [ ] **ENGINE8 — Delete the legacy blob.** Remove `IndexBlob`, `INDEX_BLOB_MAGIC`, `read_index_blob` and the blob's fixed area, buckets 5–9 of the journal disk, whose buckets the allocator then hands out like any other. Prerequisite: [BLOB6](blob-implementation-plan.md). Acceptance: format, insert tags, objects and `unix-path` values, commit, reopen: all state survives with no `MIXI` blob on disk.
+- [ ] **ENGINE8 — Delete the legacy blob.** Remove the blob's fixed area, buckets 5–9 of the journal disk, whose buckets the allocator then hands out like any other. Acceptance: format, insert tags, objects and `unix-path` values, commit, reopen: all state survives with no `MIXI` blob on disk.
 
 ## Embedding
 

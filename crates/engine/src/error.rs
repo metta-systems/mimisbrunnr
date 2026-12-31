@@ -59,9 +59,6 @@ pub enum EngineError {
     #[error("watch: {0}")]
     Watch(#[from] WatchError),
 
-    #[error("cbor: {0}")]
-    Cbor(String),
-
     #[error("not implemented: {0}")]
     NotImplemented(&'static str),
 
@@ -118,22 +115,4 @@ pub enum EngineError {
 
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
-}
-
-impl<T> From<ciborium::ser::Error<T>> for EngineError
-where
-    T: std::fmt::Debug,
-{
-    fn from(value: ciborium::ser::Error<T>) -> Self {
-        EngineError::Cbor(format!("encode: {value:?}"))
-    }
-}
-
-impl<T> From<ciborium::de::Error<T>> for EngineError
-where
-    T: std::fmt::Debug,
-{
-    fn from(value: ciborium::de::Error<T>) -> Self {
-        EngineError::Cbor(format!("decode: {value:?}"))
-    }
 }

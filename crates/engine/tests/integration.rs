@@ -2330,7 +2330,7 @@ fn forty_bytes_are_stored_inline_and_forty_one_move_out_of_the_record() {
     de.write_blob(oid, &small, SYNC).unwrap();
     let kind = |de: &DiskEngine| de.engine.record(oid).unwrap().content_kind().unwrap();
     assert_eq!(kind(&de), ContentKind::Inline);
-    assert!(de.blobs.is_empty() && de.engine.backpointer_table.is_empty(), "no blob space, no backpointer");
+    assert!(de.engine.backpointer_table.is_empty(), "no blob space, no backpointer");
     assert_eq!(de.read_blob(oid).unwrap().as_deref(), Some(&small[..]));
     drop(de); // journaled only: replay puts the bytes back in the record
 
@@ -3071,23 +3071,6 @@ fn a_kill_at_any_write_of_a_flush_or_checkpoint_loses_nothing_journaled() {
             }
         }
     }
-}
-
-#[test]
-fn a_legacy_blob_past_its_room_fails_the_checkpoint_and_the_pool_reopens() {
-    let (setup, device) = small_memory_pool();
-    let mut de = create_on_memory(setup, &device);
-    let tag = de.engine.register_tag("bulk");
-    for _ in 0..10 {
-        let oid = de.create_object(SYNC).unwrap();
-        de.add_tag(oid, tag, SYNC).unwrap();
-    }
-    de.checkpoint().unwrap();
-    // Five MiB lie between the blob's start and the first region.
-    de.blobs.insert(1, vec![0; 5 << 20]);
-    assert!(matches!(de.checkpoint(), Err(EngineError::NotImplemented(_))));
-    drop(de);
-    assert_eq!(open_on_memory(&device).engine.query(&Query::has_tag(tag)).unwrap().len(), 10);
 }
 
 #[test]

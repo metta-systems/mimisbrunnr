@@ -23,8 +23,6 @@ mimisbrunnr-query = { workspace = true }
 mimisbrunnr-watch = { workspace = true }
 mimisbrunnr-pool = { workspace = true }
 roaring = { workspace = true }
-serde = { workspace = true }
-ciborium = { workspace = true }
 thiserror = { workspace = true }
 log = { workspace = true }
 

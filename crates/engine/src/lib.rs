@@ -17,10 +17,7 @@
 //!
 //! ## Current limitations
 //!
-//! - **Index persistence**: indices and tables live in BTREE-DESIGN§1 B+ tree
-//!   regions in allocated buckets; the
-//!   in-memory blob map still rides in a legacy CBOR blob at a fixed offset.
-//!   `TODO(ENGINE8)`: retire the legacy blob.
+//! - **Content** is at most one bucket per object, on the primary disk (BLOB3, BLOB5).
 //! - **Snapshots** are stubbed (`snapshot_create` returns
 //!   `EngineError::NotImplemented`; SNAPSHOT6).
 //! - **Reconcile** is a no-op (`reconcile_step` returns `Ok(0)`; RECONCILE2).

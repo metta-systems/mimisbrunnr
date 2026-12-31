@@ -2106,7 +2106,6 @@ name = "mimisbrunnr-engine"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
- "ciborium",
  "log",
  "mimisbrunnr-cache",
  "mimisbrunnr-index",
@@ -2121,7 +2120,6 @@ dependencies = [
  "mimisbrunnr-types",
  "mimisbrunnr-watch",
  "roaring",
- "serde",
  "tempfile",
  "thiserror 2.0.18",
 ]
