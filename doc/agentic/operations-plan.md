@@ -38,7 +38,7 @@ Independent of each other unless an order is given.
 
 ### 4. Copy-on-write allocation
 
-1. [JOURNAL16](journal-implementation-plan.md) — each entry's own time in a batched set; [INDEX21](index-implementation-plan.md) — generation check on overflow chains; [BLOB10](blob-implementation-plan.md) — long values out of line.
+1. [INDEX21](index-implementation-plan.md) — generation check on overflow chains; [BLOB10](blob-implementation-plan.md) — long values out of line.
 2. [SUBSCRIPTION1](subscriptions-implementation-plan.md) — membership containers.
 3. [ALLOCATION5](allocation-implementation-plan.md) — per-disk freespace LRU; then [ALLOCATION2](allocation-implementation-plan.md) — freelist seeding at format time, and [ENGINE15](engine-implementation-plan.md) — replicated nodes.
 4. [METADATA4](metadata-implementation-plan.md) — metadata wire-form cleanup.

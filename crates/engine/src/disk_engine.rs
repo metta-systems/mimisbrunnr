@@ -210,7 +210,7 @@ use mimisbrunnr_storage::{
 };
 use std::collections::BTreeMap;
 use mimisbrunnr_types::{
-    ChangeInterest, CompressionAlgo, DiskId, ObjectId, Query, SubscriptionId, TagId, Value,
+    ChangeInterest, CompressionAlgo, DiskId, HybridTimestamp, ObjectId, Query,SubscriptionId, TagId, Value,
 };
 use mimisbrunnr_journal::{BucketAlloc, Checkpoint, Durability, OntologyDelete, OntologyPut, ReplicaSet, Wal, WalEntry, WalOp, WalOpKind};
 use mimisbrunnr_transform::{TransformPipeline, TransformResult};
@@ -1183,10 +1183,10 @@ impl DiskEngine {
                 kind: BucketKind::Data as u8,
                 generation: location.generation,
             });
-            let latest = self.engine.clock.latest();
+            let opened_at = self.engine.clock.now();
             // Durable with the first entry naming an extent in it, whenever that is.
             let with_the_next = Durability::Buffered { max_delay: std::time::Duration::MAX };
-            if let Err(error) = self.wal.append_batch(self.primary_device.as_ref(), &[opened], latest, with_the_next) {
+            if let Err(error) = self.wal.append_batch(self.primary_device.as_ref(), &[opened], opened_at, with_the_next) {
                 // No later extent may go to a bucket the journal does not know.
                 geometry.allocator(&mut self.engine.bucket_alloc).release(&mut self.write_points, BucketKind::Data)?;
                 return Err(error.into());
@@ -1397,6 +1397,11 @@ impl DiskEngine {
     /// Journal the ontology records changed since the last call, all in one
     /// jset, so they replay before any later entry that names their tags.
     fn journal_ontology(&mut self, durability: Durability) -> Result<(), EngineError> {
+        let now = self.engine.clock.now();
+        self.journal_ontology_at(now, durability)
+    }
+
+    fn journal_ontology_at(&mut self, changed_at: HybridTimestamp, durability: Durability) -> Result<(), EngineError> {
         let ops: Vec<WalOp> = self
             .engine
             .ontology
@@ -1409,7 +1414,7 @@ impl DiskEngine {
             .collect();
         // An empty `Sync` batch would flush the open jset early; the op after it does that.
         if !ops.is_empty() {
-            self.wal.append_batch(self.primary_device.as_ref(), &ops, self.engine.clock.now(), durability)?;
+            self.wal.append_batch(self.primary_device.as_ref(), &ops, changed_at, durability)?;
         }
         Ok(())
     }
@@ -1422,7 +1427,8 @@ impl DiskEngine {
     fn append_wal_together(&mut self, ops: &[OpKind], durability: Durability) -> Result<(), EngineError> {
         // The mutation's own time, which replay gives the change back.
         let mutated_at = self.engine.clock.latest();
-        self.journal_ontology(durability)?;
+        // The same time for its tags: a later one would put the mutation before its jset's base.
+        self.journal_ontology_at(mutated_at, durability)?;
         let wal_ops: Vec<WalOp> = ops.iter().map(|op| project_op(op, mutated_at.physical_ns)).collect();
         for lsn in self.wal.append_batch(self.primary_device.as_ref(), &wal_ops, mutated_at, durability)? {
             self.engine.note_journaled(lsn);

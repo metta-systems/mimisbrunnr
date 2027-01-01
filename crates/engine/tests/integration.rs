@@ -2878,6 +2878,35 @@ fn forty_overflowing_forward_entries_survive_a_checkpoint_and_reopen() {
 }
 
 #[test]
+fn changes_buffered_in_one_jset_replay_with_the_times_they_had() {
+    let buffered = Durability::Buffered { max_delay: std::time::Duration::from_secs(60) };
+    let (setup, device) = small_memory_pool();
+    let mut de = create_on_memory(setup, &device);
+    let number = de.engine.register_tag("number");
+    let objects: Vec<ObjectId> = (0..4).map(|_| de.create_object(SYNC).unwrap()).collect();
+    de.checkpoint().unwrap();
+    let jset = de.wal.next_lsn() >> 16;
+    for (index, &oid) in objects.iter().enumerate() {
+        // A new tag each time: its record is journaled beside the change that uses it.
+        let tag = de.engine.register_tag(&format!("tag{index}"));
+        de.add_tag(oid, tag, buffered).unwrap();
+        de.set_attr(oid, number, Value::Int(index as i64), buffered).unwrap();
+        // Inline: an extent is synced, and its entry with it.
+        de.write_blob(oid, &[index as u8; 8], buffered).unwrap();
+    }
+    assert_eq!(de.wal.next_lsn() >> 16, jset, "all in one open jset");
+    let times = |de: &DiskEngine| -> Vec<(i64, i64)> {
+        let entry_time = |oid: ObjectId| de.engine.forward_index.entry(oid).unwrap().unwrap().modified_ns;
+        objects.iter().map(|&oid| (de.engine.object_table.get(oid.to_u64()).unwrap().unwrap().modified_ns, entry_time(oid))).collect()
+    };
+    let live = times(&de);
+    assert!(live.is_sorted_by(|earlier, later| earlier.0 < later.0 && earlier.1 < later.1), "{live:?}");
+    de.commit().unwrap();
+    drop(de);
+    assert_eq!(times(&open_on_memory(&device)), live);
+}
+
+#[test]
 fn an_overflow_chain_flushed_before_a_crash_is_replayed_and_freed_once_replaced() {
     use mimisbrunnr_engine::IndexNode;
     let buffered = Durability::Buffered { max_delay: std::time::Duration::from_secs(60) };
@@ -2895,8 +2924,7 @@ fn an_overflow_chain_flushed_before_a_crash_is_replayed_and_freed_once_replaced(
     de.flush_node(IndexNode::Forward).unwrap();
     assert_eq!(de.wal.last_checkpoint_lsn(), checkpoint_lsn, "a new chain needs no checkpoint");
     assert_eq!(de.engine.forward_index.new_chain_regions().count(), 1);
-    // Not `modified_ns`: replay gives a buffered batch its first entry's. TODO(JOURNAL16)
-    let entry = |de: &DiskEngine| de.engine.forward_index.entry(oid).unwrap().unwrap().terms.clone();
+    let entry = |de: &DiskEngine| de.engine.forward_index.entry(oid).unwrap().unwrap().into_owned();
     let live = entry(&de);
     drop(de);
 

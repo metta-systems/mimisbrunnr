@@ -13,9 +13,9 @@ use {
 };
 
 use crate::{
-    entry::{WalOp, WalOpKind},
+    entry::WalOp,
     error::WalError,
-    jset::{self, JsetHeader, WalEntry},
+    jset::{self, JsetHeader, NewEntry, WalEntry},
 };
 
 /// Largest `seq` whose LSNs fit in 64 bits.
@@ -47,7 +47,7 @@ pub struct Wal {
     durable_last_seq: u64,
     read_only: bool,
     /// Entries of the open jset (seq `next_seq`), not yet written.
-    open: Vec<(WalOpKind, Vec<u8>)>,
+    open: Vec<NewEntry>,
     /// Timestamp of the open jset's first entry, its base.
     open_timestamp: Option<HybridTimestamp>,
     /// Physical time (ns) by which the open jset's `Buffered` entries must be durable.
@@ -420,7 +420,7 @@ impl Wal {
     /// of them or none, and return their LSNs in order. `Sync` writes the
     /// open jset before returning; `Buffered` leaves it open until a `Sync`,
     /// [`Self::flush`], [`Self::flush_due`] past the deadline, or a batch that
-    /// would not fit beside it.
+    /// would not fit beside it, by size or by its time's distance from the set's first.
     pub fn append_batch(
         &mut self,
         device: &dyn BlockDevice,
@@ -442,14 +442,15 @@ impl Wal {
         if !jset::fits(encoded.len(), batch_len) {
             return Err(WalError::PayloadTooLarge { size: batch_len, max: jset::JSET_MAX_SIZE });
         }
-        let open_len = jset::entries_len(self.open.iter().map(|(_, payload)| payload.len()));
-        if !jset::fits(self.open.len() + encoded.len(), open_len + batch_len) {
+        let open_len = jset::entries_len(self.open.iter().map(|entry| entry.payload.len()));
+        let out_of_range = self.open_timestamp.is_some_and(|base| jset::hlc_delta(base, timestamp.physical_ns).is_none());
+        if out_of_range || !jset::fits(self.open.len() + encoded.len(), open_len + batch_len) {
             self.flush(device)?;
         }
         let first_index = self.open.len();
         let lsns = (0..encoded.len()).map(|index| jset::lsn(self.next_seq, (first_index + index) as u16)).collect();
-        self.open.extend(encoded);
-        // TODO(JOURNAL16): each entry's own time; the set's first stands for all of them.
+        let physical_ns = timestamp.physical_ns;
+        self.open.extend(encoded.into_iter().map(|(op_kind, payload)| NewEntry { op_kind, physical_ns, payload }));
         self.open_timestamp.get_or_insert(timestamp);
         self.bytes_since_checkpoint += batch_len as u64;
         self.first_entry_since_checkpoint_ns.get_or_insert(timestamp.physical_ns);
@@ -469,10 +470,7 @@ impl Wal {
             return Ok(());
         };
         let open = std::mem::take(&mut self.open);
-        let entries: Vec<(WalOpKind, &[u8])> =
-            open.iter().map(|(op_kind, payload)| (*op_kind, payload.as_slice())).collect();
-        if let Err(error) = self.append_raw(device, &entries, timestamp) {
-            drop(entries);
+        if let Err(error) = self.append_raw(device, &open, timestamp) {
             self.open = open; // still open: a later flush retries
             return Err(error);
         }
@@ -500,8 +498,8 @@ impl Wal {
     fn append_raw(
         &mut self,
         device: &dyn BlockDevice,
-        entries: &[(WalOpKind, &[u8])],
-        timestamp: HybridTimestamp,
+        entries: &[NewEntry],
+        base: HybridTimestamp,
     ) -> Result<u64, WalError> {
         if self.read_only {
             return Err(WalError::ReadOnly);
@@ -511,7 +509,7 @@ impl Wal {
             return Err(WalError::LsnOverflow);
         }
         let trim_seq = self.trim_seq();
-        let words = jset::encode(seq, trim_seq, entries, timestamp)?;
+        let words = jset::encode(seq, trim_seq, entries, base)?;
         let bytes: &[u8] = bytemuck::cast_slice(&words);
         let sectors = (bytes.len() / BLOCK_SIZE) as u32;
         if sectors > self.sectors_per_bucket() {
@@ -581,7 +579,7 @@ impl Wal {
 mod tests {
     use {
         super::*,
-        crate::entry::{AddTag, AppendChunks, CreateObject},
+        crate::entry::{AddTag, AppendChunks, CreateObject, WalOpKind},
         mimisbrunnr_storage::{FileBlockDevice, StorageError},
         std::sync::Mutex,
         tempfile::NamedTempFile,
@@ -801,6 +799,26 @@ mod tests {
         assert_eq!(oids(&reopened, &device), [0, 1, 2, 3, 4]);
         let entry = &reopened.entries_from(&device, jset::lsn(3, 0)).unwrap()[0];
         assert_eq!((entry.lsn, entry.timestamp), (jset::lsn(3, 0), timestamp()));
+    }
+
+    #[test]
+    fn entries_of_one_jset_keep_their_own_times_and_one_out_of_its_range_starts_the_next() {
+        let (_file, device) = device();
+        let mut wal = format(&device);
+        let base_ns = timestamp().physical_ns;
+        let largest_delta = i64::from(u32::MAX);
+        // Offsets from the first entry's time, and the jset each lands in.
+        let expected = [(0, 1), (10, 1), (largest_delta, 1), (largest_delta + 1, 2), (5, 3)];
+        for (offset_ns, seq) in expected {
+            let at = HybridTimestamp { physical_ns: base_ns + offset_ns, ..timestamp() };
+            let lsn = wal.append_batch(&device, &[create_object(1)], at, SOON).unwrap()[0];
+            assert_eq!(lsn >> 16, seq, "{offset_ns} ns");
+        }
+        wal.flush(&device).unwrap();
+        let entries = reopen(&device).entries_from(&device, 0).unwrap();
+        let read: Vec<(i64, u64)> =
+            entries.iter().map(|entry| (entry.timestamp.physical_ns - base_ns, entry.lsn >> 16)).collect();
+        assert_eq!(read, expected);
     }
 
     #[test]

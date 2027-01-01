@@ -82,7 +82,21 @@ pub(crate) fn encode_single(
     payload: &[u8],
     timestamp: HybridTimestamp,
 ) -> Result<Vec<u64>, WalError> {
-    encode(seq, last_seq, &[(op_kind, payload)], timestamp)
+    let entry = NewEntry { op_kind, physical_ns: timestamp.physical_ns, payload: payload.to_vec() };
+    encode(seq, last_seq, &[entry], timestamp)
+}
+
+/// One entry to write, at the physical time of the mutation it records.
+pub(crate) struct NewEntry {
+    pub op_kind: WalOpKind,
+    pub physical_ns: i64,
+    pub payload: Vec<u8>,
+}
+
+/// `physical_ns` as an offset from a jset's base time, or `None` when it has none: it lies
+/// before the base, or 2³² ns or more after it.
+pub(crate) fn hlc_delta(base: HybridTimestamp, physical_ns: i64) -> Option<u32> {
+    physical_ns.checked_sub(base.physical_ns).and_then(|delta| u32::try_from(delta).ok())
 }
 
 /// Bytes of a jset's entries (heads and payloads) for payloads of `payload_lens`.
@@ -95,15 +109,15 @@ pub(crate) fn fits(entry_count: usize, entries_len: usize) -> bool {
     (size_of::<JsetHeader>() + entries_len).next_multiple_of(BLOCK_SIZE) <= JSET_MAX_SIZE && entry_count <= 1 << 16
 }
 
-/// One jset holding `entries` in order, every entry at the jset's base
-/// timestamp (their logical clocks follow in entry order on decode).
+/// One jset holding `entries` in order, each at its own time after `base`
+/// (their logical clocks follow in entry order on decode).
 pub(crate) fn encode(
     seq: u64,
     last_seq: u64,
-    entries: &[(WalOpKind, &[u8])],
-    timestamp: HybridTimestamp,
+    entries: &[NewEntry],
+    base: HybridTimestamp,
 ) -> Result<Vec<u64>, WalError> {
-    let entries_len = entries_len(entries.iter().map(|(_, payload)| payload.len()));
+    let entries_len = entries_len(entries.iter().map(|entry| entry.payload.len()));
     let size = (size_of::<JsetHeader>() + entries_len).next_multiple_of(BLOCK_SIZE);
     if !fits(entries.len(), entries_len) {
         return Err(WalError::PayloadTooLarge {
@@ -115,7 +129,7 @@ pub(crate) fn encode(
         pre: Preamble::new(Structure::JournalSet),
         seq,
         last_seq,
-        hlc_base: WalHybridTimestampWire::from_logical(timestamp),
+        hlc_base: WalHybridTimestampWire::from_logical(base),
         payload_len: entries_len as u32,
         entry_count: entries.len() as u32,
         plain_len: entries_len as u32,
@@ -127,13 +141,14 @@ pub(crate) fn encode(
     let bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut words);
     let mut offset = size_of::<JsetHeader>();
     bytes[..offset].copy_from_slice(bytemuck::bytes_of(&header));
-    for (op_kind, payload) in entries {
+    for NewEntry { op_kind, physical_ns, payload } in entries {
         debug_assert!(payload.len().is_multiple_of(8), "payload records are word-aligned");
         let head = EntryHead {
             op_kind: *op_kind as u8,
             flags: 0,
             len: (payload.len() / 8) as u16, // fits: the jset cap is below 2¹⁶ words
-            hlc_delta: 0,
+            hlc_delta: hlc_delta(base, *physical_ns)
+                .ok_or(WalError::JsetMalformed { seq, reason: "entry time out of the set's range" })?,
         };
         bytes[offset..offset + 8].copy_from_slice(bytemuck::bytes_of(&head));
         bytes[offset + 8..offset + 8 + payload.len()].copy_from_slice(payload);
